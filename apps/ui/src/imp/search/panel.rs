@@ -177,15 +177,32 @@ fn icon_for(hit: &Hit) -> Option<Rc<AppIcon>> {
             }
             app_icons::for_window(*hwnd, pid)
         }
-        Target::File(path) => {
-            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
-            match ext.as_deref() {
-                // Programs and shortcuts carry their own icons.
-                Some("exe" | "lnk" | "ico") => app_icons::for_path(path),
-                _ => app_icons::for_file_type(ext.as_deref(), hit.kind == Kind::Folder),
-            }
-        }
+        Target::File(path) => match file_icon_source(path) {
+            FileIcon::Own => app_icons::for_path(path),
+            FileIcon::Type(ext) => app_icons::for_file_type(ext.as_deref(), hit.kind == Kind::Folder),
+        },
         _ => None,
+    }
+}
+
+/// Where a file result's icon comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FileIcon {
+    /// The file's own icon, read from the file (programs and icon files).
+    Own,
+    /// The generic icon for the extension (`None`: no extension), which
+    /// needs no disk or network access.
+    Type(Option<String>),
+}
+
+/// Only files that carry their icon inside themselves are asked for it.
+/// A shortcut's icon would mean resolving its target, which can wait on a
+/// network share, and this runs on the UI thread while painting.
+pub(crate) fn file_icon_source(path: &Path) -> FileIcon {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    match ext.as_deref() {
+        Some("exe" | "ico") => FileIcon::Own,
+        _ => FileIcon::Type(ext),
     }
 }
 
@@ -379,6 +396,17 @@ mod tests {
         let l = panel_layout_in(AREA, 40, 96, &state);
         assert_eq!(l.rows[0].0, RowRef::AllFile(10));
         assert!(l.rows.len() < 90);
+    }
+
+    #[test]
+    fn shortcut_files_get_the_generic_icon() {
+        // A shortcut's own icon comes from its target, which may sit on a
+        // share that is offline: asking for it on the UI thread could hang
+        // the shell. Shortcuts found as files (Recent is full of them) get
+        // the generic icon for their type.
+        assert_eq!(file_icon_source(std::path::Path::new(r"C:\Users\me\Recent\report.lnk")), FileIcon::Type(Some("lnk".into())));
+        assert_eq!(file_icon_source(std::path::Path::new(r"D:\Tools\app.exe")), FileIcon::Own);
+        assert_eq!(file_icon_source(std::path::Path::new(r"D:\notes")), FileIcon::Type(None));
     }
 
     #[test]
