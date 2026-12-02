@@ -2450,6 +2450,24 @@ pub(crate) fn search_layout(monitor: &str, dpi: u32, result_count: usize) -> (RE
     (panel, rows)
 }
 
+/// Focuses a window picked in search: switches to its workspace first if
+/// it lives on another one, then closes the overview onto it.
+pub(crate) fn focus_window_from_search(monitor: &str, handle: HWND) {
+    let hwnd = handle.0 as isize;
+    let target = STATE.with(|s| {
+        let state_ref = s.borrow();
+        let st = state_ref.as_ref()?;
+        let tracker = st.workspaces.get(monitor)?;
+        let id = tracker.workspace_of(hwnd)?;
+        let page = tracker.index_of(id)?;
+        Some((page, tracker.current_index()))
+    });
+    match target {
+        Some((page, current)) if page != current => snap_carousel_to(monitor, page, Some(handle)),
+        _ => close_overview(monitor, Some(handle)),
+    }
+}
+
 fn activate_search_result(monitor: &str, result: SearchResult) {
     STATE.with(|s| {
         if let Some(state) = s.borrow_mut().as_mut() {
@@ -2459,21 +2477,7 @@ fn activate_search_result(monitor: &str, result: SearchResult) {
         }
     });
     match result {
-        SearchResult::Window { hwnd, .. } => {
-            let target = STATE.with(|s| {
-                let state_ref = s.borrow();
-                let st = state_ref.as_ref()?;
-                let tracker = st.workspaces.get(monitor)?;
-                let id = tracker.workspace_of(hwnd)?;
-                let page = tracker.index_of(id)?;
-                Some((page, tracker.current_index()))
-            });
-            let handle = HWND(hwnd as *mut c_void);
-            match target {
-                Some((page, current)) if page != current => snap_carousel_to(monitor, page, Some(handle)),
-                _ => close_overview(monitor, Some(handle)),
-            }
-        }
+        SearchResult::Window { hwnd, .. } => focus_window_from_search(monitor, HWND(hwnd as *mut c_void)),
         SearchResult::App { path, .. } => {
             let wide: Vec<u16> = path
                 .as_os_str()

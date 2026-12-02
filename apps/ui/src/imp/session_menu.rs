@@ -99,14 +99,21 @@ pub(crate) fn show(owner: HWND) {
         let Some(action) = action_from_id(chosen.0 as u32) else {
             return;
         };
-        if needs_confirm(action) {
-            let answer = MessageBoxW(owner, confirm_label(action), w!("GroveShell"), MB_YESNO | MB_ICONWARNING);
-            if answer != IDYES {
-                return;
-            }
-        }
-        execute(action);
+        confirm_and_execute(owner, action);
     }
+}
+
+/// Runs `action`, first asking "are you sure?" for the ones that close
+/// the user's apps (see `needs_confirm`).
+pub(crate) fn confirm_and_execute(owner: HWND, action: SessionAction) {
+    if needs_confirm(action) {
+        // SAFETY: a modal message box owned by a live shell window.
+        let answer = unsafe { MessageBoxW(owner, confirm_label(action), w!("GroveShell"), MB_YESNO | MB_ICONWARNING) };
+        if answer != IDYES {
+            return;
+        }
+    }
+    execute(action);
 }
 
 /// Runs a session action. Errors are logged, never silently swallowed.

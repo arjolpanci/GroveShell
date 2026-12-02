@@ -32,6 +32,7 @@ mod pending_launch;
 mod quick_settings;
 mod control_state;
 mod radios;
+mod search;
 mod session_menu;
 mod state;
 mod taskbar;
