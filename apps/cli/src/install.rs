@@ -101,6 +101,14 @@ pub fn is_elevated() -> bool {
 
 fn copy_files(source: &Path, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest).map_err(|e| format!("could not create {}: {e}", dest.display()))?;
+    // Installing from the install folder itself (turning file search back
+    // on from the installed copy): the files are already in place, and
+    // copying a running program onto itself would fail.
+    if let (Ok(a), Ok(b)) = (source.canonicalize(), dest.canonicalize()) {
+        if a == b {
+            return Ok(());
+        }
+    }
     for name in files_to_copy() {
         let from = source.join(name);
         if !from.exists() {
@@ -233,6 +241,16 @@ pub fn restart_indexer() -> Result<()> {
     service.start::<&str>(&[]).map_err(|e| format!("could not start the service: {e}"))
 }
 
+/// Stops and removes the file search service only, leaving GroveShell
+/// installed and starting as before: what switching file search off in
+/// Settings does.
+pub fn remove_indexer() -> Result<()> {
+    let manager = manager()?;
+    let Ok(service) = manager.open_service(SERVICE_NAME, service_access()) else { return Ok(()) };
+    stop_service(&service)?;
+    service.delete().map_err(|e| format!("could not remove the service: {e}"))
+}
+
 /// Stops and removes the service and the install folder. Files still in
 /// use are deleted at the next restart.
 pub fn uninstall() -> Result<()> {
@@ -322,6 +340,20 @@ mod tests {
     fn the_install_folder_is_under_program_files() {
         let dir = install_dir_under(Path::new(r"C:\Program Files"));
         assert_eq!(dir, Path::new(r"C:\Program Files\GroveShell"));
+    }
+
+    #[test]
+    fn installing_from_the_install_folder_leaves_the_files_alone() {
+        // Turning file search back on from the installed copy installs from
+        // where it already is; the files must not be copied onto themselves.
+        let dir = tempfile::tempdir().unwrap();
+        for name in files_to_copy() {
+            std::fs::write(dir.path().join(name), name.as_bytes()).unwrap();
+        }
+        copy_files(dir.path(), dir.path()).unwrap();
+        for name in files_to_copy() {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), name.as_bytes());
+        }
     }
 
     #[test]

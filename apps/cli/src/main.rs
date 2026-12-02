@@ -56,6 +56,9 @@ mod imp {
         },
         /// Restarts the file search service (run elevated).
         RestartIndexer,
+        /// Removes only the file search service, leaving GroveShell
+        /// installed (run elevated).
+        RemoveIndexer,
         /// Removes the file search service and the install folder (run elevated).
         Uninstall,
         Diagnostics {
@@ -81,6 +84,7 @@ mod imp {
             Command::Install { source, user_sid } => elevated("install", || crate::install::install(&source, &user_sid)),
             Command::Update { source } => elevated("update", || crate::install::update(&source)),
             Command::RestartIndexer => elevated("restart-indexer", crate::install::restart_indexer),
+            Command::RemoveIndexer => elevated("remove-indexer", crate::install::remove_indexer),
             Command::Uninstall => elevated("uninstall", crate::install::uninstall),
         }
     }

@@ -91,33 +91,3 @@ pub fn set_path(exe: &std::path::Path) {
         let _ = RegCloseKey(key);
     }
 }
-
-/// Removes the `GroveShell` Run value if it starts a program in `dir`
-/// (an install being removed).
-pub fn remove_if_points_into(dir: &std::path::Path) {
-    let Some(key) = open_run_key((KEY_READ | KEY_WRITE).0) else { return };
-    let name: Vec<u16> = VALUE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut buf = [0u16; 1024];
-    let mut len = (buf.len() * 2) as u32;
-    // SAFETY: `key` is open; `buf`/`len` describe a live buffer; the key is
-    // closed before returning.
-    unsafe {
-        let read = windows::Win32::System::Registry::RegQueryValueExW(
-            key,
-            PCWSTR(name.as_ptr()),
-            None,
-            None,
-            Some(buf.as_mut_ptr() as *mut u8),
-            Some(&mut len),
-        );
-        if read.is_ok() {
-            let units = ((len as usize) / 2).min(buf.len());
-            let value = String::from_utf16_lossy(&buf[..units]).trim_end_matches(char::from(0)).trim_matches('"').to_lowercase();
-            let dir = dir.to_string_lossy().to_lowercase();
-            if value.starts_with(&format!("{dir}\\")) {
-                let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
-            }
-        }
-        let _ = RegCloseKey(key);
-    }
-}

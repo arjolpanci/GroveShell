@@ -403,6 +403,7 @@ dependencies = [
  "groveshell-ipc",
  "groveshell-window-model",
  "serde_json",
+ "tempfile",
  "tracing",
  "windows",
  "windows-service",

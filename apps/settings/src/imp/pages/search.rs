@@ -169,10 +169,6 @@ fn own_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
-fn installed_dir() -> Option<PathBuf> {
-    std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join("GroveShell"))
-}
-
 /// Runs `groveshell-cli <args>` elevated (one UAC prompt) and waits for it.
 /// Returns its exit code, or `None` if it never started (prompt declined).
 fn run_cli_elevated(args: &str) -> Option<u32> {
@@ -246,14 +242,13 @@ fn turn_on() {
     });
 }
 
+/// What switching file search off runs: the service goes, GroveShell
+/// stays installed and keeps starting with Windows.
+const TURN_OFF_ARGS: &str = "remove-indexer";
+
 fn turn_off() {
-    in_background(|| match run_cli_elevated("uninstall") {
-        Some(0) => {
-            if let Some(dir) = installed_dir() {
-                crate::imp::autostart::remove_if_points_into(&dir);
-            }
-            "File search removed. Files still in use are deleted at the next restart.".to_string()
-        }
+    in_background(|| match run_cli_elevated(TURN_OFF_ARGS) {
+        Some(0) => "File search is off. GroveShell stays installed".to_string(),
         Some(code) => format!("Removing failed (code {code}); see the cli log"),
         None => "Removing was cancelled".to_string(),
     });
@@ -314,7 +309,7 @@ impl Page for SearchPage {
                     let description = if busy {
                         "Working… (answer the administrator prompt if one is waiting)".to_string()
                     } else if on {
-                        "Files and folders on every drive show up in the overview's search".to_string()
+                        "Files and folders on every drive show up in the overview's search. Switching this off removes the indexing service only".to_string()
                     } else {
                         "Find files on every drive, like Everything. Installs GroveShell into Program Files and asks for administrator rights once".to_string()
                     };
@@ -434,6 +429,12 @@ mod tests {
     #[test]
     fn an_unreachable_search_process_is_reported() {
         assert!(rows_for(None, true).contains(&RowKind::Unreachable));
+    }
+
+    #[test]
+    fn switching_file_search_off_removes_only_the_service() {
+        // Not `uninstall`: that deletes GroveShell itself at the next reboot.
+        assert_eq!(TURN_OFF_ARGS, "remove-indexer");
     }
 
     #[test]
