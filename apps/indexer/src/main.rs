@@ -13,6 +13,10 @@
 mod usn;
 #[cfg(windows)]
 mod volume;
+#[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+mod service;
 
 #[cfg(windows)]
 fn dump(letter: &str) {
@@ -42,8 +46,16 @@ fn dump(letter: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
-    if args.get(1).map(String::as_str) == Some("--dump") {
-        dump(args.get(2).map(String::as_str).unwrap_or("C"));
+    {
+        if args.get(1).map(String::as_str) == Some("--dump") {
+            dump(args.get(2).map(String::as_str).unwrap_or("C"));
+            return;
+        }
+        let _log = groveshell_common::logging::init("indexer");
+        if let Err(e) = service::run() {
+            tracing::info!(error = %e, "not started by the service control manager");
+            println!("groveshell-indexer runs as the GroveShellIndexer service ({e}); use --dump <letter> to test by hand");
+        }
     }
     let _ = args;
 }
