@@ -7,3 +7,5 @@
 pub mod query;
 pub mod rank;
 pub mod index;
+pub mod journal;
+pub mod snapshot;
