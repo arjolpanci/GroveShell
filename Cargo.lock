@@ -471,6 +471,19 @@ name = "groveshell-motion"
 version = "0.1.0"
 
 [[package]]
+name = "groveshell-search"
+version = "0.1.0"
+dependencies = [
+ "groveshell-common",
+ "groveshell-ipc",
+ "groveshell-search-core",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "groveshell-search-core"
 version = "0.1.0"
 dependencies = [
