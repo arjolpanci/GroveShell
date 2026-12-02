@@ -405,6 +405,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "windows",
+ "windows-service",
 ]
 
 [[package]]

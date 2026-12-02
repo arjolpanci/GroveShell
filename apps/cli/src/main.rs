@@ -1,4 +1,7 @@
 #[cfg(windows)]
+mod install;
+
+#[cfg(windows)]
 mod imp {
     use clap::{Parser, Subcommand};
     use groveshell_common::Result;
@@ -35,6 +38,26 @@ mod imp {
         DumpState,
         /// Collects config, logs, and a state dump into a timestamped
         /// diagnostics bundle for attaching to a bug report.
+        /// Installs GroveShell into Program Files with its file search
+        /// service (run elevated).
+        Install {
+            /// Folder holding the built executables.
+            #[arg(long)]
+            source: std::path::PathBuf,
+            /// SID of the user the file search service will answer.
+            #[arg(long)]
+            user_sid: String,
+        },
+        /// Replaces the installed executables and restarts the file search
+        /// service (run elevated, with GroveShell stopped).
+        Update {
+            #[arg(long)]
+            source: std::path::PathBuf,
+        },
+        /// Restarts the file search service (run elevated).
+        RestartIndexer,
+        /// Removes the file search service and the install folder (run elevated).
+        Uninstall,
         Diagnostics {
             /// Directory to write the bundle into (a timestamped subfolder
             /// is created inside it). Defaults to `<data_dir>/diagnostics`.
@@ -55,6 +78,31 @@ mod imp {
             Command::ListMonitors => list_monitors(),
             Command::DumpState => dump_state(),
             Command::Diagnostics { out } => diagnostics(out),
+            Command::Install { source, user_sid } => elevated("install", || crate::install::install(&source, &user_sid)),
+            Command::Update { source } => elevated("update", || crate::install::update(&source)),
+            Command::RestartIndexer => elevated("restart-indexer", crate::install::restart_indexer),
+            Command::Uninstall => elevated("uninstall", crate::install::uninstall),
+        }
+    }
+
+    /// Runs an install step that needs administrator rights, reporting
+    /// the outcome; the process exit code tells a waiting caller whether
+    /// it worked.
+    fn elevated(what: &str, step: impl FnOnce() -> crate::install::Result<()>) -> Result<()> {
+        if !crate::install::is_elevated() {
+            println!("{what} needs administrator rights; run it from an elevated terminal");
+            std::process::exit(2);
+        }
+        match step() {
+            Ok(()) => {
+                println!("{what}: done");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!(step = what, error = %e, "install step failed");
+                println!("{what} failed: {e}");
+                std::process::exit(1);
+            }
         }
     }
 
