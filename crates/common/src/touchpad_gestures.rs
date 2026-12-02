@@ -24,6 +24,24 @@ pub const VALUES: [&str; 2] = ["ThreeFingerSlideEnabled", "FourFingerSlideEnable
 /// One setting as it was found: `None` if the value did not exist.
 pub type Setting = (String, Option<u32>);
 
+/// Whether switching the swipes off from `before` changes anything, and
+/// so whether Explorer must restart for Windows to stop acting on them:
+/// it reads these settings when it starts, not when they change
+/// (measured on the user's machine: with both at 0, Task View kept
+/// answering swipes until Explorer was restarted).
+pub fn needs_explorer_restart(before: &[Setting]) -> bool {
+    before.iter().any(|(_, value)| *value != Some(0))
+}
+
+/// What [`suppress`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Suppressed {
+    /// The swipes are now off in the settings.
+    pub off: bool,
+    /// They were on before, so Explorer has to restart to notice.
+    pub changed: bool,
+}
+
 /// `<data_dir>/touchpad-gestures`.
 pub fn path() -> crate::Result<PathBuf> {
     Ok(crate::paths::data_dir()?.join("touchpad-gestures"))
@@ -223,19 +241,22 @@ mod imp {
     }
 
     /// Turns Windows' own three- and four-finger swipes off, recording
-    /// what they were first. Returns whether they are now off.
-    pub fn suppress() -> bool {
-        let Ok(path) = path() else { return false };
-        let Some(live) = current() else { return false };
+    /// what they were first. Windows only stops acting on them once
+    /// Explorer restarts; `changed` says whether that is needed.
+    pub fn suppress() -> Suppressed {
+        let failed = Suppressed { off: false, changed: false };
+        let Ok(path) = path() else { return failed };
+        let Some(live) = current() else { return failed };
+        let changed = needs_explorer_restart(&live);
         // A record already on disk is from a run that never gave the
         // gestures back: the live zeros are ours, not the user's.
         if read(&path).is_none() && !write(&path, &live) {
-            return false;
+            return failed;
         }
         let off: Vec<Setting> = VALUES.iter().map(|n| (n.to_string(), Some(0))).collect();
         let ok = apply(&off);
-        tracing::info!(ok, before = ?live, "touchpad gestures: Windows' swipes switched off");
-        ok
+        tracing::info!(ok, changed, before = ?live, "touchpad gestures: Windows' swipes switched off");
+        Suppressed { off: ok, changed: ok && changed }
     }
 
     /// Puts the settings back as recorded. `None` if there was nothing
@@ -260,6 +281,16 @@ mod tests {
 
     fn both(three: Option<u32>, four: Option<u32>) -> Vec<Setting> {
         vec![(VALUES[0].to_string(), three), (VALUES[1].to_string(), four)]
+    }
+
+    /// Measured: Windows only stops acting on the swipes once Explorer
+    /// restarts after the change. A restart is only worth its disruption
+    /// when something was actually changed.
+    #[test]
+    fn explorer_restarts_only_when_a_swipe_was_still_on() {
+        assert!(!needs_explorer_restart(&both(Some(0), Some(0))));
+        assert!(needs_explorer_restart(&both(None, None)), "absent means the Windows default: on");
+        assert!(needs_explorer_restart(&both(Some(0), Some(1))));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub mod error;
+pub mod explorer;
 pub mod logging;
 pub mod paths;
 pub mod processes;

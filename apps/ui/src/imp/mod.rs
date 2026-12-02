@@ -180,6 +180,18 @@ pub fn main() -> Result<()> {
     // Must run before the first overview's dock is built.
     dock::init_pinned_list();
 
+    // Windows keeps acting on its own three- and four-finger swipes until
+    // Explorer restarts after they are switched off (measured: with both
+    // settings at "Nothing", Task View still answered every swipe). So
+    // they are switched off here, and Explorer restarted if that changed
+    // anything, before any window of ours exists or the taskbar is taken
+    // over below: restarting Explorer under a running shell would fight it
+    // for the taskbar and the work area. Once they are off this costs
+    // nothing; the restart only happens when they were on.
+    if config.input.touchpad_gestures && touchpad::present() && groveshell_common::touchpad_gestures::suppress().changed {
+        groveshell_common::explorer::restart();
+    }
+
     // SAFETY: every Win32 call below either has a call-site safety
     // comment or is a plain value/query with no aliasing or lifetime
     // requirements (e.g. `GetSystemMetrics`).

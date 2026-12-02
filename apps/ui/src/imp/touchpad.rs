@@ -346,6 +346,11 @@ fn probe() -> usize {
     pads
 }
 
+/// Whether this machine has a precision touchpad whose swipes can be read.
+pub(crate) fn present() -> bool {
+    probe() > 0
+}
+
 /// Subscribes `hwnd` to touchpad reports, foreground or not. Returns
 /// whether there is a pad whose swipes can be read.
 pub(crate) fn register(hwnd: HWND) -> bool {
