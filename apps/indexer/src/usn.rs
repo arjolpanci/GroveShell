@@ -12,10 +12,12 @@ use groveshell_search_core::journal::JournalRecord;
 pub const USN_REASON_CLOSE: u32 = 0x8000_0000;
 #[cfg(test)]
 pub const USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
+#[cfg(test)]
 pub const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
 pub const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
 pub const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
 pub const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
+#[cfg(test)]
 pub const USN_REASON_BASIC_INFO_CHANGE: u32 = 0x0000_8000;
 
 /// NTFS file reference numbers carry a 16-bit sequence number in their
