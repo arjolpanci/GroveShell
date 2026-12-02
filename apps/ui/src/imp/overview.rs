@@ -209,12 +209,11 @@ pub(crate) struct OverviewInstance {
     pub(crate) hover_thumb: Option<(isize, std::time::Instant)>,
     pub(crate) dock_apps: Vec<super::dock::DockApp>,
     pub(crate) dock_hover: Option<(usize, std::time::Instant)>,
-    /// Pointer x (overview-window coords) while it's over the dock bar,
-    /// else `None` — drives the dash's wave magnification. Kept separate
-    /// from `dock_hover` (which tracks the single hovered slot for the
-    /// glow) because the wave needs the continuous cursor position, not a
-    /// discrete slot.
-    pub(crate) dock_cursor_x: Option<i32>,
+    /// The dash's wave magnification, following the pointer while it is
+    /// over the dash. Kept separate from `dock_hover` (the single hovered
+    /// icon, for the ring) because the wave needs the continuous pointer
+    /// position and eases on its own clock.
+    pub(crate) dock_wave: super::dock::DockWave,
     pub(crate) search_query: String,
     /// When the composed overview may show itself, after being opened.
     ///
@@ -256,7 +255,7 @@ impl OverviewInstance {
             hover_thumb: None,
             dock_apps: Vec::new(),
             dock_hover: None,
-            dock_cursor_x: None,
+            dock_wave: super::dock::DockWave::new(),
             search_query: String::new(),
             reveal_at: None,
             ease_on_reveal: false,
@@ -1046,7 +1045,7 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
                 ov.close_after = None;
                 ov.dock_apps = dock_apps;
                 ov.dock_hover = None;
-                ov.dock_cursor_x = None;
+                ov.dock_wave.reset();
                 ov.mode = OverviewMode::Live { thumbs, cards };
                 // Start at the desktop and ease to the picker. At 0.0
                 // every preview sits exactly on its real window, so the
@@ -1307,7 +1306,7 @@ pub(crate) fn close_overview(monitor: &str, focus_after: Option<HWND>) {
         ov.window_pop_anim = None;
         ov.clear_thumb_hover();
         ov.dock_hover = None;
-        ov.dock_cursor_x = None;
+        ov.dock_wave.reset();
         ov.search_query.clear();
         Some((ov.hwnd, anchor_target))
     });
@@ -1422,9 +1421,9 @@ pub(crate) fn on_overview_right_click(monitor: &str, x: i32, y: i32) {
             tracing::info!("on_overview_right_click: overview not Open, ignoring");
             return None;
         }
-        let (_, slots, _) = super::dock::dock_layout(monitor, super::dock::pinned_count(&ov.dock_apps), ov.dock_apps.len());
-        tracing::info!(dock_apps = ov.dock_apps.len(), slots = slots.len(), "on_overview_right_click: dock layout");
-        let index = slots.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)?;
+        let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        tracing::info!(dock_apps = ov.dock_apps.len(), "on_overview_right_click: dock layout");
+        let index = super::dock::dash_hit(&geo, x, y)?;
         Some((ov.hwnd, index))
     });
     match hit {
@@ -1519,10 +1518,8 @@ pub(crate) fn on_overview_click(monitor: &str, x: i32, y: i32) {
         if !matches!(ov.mode, OverviewMode::Live { .. }) {
             return None;
         }
-        let (_, slots, _) = super::dock::dock_layout(monitor, super::dock::pinned_count(&ov.dock_apps), ov.dock_apps.len());
-        slots
-            .iter()
-            .position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        super::dock::dash_hit(&geo, x, y)
     });
     if let Some(index) = dock_hit {
         super::dock::activate_dock_app(monitor, index);
@@ -1613,8 +1610,8 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
         // drag; a press on a running-but-unpinned icon (or missing the
         // dock entirely) falls through unchanged — handled entirely as
         // a click on release (see `on_overview_click`).
-        let (_, dock_slots, _) = super::dock::dock_layout(monitor, super::dock::pinned_count(&ov.dock_apps), ov.dock_apps.len());
-        let dock_hit = dock_slots.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+        let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        let dock_hit = super::dock::dash_hit(&geo, x, y);
         if let Some(index) = dock_hit {
             let is_pinned = ov.dock_apps.get(index).is_some_and(|a| a.launch_path.is_some());
             if is_pinned {
@@ -1626,7 +1623,7 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
                     cur_y: y,
                     max_delta: 0,
                     from_index: index,
-                    icon: ov.dock_apps.get(index).and_then(|a| a.icon),
+                    icon: ov.dock_apps.get(index).and_then(|a| a.icon.clone()),
                 });
                 return Some((ov.hwnd, false));
             }
@@ -1901,12 +1898,19 @@ pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
             return None;
         };
 
-        // Dock icons take priority: a dock slot is never also a window
+        // The wave follows the pointer anywhere over the dash, risen
+        // icons included, and lies flat while an icon is being dragged so
+        // the drop position matches the dash as drawn. The hit-test then
+        // runs on the dash as it is about to be drawn.
+        let over_dash = {
+            let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+            super::dock::dash_contains(&geo, x, y)
+        };
+        let wave_changed = ov.dock_wave.set_pointer((over_dash && ov.dock_drag.is_none()).then_some(x));
+        let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        // Dock icons take priority: a dock icon is never also a window
         // preview, so at most one of `hovered`/`dock_hit` is ever Some.
-        let (dock_bar_rect, dock_slots, _) = super::dock::dock_layout(monitor, super::dock::pinned_count(&ov.dock_apps), ov.dock_apps.len());
-        let dock_hit = dock_slots
-            .iter()
-            .position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+        let dock_hit = super::dock::dash_hit(&geo, x, y);
 
         let hovered = if dock_hit.is_some() {
             None
@@ -1919,25 +1923,13 @@ pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
         };
 
         let old_hover = ov.hover_thumb.map(|(hwnd, _)| hwnd);
-        let mut changed = false;
+        let mut changed = wave_changed;
         if old_hover != hovered {
             ov.hover_thumb = hovered.map(|hwnd| (hwnd, Instant::now()));
             changed = true;
         }
         if ov.dock_hover.map(|(i, _)| i) != dock_hit {
             ov.dock_hover = dock_hit.map(|i| (i, Instant::now()));
-            changed = true;
-        }
-        // Track the continuous cursor x while it's anywhere over the dock
-        // bar (not just on a slot) so the wave magnification follows it —
-        // a change here repaints the dock chrome below, and moving off the
-        // bar clears it back to a flat dash.
-        let new_dock_cursor_x = {
-            let r = dock_bar_rect;
-            (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(x)
-        };
-        if ov.dock_cursor_x != new_dock_cursor_x {
-            ov.dock_cursor_x = new_dock_cursor_x;
             changed = true;
         }
         if changed {
@@ -2755,13 +2747,10 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         // already accounts for the card's own position), so no
         // `place()` transform — the dock doesn't carousel-shift or zoom
         // with the cards.
-        let (dock_bar_rect, dock_slots, dock_divider) =
-            super::dock::dock_layout(monitor, super::dock::pinned_count(&ov.dock_apps), ov.dock_apps.len());
-        // Wave magnification: `draw_slots` are the magnified, bottom-
-        // anchored rects the icons render at as they ride the pointer; the
-        // base `dock_slots` are what got hit-tested and where the running
-        // dots stay pinned. Each icon carries both.
-        let dock_draw_slots = super::dock::wave_slots(&dock_slots, ov.dock_cursor_x, 1.0);
+        // The dash as drawn, wave and all (see `dock::dash_geometry`);
+        // its icon rects are what the pointer was hit-tested against.
+        let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        let dock_bar_rect = super::dock::round_rect(geo.bar);
 
         // The dock flies in and out with the windows: it slides up from
         // the monitor's bottom edge — where the desktop dock sits — into
@@ -2774,10 +2763,6 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         // `"overview"` and there is no desktop dock at all, and lands in
         // the same place either way because a desktop dock seats flush at
         // that edge.
-        //
-        // Only the *drawn* rects move. The base slots keep hit-testing
-        // where the dock comes to rest, exactly as they already do for the
-        // magnification wave.
         let dock_settle = p;
         let monitor_bottom = super::monitors::monitors_sorted_by_x()
             .iter()
@@ -2787,23 +2772,21 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         let dock_dy = dock_slide_offset(dock_settle, dock_bar_rect.top, monitor_bottom);
         let slide = |r: RECT| RECT { top: r.top + dock_dy, bottom: r.bottom + dock_dy, ..r };
         let dock_bar_rect = slide(dock_bar_rect);
-        let dock_divider = dock_divider.map(slide);
-        let dock_slots: Vec<RECT> = dock_slots.into_iter().map(slide).collect();
-        let dock_draw_slots: Vec<RECT> = dock_draw_slots.into_iter().map(slide).collect();
+        let dock_divider = geo.divider.map(|d| slide(super::dock::round_rect(d)));
         let dock_icons: Vec<(RECT, RECT, HICON, usize)> = ov
             .dock_apps
             .iter()
             .enumerate()
             .filter_map(|(i, app)| {
-                let draw = *dock_draw_slots.get(i)?;
-                let base = *dock_slots.get(i)?;
-                app.icon.map(|icon| (draw, base, icon, app.windows.len()))
+                let icon = *geo.icons.get(i)?;
+                let dots = super::dock::dot_anchor(icon, *geo.resting.get(i)?);
+                app.icon.as_ref().map(|h| (slide(super::dock::round_rect(icon)), slide(dots), h.hicon(), app.windows.len()))
             })
             .collect();
         let dock_hover_glow = ov.dock_hover.and_then(|(i, started)| {
-            let rect = dock_draw_slots.get(i)?;
+            let rect = super::dock::ring_rect(*geo.icons.get(i)?, reference_dpi());
             let intensity = ease_out(progress_dur(started, WINDOW_HOVER_GLOW_DURATION));
-            Some((*rect, intensity))
+            Some((slide(super::dock::round_rect(rect)), intensity))
         });
         let dock = (!ov.dock_apps.is_empty()).then_some((dock_bar_rect, dock_icons, dock_hover_glow, dock_divider));
 
@@ -2813,7 +2796,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         // query (see the paint site).
         let search = ov.search_query.clone();
         let dock_drag_ghost = ov.dock_drag.as_ref().and_then(|drag| {
-            drag.icon.map(|icon| (drag.cur_x, drag.cur_y, icon))
+            drag.icon.as_ref().map(|icon| (drag.cur_x, drag.cur_y, icon.hicon()))
         });
         Some((cards, snapshots, placeholders, icons, ghost, hover_glow, thumb_hover_glow, dock, search, dock_drag_ghost))
     });
@@ -3770,9 +3753,10 @@ pub(crate) fn on_animation_tick(monitor: &str) {
         let thumb_hover_easing = ov
             .hover_thumb
             .is_some_and(|(_, started)| progress_dur(started, WINDOW_HOVER_GLOW_DURATION) < 1.0);
-        let dock_hover_easing = ov
-            .dock_hover
-            .is_some_and(|(_, started)| progress_dur(started, WINDOW_HOVER_GLOW_DURATION) < 1.0);
+        let dock_hover_easing = ov.dock_wave.is_easing()
+            || ov
+                .dock_hover
+                .is_some_and(|(_, started)| progress_dur(started, WINDOW_HOVER_GLOW_DURATION) < 1.0);
         let pop_active = ov.window_pop_anim.is_some();
         let keep_timer = fade_running
             || waiting_to_reveal

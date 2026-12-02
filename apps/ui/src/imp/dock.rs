@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, IPersistFile, STGM_READ};
@@ -76,7 +77,7 @@ const DOCK_MAX_APPS: usize = 14;
 /// One dock entry: a pinned shortcut, a running-but-unpinned app, or
 /// both at once (a pinned app that's also currently running).
 pub(crate) struct DockApp {
-    pub(crate) icon: Option<HICON>,
+    pub(crate) icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
     /// The pinned shortcut's own path, `ShellExecute`-launched directly
     /// (letting Explorer's own shortcut resolution handle working
     /// directory, arguments, elevation prompts, and so on) — `None` for
@@ -204,86 +205,248 @@ pub(crate) fn dock_layout(monitor: &str, pinned_count: usize, total_count: usize
 /// dash sits inside the busier overview.
 const DASH_MAX_SCALE: f32 = 1.5;
 
-/// Smooth wave-magnification factor (>= 1.0) for a dash icon whose center
-/// is `distance` px from the pointer, peaking at [`DASH_MAX_SCALE`] and
-/// easing back to 1.0 with a Gaussian falloff of width `sigma`. Pure.
-pub(crate) fn dash_magnify_factor(distance: f32, sigma: f32) -> f32 {
-    let sigma = sigma.max(1.0);
-    let x = distance / sigma;
-    1.0 + (DASH_MAX_SCALE - 1.0) * (-0.5 * x * x).exp()
-}
-
-/// The overview dash's icon slots with the macOS-style wave applied: each
-/// icon stays centered on its fixed base slot and bottom-anchored to that
-/// slot's bottom edge (so it grows upward), scaled by [`dash_magnify_factor`]
-/// of its center's distance to `cursor_x`. `progress` (0..1) eases the whole
-/// effect in/out. `cursor_x` of `None` returns the slots unchanged (a flat
-/// dash). Base slots are left untouched for hit-testing — only the drawn
-/// rects move. Pure.
-pub(crate) fn wave_slots(slots: &[RECT], cursor_x: Option<i32>, progress: f32) -> Vec<RECT> {
+/// A dock row's icons with the macOS-style wave applied, as the rects to
+/// draw them at.
+///
+/// Each icon grows with a Gaussian falloff of its *resting* centre's
+/// distance to `cursor_x`, peaking at `max_scale`, and stays square and
+/// bottom-anchored so it rises out of the bar. Growth pushes the neighbours outward instead of being taken
+/// out of them: no icon is ever drawn smaller than it rests, and every
+/// gap (including the wider one around the pinned/running divider) keeps
+/// its resting width. The row is then placed so the point under the
+/// pointer stays under the pointer, which is what keeps the highlighted
+/// and clicked icon the one the pointer is visibly on (see
+/// [`row_index_at`]).
+///
+/// `progress` (0..1) eases the whole effect in and out; at 0, or with no
+/// cursor, the result is the resting row. `slots` must be equal-sized
+/// and in left-to-right order, as `dock_layout` returns them. Pure.
+pub(crate) fn magnify_row(slots: &[RECT], cursor_x: Option<f32>, progress: f32, max_scale: f32) -> Vec<D2D_RECT_F> {
+    let resting = |s: &RECT| D2D_RECT_F {
+        left: s.left as f32,
+        top: s.top as f32,
+        right: s.right as f32,
+        bottom: s.bottom as f32,
+    };
     let progress = progress.clamp(0.0, 1.0);
     let (Some(cursor), false) = (cursor_x, progress == 0.0 || slots.is_empty()) else {
-        return slots.to_vec();
+        return slots.iter().map(resting).collect();
     };
 
-    let n = slots.len();
-    let base = (slots[0].right - slots[0].left).max(1);
-    let row_left = slots[0].left;
-    let row_right = slots[n - 1].right;
-    let gap = if n > 1 { slots[1].left - slots[0].right } else { 0 };
-    let sigma = base as f32 * 1.3;
-
-    // Each icon's desired scale, from its *base* centre so the wave's
-    // shape doesn't chase its own output frame to frame.
-    let scales: Vec<f32> = slots
+    let base = (slots[0].right - slots[0].left).max(1) as f32;
+    let sigma = base * 1.3;
+    let widths: Vec<f32> = slots
         .iter()
         .map(|s| {
-            let cx = (s.left + s.right) / 2;
-            let target = dash_magnify_factor((cursor - cx).abs() as f32, sigma);
-            1.0 + (target - 1.0) * progress
+            let centre = (s.left + s.right) as f32 / 2.0;
+            let x = (cursor - centre) / sigma;
+            let target = 1.0 + (max_scale - 1.0) * (-0.5 * x * x).exp();
+            base * (1.0 + (target - 1.0) * progress)
         })
         .collect();
+    let gaps: Vec<f32> = slots.windows(2).map(|p| (p[1].left - p[0].right) as f32).collect();
 
-    // Redistribute a *fixed* total width in proportion to those scales,
-    // rather than growing each icon in place. Growing in place is what
-    // made magnified icons overlap their neighbours and made hovering one
-    // icon look like it hovered several. Holding the total constant also
-    // means the row can never spill outside the dock card.
-    let total_gaps = gap * (n as i32 - 1);
-    let available = (row_right - row_left - total_gaps).max(n as i32);
-    let sum: f32 = scales.iter().sum();
-    let mut widths: Vec<i32> = scales
+    // Left edges of the magnified row, relative to its own start.
+    let mut lefts = Vec::with_capacity(slots.len());
+    let mut x = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        lefts.push(x);
+        x += w + gaps.get(i).copied().unwrap_or(0.0);
+    }
+
+    // Where the pointer's resting position lands in the magnified row:
+    // proportionally inside an icon, one-to-one across a gap or past
+    // either end. Continuous across every boundary, so the row never
+    // jumps as the pointer moves.
+    let n = slots.len();
+    let first = slots[0].left as f32;
+    let last = slots[n - 1].right as f32;
+    let mapped = if cursor < first {
+        cursor - first
+    } else if cursor >= last {
+        lefts[n - 1] + widths[n - 1] + (cursor - last)
+    } else {
+        let k = slots.iter().rposition(|s| s.left as f32 <= cursor).unwrap_or(0);
+        let into = cursor - slots[k].left as f32;
+        if into < base {
+            lefts[k] + into / base * widths[k]
+        } else {
+            lefts[k] + widths[k] + (into - base)
+        }
+    };
+    let origin = cursor - mapped;
+
+    slots
         .iter()
-        .map(|scale| ((available as f32) * (scale / sum)).floor().max(1.0) as i32)
-        .collect();
+        .zip(lefts.iter().zip(&widths))
+        .map(|(s, (&left, &w))| D2D_RECT_F {
+            left: origin + left,
+            top: s.bottom as f32 - w,
+            right: origin + left + w,
+            bottom: s.bottom as f32,
+        })
+        .collect()
+}
 
-    // Hand the floor()'d remainder to the widest slots first, so the
-    // rounding never comes out of the icon the pointer is actually on.
-    let mut remainder = available - widths.iter().sum::<i32>();
-    if remainder > 0 {
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| scales[b].partial_cmp(&scales[a]).unwrap_or(std::cmp::Ordering::Equal));
-        for &i in order.iter().cycle().take(remainder.max(0) as usize) {
-            widths[i] += 1;
-            remainder -= 1;
-            if remainder == 0 {
-                break;
+/// Which of a row's drawn icons the pointer at `x` is on: the icon it is
+/// over, or across a gap whichever icon is nearer, so moving between two
+/// icons hands the hover straight from one to the other instead of
+/// dropping it. `None` past either end of the row.
+pub(crate) fn row_index_at(rects: &[D2D_RECT_F], x: f32) -> Option<usize> {
+    let (first, last) = (rects.first()?, rects.last()?);
+    if x < first.left || x >= last.right {
+        return None;
+    }
+    let i = rects.windows(2).position(|p| x < (p[0].right + p[1].left) / 2.0).unwrap_or(rects.len() - 1);
+    Some(i)
+}
+
+/// How long the dash's wave takes to rise when the pointer arrives and to
+/// settle when it leaves.
+const DASH_WAVE_MS: u64 = super::design::motion::FAST_MS as u64;
+
+/// The dash's wave magnification over time: where it is centred and how
+/// far it has risen.
+///
+/// The centre outlives the pointer. When the pointer leaves, the wave
+/// settles back around the spot it left from rather than snapping flat,
+/// so leaving the dash looks like the reverse of arriving.
+pub(crate) struct DockWave {
+    cursor: Option<f32>,
+    from: f32,
+    to: f32,
+    started: std::time::Instant,
+}
+
+impl DockWave {
+    pub(crate) fn new() -> Self {
+        Self { cursor: None, from: 0.0, to: 0.0, started: std::time::Instant::now() }
+    }
+
+    /// How far the wave has risen, 0..1, eased.
+    pub(crate) fn progress(&self) -> f32 {
+        let t = super::util::progress_dur(self.started, std::time::Duration::from_millis(DASH_WAVE_MS));
+        self.from + (self.to - self.from) * super::util::ease_out(t) as f32
+    }
+
+    /// The x the wave is centred on, kept while it settles after the
+    /// pointer has gone.
+    pub(crate) fn cursor(&self) -> Option<f32> {
+        self.cursor
+    }
+
+    /// Whether the wave is still rising or settling, so the caller keeps
+    /// its animation timer running.
+    pub(crate) fn is_easing(&self) -> bool {
+        self.started.elapsed() < std::time::Duration::from_millis(DASH_WAVE_MS) && self.from != self.to
+    }
+
+    /// The pointer is at `x` over the dash, or (`None`) no longer over
+    /// it. Returns whether anything visible changed.
+    pub(crate) fn set_pointer(&mut self, x: Option<i32>) -> bool {
+        match x {
+            Some(x) => {
+                let moved = self.cursor != Some(x as f32);
+                self.cursor = Some(x as f32);
+                self.retarget(1.0) || moved
             }
+            None => self.retarget(0.0),
         }
     }
 
-    // Lay the row out left to right. Each icon stays bottom-anchored to
-    // its base slot so the wave grows upward out of the dock.
-    let mut x = row_left;
-    slots
-        .iter()
-        .zip(&widths)
-        .map(|(s, &w)| {
-            let r = RECT { left: x, top: s.bottom - w, right: x + w, bottom: s.bottom };
-            x += w + gap;
-            r
-        })
-        .collect()
+    /// Flat at once, with no settle: for a dash that is being rebuilt or
+    /// closed.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn retarget(&mut self, to: f32) -> bool {
+        if self.to == to {
+            return false;
+        }
+        self.from = self.progress();
+        self.to = to;
+        self.started = std::time::Instant::now();
+        true
+    }
+}
+
+/// The dash as it is drawn right now: the bar, each icon's magnified
+/// rect, the divider, and each icon's resting slot (where its
+/// running dots sit vertically).
+///
+/// The bar grows with the wave so magnified icons never hang off its
+/// ends. Every hit-test goes through [`dash_hit`] on this same value, so
+/// what is highlighted and clicked is always what is drawn.
+pub(crate) struct DashGeometry {
+    pub(crate) bar: D2D_RECT_F,
+    pub(crate) icons: Vec<D2D_RECT_F>,
+    pub(crate) resting: Vec<RECT>,
+    pub(crate) divider: Option<D2D_RECT_F>,
+}
+
+pub(crate) fn dash_geometry(monitor: &str, apps: &[DockApp], wave: &DockWave) -> DashGeometry {
+    let pinned = pinned_count(apps);
+    let (bar, resting, divider) = dock_layout(monitor, pinned, apps.len());
+    let icons = magnify_row(&resting, wave.cursor(), wave.progress(), DASH_MAX_SCALE);
+    let pad_x = scaled(DOCK_PADDING_X, super::state::reference_dpi()) as f32;
+    let mut bar = D2D_RECT_F { left: bar.left as f32, top: bar.top as f32, right: bar.right as f32, bottom: bar.bottom as f32 };
+    if let (Some(first), Some(last)) = (icons.first(), icons.last()) {
+        bar.left = bar.left.min(first.left - pad_x);
+        bar.right = bar.right.max(last.right + pad_x);
+    }
+    // The divider stays centred in the gap it sits in, wherever the wave
+    // has moved that gap to.
+    let divider = divider.and_then(|d| {
+        let (before, after) = (icons.get(pinned.checked_sub(1)?)?, icons.get(pinned)?);
+        let half = (d.right - d.left) as f32 / 2.0;
+        let centre = (before.right + after.left) / 2.0;
+        Some(D2D_RECT_F { left: centre - half, top: d.top as f32, right: centre + half, bottom: d.bottom as f32 })
+    });
+    DashGeometry { bar, icons, resting, divider }
+}
+
+/// Whether `(x, y)` is over the dash at all: the bar, or the part of a
+/// magnified icon that has risen above it. Leaving the bar's top edge
+/// onto a risen icon must still count, or the icon would shrink back out
+/// from under the pointer the moment it reached it.
+pub(crate) fn dash_contains(geo: &DashGeometry, x: i32, y: i32) -> bool {
+    let (x, y) = (x as f32, y as f32);
+    let in_bar = x >= geo.bar.left && x < geo.bar.right && y >= geo.bar.top && y < geo.bar.bottom;
+    in_bar || geo.icons.iter().any(|r| x >= r.left && x < r.right && y >= r.top && y < geo.bar.bottom)
+}
+
+/// The dash icon under `(x, y)`, if any — see [`row_index_at`] for how
+/// the gaps between icons are shared out.
+pub(crate) fn dash_hit(geo: &DashGeometry, x: i32, y: i32) -> Option<usize> {
+    if !dash_contains(geo, x, y) {
+        return None;
+    }
+    row_index_at(&geo.icons, x as f32)
+}
+
+/// An icon's rect converted for GDI, rounded to the nearest pixel.
+pub(crate) fn round_rect(r: D2D_RECT_F) -> RECT {
+    RECT { left: r.left.round() as i32, top: r.top.round() as i32, right: r.right.round() as i32, bottom: r.bottom.round() as i32 }
+}
+
+/// The rect an icon's running dots are centred under: the icon's drawn
+/// span, at its resting slot's height. The dots follow their icon
+/// sideways as the wave spreads the row, but stay on the bar.
+pub(crate) fn dot_anchor(icon: D2D_RECT_F, resting: RECT) -> RECT {
+    let drawn = round_rect(icon);
+    RECT { left: drawn.left, right: drawn.right, ..resting }
+}
+
+/// Gap between a hovered icon and the ring drawn around it (96-DPI), so
+/// the ring frames the art instead of cutting into icons that fill
+/// their whole square.
+const DOCK_RING_GAP: i32 = 3;
+
+/// The hover ring's rect for an icon drawn at `icon`.
+pub(crate) fn ring_rect(icon: D2D_RECT_F, dpi: u32) -> D2D_RECT_F {
+    let gap = scaled(DOCK_RING_GAP, dpi) as f32;
+    D2D_RECT_F { left: icon.left - gap, top: icon.top - gap, right: icon.right + gap, bottom: icon.bottom + gap }
 }
 
 /// Whether a dock entry should show a running-indicator dot beneath it.
@@ -556,46 +719,6 @@ fn resolve_shortcut_target(lnk_path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Icon via the shortcut's own explicit icon location
-/// (`IShellLinkW::GetIconLocation`), extracted directly from that
-/// resource with `ExtractIconExW` — bypasses the shell's icon-decoration
-/// pipeline entirely (that's what adds the arrow overlay for `.lnk`
-/// files, and what `file_icon`-on-the-resolved-target can't reach for a
-/// shortcut like File Explorer's, whose target path resolves to nothing
-/// useful but which sets an explicit icon location instead). `None` if
-/// the shortcut has no icon location set (common for ordinary app
-/// shortcuts, which fall back to the resolved target's icon instead —
-/// see `build_dock_apps`) or if extraction fails.
-fn shortcut_icon(lnk_path: &Path) -> Option<HICON> {
-    // SAFETY: same COM contract as `resolve_shortcut_target`; every
-    // handle here is either released by its own COM wrapper or, for the
-    // extracted `HICON`, owned by the caller from here on.
-    unsafe {
-        let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist_file: IPersistFile = shell_link.cast().ok()?;
-        let wide: Vec<u16> = lnk_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        persist_file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
-
-        let mut icon_path_buf = [0u16; 260];
-        let mut icon_index: i32 = 0;
-        shell_link.GetIconLocation(&mut icon_path_buf, &mut icon_index).ok()?;
-        let len = icon_path_buf.iter().position(|&c| c == 0).unwrap_or(0);
-        if len == 0 {
-            return None;
-        }
-        let icon_path: Vec<u16> = icon_path_buf[..len].iter().copied().chain(std::iter::once(0)).collect();
-        let mut large_icon = HICON::default();
-        let extracted = windows::Win32::UI::Shell::ExtractIconExW(
-            PCWSTR(icon_path.as_ptr()),
-            icon_index,
-            Some(&mut large_icon),
-            None,
-            1,
-        );
-        (extracted > 0 && !large_icon.is_invalid()).then_some(large_icon)
-    }
-}
-
 fn taskbar_pinned_shortcuts() -> Vec<PathBuf> {
     let Some(appdata) = std::env::var_os("APPDATA") else {
         return Vec::new();
@@ -644,17 +767,12 @@ pub(crate) fn build_dock_apps(live: &[groveshell_window_model::WindowRecord]) ->
                 .collect(),
             None => Vec::new(),
         };
-        // Prefer the shortcut's own explicit icon location if it set one
-        // (handles special shortcuts like File Explorer's, whose target
-        // path doesn't resolve to anything icon-bearing but which sets
-        // an explicit icon resource) — falls through to the target
-        // executable's own icon (no shortcut-arrow overlay, unlike
-        // asking the shell for the `.lnk` file's icon directly), and
-        // only as a last resort the `.lnk` itself (still an icon, just
-        // possibly with the overlay).
-        let icon = shortcut_icon(&lnk)
-            .or_else(|| target_path.as_deref().and_then(file_icon))
-            .or_else(|| file_icon(&lnk));
+        // The shell renders a shortcut as its app, without the arrow
+        // overlay, and resolves virtual shortcuts like File Explorer's
+        // (whose target path is empty) on its own. The target is only a
+        // fallback for a shortcut the shell cannot render.
+        let icon = super::app_icons::for_path(&lnk)
+            .or_else(|| target_path.as_deref().and_then(super::app_icons::for_path));
         apps.push(DockApp {
             icon,
             launch_path: Some(lnk),
@@ -692,13 +810,7 @@ pub(crate) fn build_dock_apps(live: &[groveshell_window_model::WindowRecord]) ->
             .filter(|(j, _)| !claimed[*j] && keys[*j].as_deref() == Some(key))
             .map(|(_, w)| w.hwnd)
             .collect();
-        let hwnd = HWND(window.hwnd as *mut c_void);
-        let icon = if window.class == super::app_identity::UWP_FRAME_CLASS {
-            super::app_identity::uwp_window_icon(hwnd)
-        } else {
-            None
-        }
-        .or_else(|| super::overview::window_icon_large(hwnd));
+        let icon = super::app_icons::for_window(window.hwnd, window.pid);
         apps.push(DockApp {
             icon,
             launch_path: None,
@@ -887,7 +999,7 @@ pub(crate) struct DockDrag {
     /// the duration of one drag — the pinned list isn't rebuilt mid-drag).
     pub(crate) from_index: usize,
     /// Ghost icon to draw at the cursor while dragging.
-    pub(crate) icon: Option<HICON>,
+    pub(crate) icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
 }
 
 /// Ends a drag that moved past the click threshold (the caller already
@@ -1045,73 +1157,142 @@ mod tests {
         assert_eq!(icon_center - first_center, last_center - icon_center);
     }
 
-    /// Three 40px slots with a 10px gap, row spanning x=0..140.
+    /// Four 40px slots: 10px gaps, except a wider 30px one between the
+    /// second and third, the way the pinned/running divider widens it.
     fn row() -> Vec<RECT> {
         vec![
             RECT { left: 0, top: 0, right: 40, bottom: 40 },
             RECT { left: 50, top: 0, right: 90, bottom: 40 },
-            RECT { left: 100, top: 0, right: 140, bottom: 40 },
+            RECT { left: 120, top: 0, right: 160, bottom: 40 },
+            RECT { left: 170, top: 0, right: 210, bottom: 40 },
         ]
     }
 
+    fn width(r: &D2D_RECT_F) -> f32 {
+        r.right - r.left
+    }
+
+    /// Every cursor position worth trying: off both ends, and every
+    /// half pixel across the row.
+    fn cursors() -> impl Iterator<Item = f32> {
+        (-60..540).map(|i| i as f32 * 0.5)
+    }
+
     #[test]
-    fn wave_slots_never_overlap_at_any_cursor_position() {
-        // The old wave grew each icon around its fixed centre, so a
-        // magnified icon ate into its neighbours — the overlap that made
-        // hovering one icon look like it hovered the others.
+    fn magnify_row_at_zero_progress_is_the_resting_row() {
         let slots = row();
-        for cursor in -20..160 {
-            let waved = wave_slots(&slots, Some(cursor), 1.0);
-            for pair in waved.windows(2) {
-                assert!(
-                    pair[0].right <= pair[1].left,
-                    "slots overlap at cursor {cursor}: {:?} then {:?}",
-                    pair[0],
-                    pair[1]
-                );
+        let rects = magnify_row(&slots, Some(65.0), 0.0, 1.5);
+        for (s, r) in slots.iter().zip(&rects) {
+            assert_eq!((r.left, r.top, r.right, r.bottom), (s.left as f32, s.top as f32, s.right as f32, s.bottom as f32));
+        }
+    }
+
+    #[test]
+    fn magnify_row_with_no_cursor_is_the_resting_row() {
+        let slots = row();
+        let rects = magnify_row(&slots, None, 1.0, 1.5);
+        for (s, r) in slots.iter().zip(&rects) {
+            assert_eq!((r.left, r.right), (s.left as f32, s.right as f32));
+        }
+    }
+
+    #[test]
+    fn magnify_row_never_shrinks_an_icon_below_its_resting_size() {
+        // The fixed-width wave took the hovered icon's growth out of its
+        // neighbours, so they visibly shrank as the pointer approached.
+        let slots = row();
+        for cursor in cursors() {
+            for r in magnify_row(&slots, Some(cursor), 1.0, 1.5) {
+                assert!(width(&r) >= 40.0 - 1e-3, "icon shrank to {} at cursor {cursor}", width(&r));
             }
         }
     }
 
     #[test]
-    fn wave_slots_keep_the_row_within_its_original_bounds() {
-        // A fixed-width dock: the wave redistributes width rather than
-        // growing the row, so icons can never spill outside the card.
+    fn magnify_row_keeps_every_gap_and_never_overlaps() {
         let slots = row();
-        let (left, right) = (slots[0].left, slots[slots.len() - 1].right);
-        for cursor in -20..160 {
-            let waved = wave_slots(&slots, Some(cursor), 1.0);
-            assert!(waved[0].left >= left, "row spilled left at cursor {cursor}");
-            assert!(waved[waved.len() - 1].right <= right, "row spilled right at cursor {cursor}");
+        for cursor in cursors() {
+            let rects = magnify_row(&slots, Some(cursor), 1.0, 1.5);
+            for (i, pair) in rects.windows(2).enumerate() {
+                let resting_gap = (slots[i + 1].left - slots[i].right) as f32;
+                let gap = pair[1].left - pair[0].right;
+                assert!((gap - resting_gap).abs() < 1e-3, "gap {i} became {gap} at cursor {cursor}");
+            }
         }
     }
 
     #[test]
-    fn wave_slots_make_the_icon_under_the_pointer_the_largest() {
+    fn magnify_row_grows_icons_upward_from_their_resting_bottom() {
         let slots = row();
-        let waved = wave_slots(&slots, Some(20), 1.0);
-        let width = |r: &RECT| r.right - r.left;
-        assert!(width(&waved[0]) > width(&waved[1]));
-        assert!(width(&waved[1]) > width(&waved[2]));
-    }
-
-    #[test]
-    fn wave_slots_stay_bottom_anchored_so_icons_grow_upward() {
-        let slots = row();
-        let waved = wave_slots(&slots, Some(20), 1.0);
-        for (base, w) in slots.iter().zip(&waved) {
-            assert_eq!(base.bottom, w.bottom, "every icon stays bottom-anchored");
+        let rects = magnify_row(&slots, Some(20.0), 1.0, 1.5);
+        for (s, r) in slots.iter().zip(&rects) {
+            assert_eq!(r.bottom, s.bottom as f32);
+            assert!((r.bottom - r.top - width(r)).abs() < 1e-3, "icons stay square");
         }
-        // The icon under the pointer is the one that grows upward; in a
-        // fixed-width row the others give up the width it gains.
-        assert!(waved[0].top < slots[0].top);
+        assert!(rects[0].top < slots[0].top as f32);
     }
 
     #[test]
-    fn wave_slots_at_zero_progress_match_the_flat_row() {
+    fn magnify_row_makes_the_icon_under_the_pointer_the_largest() {
         let slots = row();
-        let waved = wave_slots(&slots, Some(20), 0.0);
-        assert_eq!(waved, slots);
+        for (i, s) in slots.iter().enumerate() {
+            let cursor = (s.left + s.right) as f32 / 2.0;
+            let rects = magnify_row(&slots, Some(cursor), 1.0, 1.5);
+            let largest = (0..rects.len()).max_by(|&a, &b| width(&rects[a]).total_cmp(&width(&rects[b]))).unwrap();
+            assert_eq!(largest, i);
+            assert!((width(&rects[i]) - 60.0).abs() < 1e-3, "the crest reaches max_scale");
+        }
+    }
+
+    #[test]
+    fn magnify_row_keeps_the_point_under_the_pointer_under_it() {
+        // Whatever part of an icon the pointer rests on stays under the
+        // pointer as the row magnifies. Without this the drawn icons
+        // slide out from under the pointer, and what is highlighted or
+        // clicked is not what the pointer appears to be on.
+        let slots = row();
+        for s in &slots {
+            for along in [0.0f32, 0.1, 0.5, 0.9, 0.999] {
+                let cursor = s.left as f32 + along * 40.0;
+                let i = slots.iter().position(|x| x.left == s.left).unwrap();
+                let r = magnify_row(&slots, Some(cursor), 1.0, 1.5)[i];
+                let drawn_along = (cursor - r.left) / width(&r);
+                assert!((drawn_along - along).abs() < 1e-3, "slot {i} at {along}: drawn at {drawn_along}");
+            }
+        }
+    }
+
+    #[test]
+    fn magnify_row_moves_smoothly_with_the_pointer() {
+        // No jumps as the pointer crosses from one icon or gap into the
+        // next: half a pixel of pointer travel moves no edge by more than
+        // a couple of pixels.
+        let slots = row();
+        let mut previous = magnify_row(&slots, Some(-30.0), 1.0, 1.5);
+        for cursor in cursors() {
+            let rects = magnify_row(&slots, Some(cursor), 1.0, 1.5);
+            for (a, b) in previous.iter().zip(&rects) {
+                assert!((a.left - b.left).abs() < 2.0 && (a.right - b.right).abs() < 2.0, "jump at cursor {cursor}");
+            }
+            previous = rects;
+        }
+    }
+
+    #[test]
+    fn row_index_at_picks_the_icon_or_the_nearer_side_of_a_gap() {
+        let rects: Vec<D2D_RECT_F> = row()
+            .iter()
+            .map(|s| D2D_RECT_F { left: s.left as f32, top: s.top as f32, right: s.right as f32, bottom: s.bottom as f32 })
+            .collect();
+        assert_eq!(row_index_at(&rects, 20.0), Some(0));
+        assert_eq!(row_index_at(&rects, 44.0), Some(0), "left half of a gap belongs to the left icon");
+        assert_eq!(row_index_at(&rects, 46.0), Some(1), "right half to the right one");
+        assert_eq!(row_index_at(&rects, 104.0), Some(1));
+        assert_eq!(row_index_at(&rects, 106.0), Some(2));
+        assert_eq!(row_index_at(&rects, 209.0), Some(3));
+        assert_eq!(row_index_at(&rects, -1.0), None);
+        assert_eq!(row_index_at(&rects, 211.0), None);
+        assert_eq!(row_index_at(&[], 5.0), None);
     }
 
     #[test]
@@ -1144,51 +1325,5 @@ mod tests {
     fn anchor_x_falls_back_to_center_for_an_unknown_alignment() {
         assert_eq!(anchor_x(0, 200, 40, "bogus"), 80);
     }
-
-    fn slot(left: i32, size: i32) -> RECT {
-        RECT { left, top: 0, right: left + size, bottom: size }
-    }
-
-    #[test]
-    fn dash_magnify_factor_peaks_under_the_pointer_and_decays() {
-        let sigma = 60.0;
-        let peak = dash_magnify_factor(0.0, sigma);
-        assert!((peak - DASH_MAX_SCALE).abs() < 1e-5);
-        assert!(dash_magnify_factor(sigma, sigma) < peak);
-        assert!(dash_magnify_factor(sigma * 6.0, sigma) < 1.001);
-    }
-
-    #[test]
-    fn wave_slots_with_no_cursor_returns_slots_unchanged_in_size() {
-        let slots = vec![slot(0, 40), slot(50, 40), slot(100, 40)];
-        let waved = wave_slots(&slots, None, 1.0);
-        for (s, w) in slots.iter().zip(waved.iter()) {
-            assert_eq!(w.right - w.left, s.right - s.left);
-            assert_eq!(w.bottom, s.bottom);
-        }
-    }
-
-    #[test]
-    fn wave_slots_magnifies_the_icon_under_the_cursor_the_most() {
-        let slots = vec![slot(0, 40), slot(50, 40), slot(100, 40)];
-        let cursor = (slots[1].left + slots[1].right) / 2;
-        let waved = wave_slots(&slots, Some(cursor), 1.0);
-        let widths: Vec<i32> = waved.iter().map(|r| r.right - r.left).collect();
-        assert!(widths[1] > widths[0]);
-        assert!(widths[1] > widths[2]);
-        // Bottom-anchored: every icon keeps its slot's bottom edge.
-        for (s, w) in slots.iter().zip(waved.iter()) {
-            assert_eq!(w.bottom, s.bottom);
-        }
-    }
-
-    #[test]
-    fn wave_slots_progress_zero_is_a_flat_dash() {
-        let slots = vec![slot(0, 40), slot(50, 40)];
-        let cursor = (slots[0].left + slots[0].right) / 2;
-        let waved = wave_slots(&slots, Some(cursor), 0.0);
-        for (s, w) in slots.iter().zip(waved.iter()) {
-            assert_eq!(w.right - w.left, s.right - s.left);
-        }
-    }
 }
+

@@ -399,6 +399,25 @@ pub fn fill_rect_alpha(ctx: &ID2D1DeviceContext, rect: D2D_RECT_F, colorref: u32
     }
 }
 
+/// Draws `bitmap` scaled to fill `rect` with Direct2D's high-quality
+/// cubic filter, which prefilters a downscale instead of sampling it —
+/// what an icon needs to shrink from its 256px source without jagged
+/// edges.
+pub fn draw_bitmap_high_quality(ctx: &ID2D1DeviceContext, rect: D2D_RECT_F, bitmap: &ID2D1Bitmap) {
+    // SAFETY: `ctx` is a live device context between `BeginDraw`/`EndDraw`;
+    // `bitmap` is owned by the caller for the duration of the call.
+    unsafe {
+        ctx.DrawBitmap(
+            bitmap,
+            Some(&rect),
+            1.0,
+            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            None,
+            None,
+        );
+    }
+}
+
 /// Draws `bitmap` stretched to fill `rect` with linear interpolation and
 /// no rounded-rect clip — the overview backdrop upscales a small,
 /// smoothly-downscaled wallpaper this way, and the linear upscale is

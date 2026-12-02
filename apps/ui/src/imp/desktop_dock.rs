@@ -23,7 +23,6 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
-use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ShellExecuteW, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
     ABN_POSCHANGED, APPBARDATA,
@@ -100,11 +99,11 @@ pub(crate) fn panel_geometry(app_count: usize, icon_size_ref: i32, dpi: u32) -> 
     let panel_w = count * icon + (count - 1).max(0) * gap + pad_x * 2;
     let panel_h = icon + pad_y * 2;
 
-    let max_icon = (icon as f32 * MAX_SCALE).round() as i32;
-    // Side headroom so an end icon at full magnification (scaled about its
-    // own center) doesn't clip the window edge; top headroom so a crest
-    // icon grows fully above the panel.
-    let side_pad = (max_icon - icon) / 2 + gap;
+    let max_icon = (icon as f32 * MAX_SCALE).ceil() as i32;
+    // Side headroom for the panel at the wave's widest spread (it widens
+    // with the row, see `panel_at`); top headroom so a crest icon grows
+    // fully above the panel.
+    let side_pad = max_spread(count, icon, gap) + 1;
     let top_pad = (max_icon - icon).max(0) + pad_y;
     let window_w = panel_w + side_pad * 2;
     let window_h = panel_h + top_pad;
@@ -126,6 +125,23 @@ pub(crate) fn panel_geometry(app_count: usize, icon_size_ref: i32, dpi: u32) -> 
     }
 
     PanelGeometry { panel_rect, centers, baseline_bottom, window_w, window_h, icon }
+}
+
+/// How far past either end of its resting row the wave can push a row of
+/// `count` icons, over every pointer position along it.
+fn max_spread(count: i32, icon: i32, gap: i32) -> i32 {
+    let slots: Vec<RECT> = (0..count)
+        .map(|i| RECT { left: i * (icon + gap), top: 0, right: i * (icon + gap) + icon, bottom: icon })
+        .collect();
+    let (row_left, row_right) = (slots[0].left, slots[slots.len() - 1].right);
+    let mut spread = 0.0f32;
+    for cursor in (row_left - icon)..=(row_right + icon) {
+        let rects = super::dock::magnify_row(&slots, Some(cursor as f32), 1.0, MAX_SCALE);
+        spread = spread
+            .max(row_left as f32 - rects[0].left)
+            .max(rects[rects.len() - 1].right - row_right as f32);
+    }
+    spread.ceil() as i32
 }
 
 /// Result of [`panel_geometry`] — see its doc comment.
@@ -155,115 +171,41 @@ fn dock_base_top(bounds: RECT, window_h: i32, autohidden: bool, dpi: u32) -> i32
     }
 }
 
-/// A smooth wave-magnification factor (>= 1.0) for an icon whose baseline
-/// center is `distance` px from the pointer, peaking at [`MAX_SCALE`]
-/// directly under it and easing back to 1.0 with a Gaussian falloff whose
-/// width is `sigma`. `cursor` of `None` (pointer not over the dock) yields
-/// 1.0 everywhere — a flat, resting dock. Pure and cheap.
-pub(crate) fn magnify_factor(distance: f32, sigma: f32) -> f32 {
-    let sigma = sigma.max(1.0);
-    let x = distance / sigma;
-    1.0 + (MAX_SCALE - 1.0) * (-0.5 * x * x).exp()
-}
-
-/// Each icon's on-screen rect for the current pointer position, applying
-/// the wave: every icon stays centered on its fixed baseline center and
-/// bottom-anchored to `baseline_bottom`, scaled by [`magnify_factor`] of
-/// its distance to `cursor_x` (window-local). `progress` (0..1) eases the
-/// whole effect in/out so the wave doesn't snap on when the pointer
-/// arrives — the rendered scale is lerped from 1.0 toward its target by
-/// `progress`. Fixed centers keep hit-testing stable (see
-/// [`icon_at`]). Pure.
-pub(crate) fn wave_icon_rects(
-    geo: &PanelGeometry,
-    cursor_x: Option<i32>,
-    progress: f32,
-) -> Vec<RECT> {
-    let progress = progress.clamp(0.0, 1.0);
-    let n = geo.centers.len();
-    let (Some(cursor), false) = (cursor_x, progress == 0.0 || n == 0) else {
-        return geo
-            .centers
-            .iter()
-            .map(|&cx| RECT {
-                left: cx - geo.icon / 2,
-                top: geo.baseline_bottom - geo.icon,
-                right: cx - geo.icon / 2 + geo.icon,
-                bottom: geo.baseline_bottom,
-            })
-            .collect();
-    };
-
-    let sigma = (geo.icon as f32) * 1.3;
-    let row_left = geo.centers[0] - geo.icon / 2;
-    let row_right = geo.centers[n - 1] - geo.icon / 2 + geo.icon;
-    let gap = if n > 1 { geo.centers[1] - geo.centers[0] - geo.icon } else { 0 };
-
-    // Desired scale per icon, measured from the *resting* centre so the
-    // wave's shape doesn't chase its own output frame to frame.
-    let scales: Vec<f32> = geo
+/// Each icon's rect for the current pointer position: the shared dock
+/// wave (`dock::magnify_row`) over this dock's resting row, with the
+/// pointer at window-local `cursor_x`. `progress` (0..1) eases the whole
+/// effect in and out. Pure.
+pub(crate) fn wave_icon_rects(geo: &PanelGeometry, cursor_x: Option<i32>, progress: f32) -> Vec<D2D_RECT_F> {
+    let slots: Vec<RECT> = geo
         .centers
         .iter()
-        .map(|&cx| {
-            let target = magnify_factor((cursor - cx).abs() as f32, sigma);
-            1.0 + (target - 1.0) * progress
+        .map(|&cx| RECT {
+            left: cx - geo.icon / 2,
+            top: geo.baseline_bottom - geo.icon,
+            right: cx - geo.icon / 2 + geo.icon,
+            bottom: geo.baseline_bottom,
         })
         .collect();
-
-    // Redistribute a fixed total width in proportion to those scales
-    // instead of growing each icon around its own centre. Growing in
-    // place let a magnified icon reach into its neighbours, which is what
-    // made hovering one icon look like it hovered several, and let the
-    // row spill past the dock panel.
-    let total_gaps = gap * (n as i32 - 1);
-    let available = (row_right - row_left - total_gaps).max(n as i32);
-    let sum: f32 = scales.iter().sum();
-    let mut widths: Vec<i32> = scales
-        .iter()
-        .map(|scale| ((available as f32) * (scale / sum)).floor().max(1.0) as i32)
-        .collect();
-
-    // Give the floor()'d remainder to the widest icons first, so rounding
-    // is never taken out of the icon the pointer is on.
-    let mut remainder = available - widths.iter().sum::<i32>();
-    if remainder > 0 {
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| scales[b].partial_cmp(&scales[a]).unwrap_or(std::cmp::Ordering::Equal));
-        for &i in order.iter().cycle() {
-            if remainder == 0 {
-                break;
-            }
-            widths[i] += 1;
-            remainder -= 1;
-        }
-    }
-
-    let mut x = row_left;
-    widths
-        .iter()
-        .map(|&w| {
-            let r = RECT { left: x, top: geo.baseline_bottom - w, right: x + w, bottom: geo.baseline_bottom };
-            x += w + gap;
-            r
-        })
-        .collect()
+    super::dock::magnify_row(&slots, cursor_x.map(|x| x as f32), progress, MAX_SCALE)
 }
 
-/// Which icon index the pointer at window-local `x` is over, or `None` if
-/// it's past the ends. Hit-tests the *fixed* baseline centers (pitch =
-/// icon + gap), so a click lands on the same app whether the dock is
-/// resting or mid-wave — the magnified rects only move things visually.
-pub(crate) fn icon_at(geo: &PanelGeometry, x: i32, dpi: u32) -> Option<usize> {
-    if geo.centers.is_empty() {
-        return None;
+/// The panel behind icons drawn at `rects`: the resting panel, widened
+/// as far as the wave has spread the row so no icon hangs off its ends.
+pub(crate) fn panel_at(geo: &PanelGeometry, rects: &[D2D_RECT_F], dpi: u32) -> D2D_RECT_F {
+    let pad_x = super::state::scaled(PAD_X, dpi) as f32;
+    let mut panel = to_d2d(geo.panel_rect);
+    if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
+        panel.left = panel.left.min(first.left - pad_x);
+        panel.right = panel.right.max(last.right + pad_x);
     }
-    let pitch = geo.icon + super::state::scaled(ICON_GAP, dpi);
-    let half = pitch / 2;
-    geo.centers
-        .iter()
-        .enumerate()
-        .find(|(_, &cx)| (x - cx).abs() <= half)
-        .map(|(i, _)| i)
+    panel
+}
+
+/// Which icon the pointer at window-local `x` is on, against the icons
+/// as drawn (see `dock::row_index_at`), so a click lands on the icon the
+/// pointer is visibly over, mid-wave included.
+pub(crate) fn icon_at(rects: &[D2D_RECT_F], x: i32) -> Option<usize> {
+    super::dock::row_index_at(rects, x as f32)
 }
 
 /// Autohide reveal phases. `Shown`/`Hidden` are the resting states;
@@ -423,6 +365,10 @@ pub(crate) struct DockWindow {
     /// Pointer x in window-local coords while it's over the dock, else
     /// `None` (a flat, resting dock).
     cursor_x: Option<i32>,
+    /// Where the wave is centred: the pointer's last x over the dock,
+    /// kept after it leaves so the wave settles around that spot instead
+    /// of snapping flat.
+    wave_x: Option<i32>,
     /// Eased 0..1 magnification progress — the wave fades in when the
     /// pointer arrives and out when it leaves, rather than snapping.
     wave: f32,
@@ -555,6 +501,7 @@ impl DockWindow {
             base_left,
             base_top,
             cursor_x: None,
+            wave_x: None,
             wave: 0.0,
             last_offset: -1,
             ticks: 0,
@@ -760,8 +707,8 @@ impl DockWindow {
     /// current wave size, and running-indicator dots.
     fn repaint(&self) {
         let Some(surface) = self.gpu.as_ref() else { return };
-        let rects = wave_icon_rects(&self.geo, self.cursor_x, self.wave);
-        let panel = &self.geo.panel_rect;
+        let rects = self.icon_rects();
+        let panel_rect = panel_at(&self.geo, &rects, self.dpi);
         let radius = super::state::scaled(CORNER_RADIUS, self.dpi) as f32;
         let dot_radius = super::state::scaled(RUNNING_DOT_RADIUS, self.dpi);
         let apps = &self.apps;
@@ -771,7 +718,6 @@ impl DockWindow {
             // icons); everything above the panel must stay transparent so
             // the dock reads as a floating bar, not a dark box.
             gpu::clear_transparent(ctx);
-            let panel_rect = to_d2d(*panel);
             // Translucent, not opaque: the dock reads as glass over the
             // desktop instead of a solid slab. Deliberately a D2D alpha
             // fill rather than the DWM backdrop — the backdrop would cover
@@ -793,22 +739,13 @@ impl DockWindow {
             // reading as a gray box jumping up behind it and breaking the
             // "only the icon moves, the platform stays put" feel.
             for (app, slot) in apps.iter().zip(rects.iter()) {
-                if let Some(icon) = app.icon {
-                    let size = (slot.right - slot.left).max(1);
-                    if let Some(hbitmap) = super::overview_gpu::icon_to_hbitmap(icon, size) {
-                        if let Some(bitmap) = gpu::bitmap_from_hbitmap(ctx, hbitmap) {
-                            gpu::draw_bitmap_stretched(ctx, to_d2d(*slot), &bitmap);
-                        }
-                        // SAFETY: created locally above, owned exclusively here.
-                        unsafe {
-                            let _ = DeleteObject(hbitmap);
-                        }
-                    }
+                if let Some(icon) = app.icon.as_ref() {
+                    icon.draw(ctx, *slot);
                 }
                 // Running indicator: one dot centered under the icon, in
                 // the panel's bottom padding.
                 if !app.windows.is_empty() {
-                    let cx = (slot.left + slot.right) / 2;
+                    let cx = ((slot.left + slot.right) / 2.0).round() as i32;
                     let cy = self.geo.baseline_bottom + (self.geo.window_h - self.geo.baseline_bottom) / 2;
                     let dot = RECT {
                         left: cx - dot_radius,
@@ -825,11 +762,18 @@ impl DockWindow {
     /// Pointer moved to window-local `(x, y)`: track it for the wave.
     pub(crate) fn on_mouse_move(&mut self, x: i32, _y: i32) {
         self.cursor_x = Some(x);
+        self.wave_x = Some(x);
+    }
+
+    /// The icons as drawn this frame. Clicks are hit-tested against the
+    /// same rects, so they land on the icon the pointer is visibly on.
+    fn icon_rects(&self) -> Vec<D2D_RECT_F> {
+        wave_icon_rects(&self.geo, self.wave_x, self.wave)
     }
 
     /// A click at window-local `x`: focus (or launch) the icon under it.
     pub(crate) fn on_click(&mut self, x: i32) {
-        if let Some(i) = icon_at(&self.geo, x, self.dpi) {
+        if let Some(i) = icon_at(&self.icon_rects(), x) {
             if let Some(app) = self.apps.get(i) {
                 focus_or_launch(app);
             }
@@ -842,7 +786,7 @@ impl DockWindow {
     /// but-unpinned entry (no launch path) gets no menu, matching the
     /// overview dock.
     pub(crate) fn on_right_click(&mut self, x: i32) {
-        let Some(i) = icon_at(&self.geo, x, self.dpi) else { return };
+        let Some(i) = icon_at(&self.icon_rects(), x) else { return };
         let Some(launch_path) = self.apps.get(i).and_then(|a| a.launch_path.clone()) else {
             return;
         };
@@ -1204,17 +1148,6 @@ mod tests {
     }
 
     #[test]
-    fn magnify_factor_peaks_under_the_pointer_and_decays() {
-        let sigma = 60.0;
-        let at_zero = magnify_factor(0.0, sigma);
-        assert!((at_zero - MAX_SCALE).abs() < 1e-5);
-        assert!(magnify_factor(sigma, sigma) < at_zero);
-        assert!(magnify_factor(sigma * 4.0, sigma) < magnify_factor(sigma, sigma));
-        // Far away it's essentially resting size.
-        assert!(magnify_factor(sigma * 6.0, sigma) < 1.001);
-    }
-
-    #[test]
     fn wave_icons_never_overlap_at_any_cursor_position() {
         let geo = panel_geometry(6, 48, 96);
         let span_left = geo.centers[0] - geo.icon / 2;
@@ -1222,26 +1155,38 @@ mod tests {
         for cursor in (span_left - 40)..(span_right + 40) {
             let rects = wave_icon_rects(&geo, Some(cursor), 1.0);
             for pair in rects.windows(2) {
-                assert!(
-                    pair[0].right <= pair[1].left,
-                    "icons overlap at cursor {cursor}: {:?} then {:?}",
-                    pair[0],
-                    pair[1]
-                );
+                assert!(pair[0].right <= pair[1].left, "icons overlap at cursor {cursor}");
             }
         }
     }
 
     #[test]
-    fn wave_icons_stay_within_the_resting_row() {
-        let geo = panel_geometry(6, 48, 96);
-        let span_left = geo.centers[0] - geo.icon / 2;
-        let span_right = geo.centers[geo.centers.len() - 1] + geo.icon / 2;
-        for cursor in (span_left - 40)..(span_right + 40) {
-            let rects = wave_icon_rects(&geo, Some(cursor), 1.0);
-            assert!(rects[0].left >= span_left, "row spilled left at {cursor}");
-            assert!(rects[rects.len() - 1].right <= span_right, "row spilled right at {cursor}");
+    fn the_window_holds_the_dock_at_its_widest_spread() {
+        // The wave widens the row (and the panel with it) instead of
+        // squeezing the neighbours, so the window's headroom has to fit
+        // the panel at full spread with the pointer anywhere along it.
+        for count in [1, 3, 6, 10] {
+            let geo = panel_geometry(count, 48, 96);
+            let pad_x = PAD_X as f32;
+            let span_left = geo.centers[0] - geo.icon / 2;
+            let span_right = geo.centers[geo.centers.len() - 1] + geo.icon / 2;
+            for cursor in (span_left - 40)..(span_right + 40) {
+                let rects = wave_icon_rects(&geo, Some(cursor), 1.0);
+                let panel = panel_at(&geo, &rects, 96);
+                assert!(panel.left >= 0.0 && panel.right <= geo.window_w as f32, "{count} icons clip at cursor {cursor}");
+                assert!(rects[0].left - pad_x >= 0.0);
+                assert!(rects.iter().all(|r| r.top >= 0.0), "crest clips the top at cursor {cursor}");
+            }
         }
+    }
+
+    #[test]
+    fn the_panel_rests_at_its_resting_rect() {
+        let geo = panel_geometry(4, 48, 96);
+        let rects = wave_icon_rects(&geo, None, 1.0);
+        let panel = panel_at(&geo, &rects, 96);
+        let rest = geo.panel_rect;
+        assert_eq!((panel.left, panel.right), (rest.left as f32, rest.right as f32));
     }
 
     #[test]
@@ -1249,40 +1194,40 @@ mod tests {
         let geo = panel_geometry(4, 48, 96);
         let rects = wave_icon_rects(&geo, None, 1.0);
         for r in &rects {
-            assert_eq!(r.right - r.left, geo.icon);
-            assert_eq!(r.bottom, geo.baseline_bottom);
+            assert_eq!(r.right - r.left, geo.icon as f32);
+            assert_eq!(r.bottom, geo.baseline_bottom as f32);
         }
     }
 
     #[test]
     fn wave_magnifies_the_icon_under_the_cursor_the_most() {
         let geo = panel_geometry(5, 48, 96);
-        let cursor = geo.centers[2];
-        let rects = wave_icon_rects(&geo, Some(cursor), 1.0);
-        let widths: Vec<i32> = rects.iter().map(|r| r.right - r.left).collect();
+        let rects = wave_icon_rects(&geo, Some(geo.centers[2]), 1.0);
+        let widths: Vec<f32> = rects.iter().map(|r| r.right - r.left).collect();
         assert!(widths[2] > widths[1]);
         assert!(widths[2] > widths[3]);
-        // Magnified icons stay bottom-anchored (grow upward).
         for r in &rects {
-            assert_eq!(r.bottom, geo.baseline_bottom);
+            assert_eq!(r.bottom, geo.baseline_bottom as f32);
         }
     }
 
     #[test]
-    fn wave_progress_zero_is_a_flat_dock() {
-        let geo = panel_geometry(5, 48, 96);
-        let rects = wave_icon_rects(&geo, Some(geo.centers[2]), 0.0);
-        for r in &rects {
-            assert_eq!(r.right - r.left, geo.icon);
-        }
-    }
-
-    #[test]
-    fn icon_at_hits_each_center_and_misses_past_the_ends() {
+    fn icon_at_follows_the_drawn_icons() {
         let geo = panel_geometry(3, 48, 96);
-        assert_eq!(icon_at(&geo, geo.centers[0], 96), Some(0));
-        assert_eq!(icon_at(&geo, geo.centers[2], 96), Some(2));
-        assert_eq!(icon_at(&geo, geo.centers[0] - 1000, 96), None);
-        assert_eq!(icon_at(&geo, geo.centers[2] + 1000, 96), None);
+        let resting = wave_icon_rects(&geo, None, 0.0);
+        assert_eq!(icon_at(&resting, geo.centers[0]), Some(0));
+        assert_eq!(icon_at(&resting, geo.centers[2]), Some(2));
+        assert_eq!(icon_at(&resting, geo.centers[0] - 1000), None);
+        assert_eq!(icon_at(&resting, geo.centers[2] + 1000), None);
+        // Mid-wave, the icon under the pointer is the one hit.
+        for cursor in (geo.centers[0] - 20)..(geo.centers[2] + 20) {
+            let rects = wave_icon_rects(&geo, Some(cursor), 1.0);
+            if let Some(i) = icon_at(&rects, cursor) {
+                let r = rects[i];
+                let next = rects.get(i + 1).map(|n| n.left).unwrap_or(r.right);
+                let prev = if i > 0 { rects[i - 1].right } else { r.left };
+                assert!(cursor as f32 >= (prev + r.left) / 2.0 - 1.0 && (cursor as f32) < (r.right + next) / 2.0 + 1.0);
+            }
+        }
     }
 }

@@ -674,70 +674,55 @@ pub(crate) fn paint_dash(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
     let thumb_radius = scaled(8, dpi) as f32;
     gpu::redraw(surface, |ctx: &ID2D1DeviceContext| {
         gpu::clear_transparent(ctx);
-        let (dock_bar_rect, dock_slots, dock_divider) = super::dock::dock_layout(
-            monitor,
-            super::dock::pinned_count(&ov.dock_apps),
-            ov.dock_apps.len(),
-        );
-        if !ov.dock_apps.is_empty() {
-            let bar = rect_to_d2d(dock_bar_rect, 0, 0);
-            gpu::fill_rounded_rect(ctx, bar, dock_radius, super::design::color::surface_raised());
+        if ov.dock_apps.is_empty() {
+            return;
+        }
+        // The dash as drawn, wave and all. Hover and clicks are hit-tested
+        // against this same geometry (`dock::dash_hit`), so the ring and
+        // the click always land on the icon drawn under the pointer.
+        let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        gpu::fill_rounded_rect(ctx, geo.bar, dock_radius, super::design::color::surface_raised());
 
-            // GNOME/macOS-dash-style divider between the pinned section
-            // (left) and the running-but-unpinned section (right), if
-            // there's one to draw.
-            if let Some(divider) = dock_divider {
-                gpu::fill_rounded_rect(ctx, rect_to_d2d(divider, 0, 0), 0.0, super::design::color::stroke());
-            }
+        // GNOME/macOS-dash-style divider between the pinned section
+        // (left) and the running-but-unpinned section (right), if
+        // there's one to draw.
+        if let Some(divider) = geo.divider {
+            gpu::fill_rounded_rect(ctx, divider, 0.0, super::design::color::stroke());
+        }
 
-            let running_dot_radius = super::dock::dock_running_dot_radius();
-            let running_dot_gap = scaled(super::dock::DOCK_RUNNING_DOT_GAP, dpi);
-            // Wave magnification: each icon grows with its nearness to the
-            // pointer, bottom-anchored so it rises out of the bar. The base
-            // slots are still what got hit-tested (see `on_overview_hover`);
-            // these are the drawn rects only.
-            let draw_slots = super::dock::wave_slots(&dock_slots, ov.dock_cursor_x, 1.0);
-            for (i, app) in ov.dock_apps.iter().enumerate() {
-                let (Some(slot), Some(base)) = (draw_slots.get(i), dock_slots.get(i)) else {
-                    continue;
-                };
-                if let Some(icon) = app.icon {
-                    let size = (slot.right - slot.left).max(1);
-                    if let Some(icon_bitmap) = icon_to_hbitmap(icon, size) {
-                        if let Some(bitmap) = gpu::bitmap_from_hbitmap(ctx, icon_bitmap) {
-                            gpu::draw_rounded_bitmap(ctx, rect_to_d2d(*slot, 0, 0), 0.0, &bitmap);
-                        }
-                        // SAFETY: created locally above, owned exclusively here.
-                        unsafe {
-                            let _ = DeleteObject(icon_bitmap);
-                        }
-                    }
-                }
-                // One small dot per open window (capped — see
-                // `running_dot_rects`), GNOME/macOS-dash-style — anchored
-                // to the *base* slot so the row of dots stays put while the
-                // icons ride the wave above it.
-                for dot in super::dock::running_dot_rects(*base, app.windows.len(), running_dot_radius, running_dot_gap) {
-                    gpu::fill_rounded_rect(ctx, rect_to_d2d(dot, 0, 0), running_dot_radius as f32, super::design::color::text());
-                }
+        let running_dot_radius = super::dock::dock_running_dot_radius();
+        let running_dot_gap = scaled(super::dock::DOCK_RUNNING_DOT_GAP, dpi);
+        for (i, app) in ov.dock_apps.iter().enumerate() {
+            let (Some(&icon_rect), Some(&resting)) = (geo.icons.get(i), geo.resting.get(i)) else {
+                continue;
+            };
+            if let Some(icon) = app.icon.as_ref() {
+                icon.draw(ctx, icon_rect);
             }
-            // The dock's own hover glow — whichever slot the pointer
-            // currently sits on, if any, easing in the same way as the
-            // card/thumbnail glows. Drawn on the magnified rect so it hugs
-            // the icon as it grows.
-            if let Some((index, started)) = ov.dock_hover {
-                if let Some(slot) = draw_slots.get(index) {
-                    let intensity = ease_out(progress_dur(started, WINDOW_HOVER_GLOW_DURATION)) as f32;
-                    if intensity > 0.001 {
-                        gpu::stroke_rounded_rect(
-                            ctx,
-                            rect_to_d2d(*slot, 0, 0),
-                            thumb_radius,
-                            super::design::color::accent(),
-                            intensity,
-                            2.0,
-                        );
-                    }
+            // One small dot per open window (capped — see
+            // `running_dot_rects`), GNOME/macOS-dash-style — following
+            // the icon sideways as the wave spreads the row, but staying
+            // on the bar while the icon rises above it.
+            let anchor = super::dock::dot_anchor(icon_rect, resting);
+            for dot in super::dock::running_dot_rects(anchor, app.windows.len(), running_dot_radius, running_dot_gap) {
+                gpu::fill_rounded_rect(ctx, rect_to_d2d(dot, 0, 0), running_dot_radius as f32, super::design::color::text());
+            }
+        }
+        // The dock's own hover ring — whichever icon the pointer is on,
+        // easing in the same way as the card/thumbnail glows, framing
+        // the icon at its magnified size.
+        if let Some((index, started)) = ov.dock_hover {
+            if let Some(&icon_rect) = geo.icons.get(index) {
+                let intensity = ease_out(progress_dur(started, WINDOW_HOVER_GLOW_DURATION)) as f32;
+                if intensity > 0.001 {
+                    gpu::stroke_rounded_rect(
+                        ctx,
+                        super::dock::ring_rect(icon_rect, dpi),
+                        thumb_radius,
+                        super::design::color::accent(),
+                        intensity,
+                        scaled(2, dpi) as f32,
+                    );
                 }
             }
         }
@@ -1340,23 +1325,15 @@ pub(crate) fn paint_root(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
         }
 
         if let Some(drag) = ov.dock_drag.as_ref() {
-            if let Some(icon) = drag.icon {
+            if let Some(icon) = drag.icon.as_ref() {
                 let size = scaled(40, dpi);
-                if let Some(icon_bitmap) = icon_to_hbitmap(icon, size) {
-                    if let Some(bitmap) = gpu::bitmap_from_hbitmap(ctx, icon_bitmap) {
-                        let rect = D2D_RECT_F {
-                            left: (drag.cur_x - size / 2) as f32,
-                            top: (drag.cur_y - size / 2) as f32,
-                            right: (drag.cur_x + size / 2) as f32,
-                            bottom: (drag.cur_y + size / 2) as f32,
-                        };
-                        gpu::draw_rounded_bitmap(ctx, rect, 0.0, &bitmap);
-                    }
-                    // SAFETY: created locally above, owned exclusively here.
-                    unsafe {
-                        let _ = DeleteObject(icon_bitmap);
-                    }
-                }
+                let rect = D2D_RECT_F {
+                    left: (drag.cur_x - size / 2) as f32,
+                    top: (drag.cur_y - size / 2) as f32,
+                    right: (drag.cur_x + size / 2) as f32,
+                    bottom: (drag.cur_y + size / 2) as f32,
+                };
+                icon.draw(ctx, rect);
             }
         }
     });
