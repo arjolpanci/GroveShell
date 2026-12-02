@@ -1247,57 +1247,14 @@ pub(crate) fn paint_root(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
         // The dash lives on its own visual now (see `paint_dash`) so it
         // can slide on the adjustment without repainting this surface.
 
-        let results = if ov.search_query.is_empty() {
-            Vec::new()
-        } else {
-            super::overview::search_results(monitor, &ov.search_query)
-        };
-        let (panel, rows) = super::overview::search_layout(monitor, dpi, results.len());
-        gpu::fill_rounded_rect(ctx, rect_to_d2d(panel, 0, 0), thumb_radius, super::design::color::surface_raised());
-        let header_text = if ov.search_query.is_empty() {
-            "Type to search".to_string()
-        } else {
-            format!("Search: {}", ov.search_query)
-        };
-        // Text sizes are in pixels, so they scale like every other
-        // metric here. Unscaled, the panel's text was half its intended
-        // size on a 200% display.
-        let text_px = scaled(14, dpi) as f32;
-        let pad = scaled(14, dpi);
-        let mut header = rows[0];
-        header.left += pad;
-        gpu::draw_text(ctx, rect_to_d2d(header, 0, 0), &header_text, super::design::color::text_muted(), text_px, false);
-        let icon_size = scaled(super::overview::SEARCH_ICON_SIZE, dpi);
-        let icon_gap = scaled(super::overview::SEARCH_ICON_TEXT_GAP, dpi);
-        for (i, result) in results.iter().enumerate() {
-            let label = match result {
-                super::overview::SearchResult::Window { title, .. } => title.clone(),
-                super::overview::SearchResult::App { name, .. } => format!("{name}  (launch)"),
-            };
-            let mut row = rows[i + 1];
-            row.left += pad;
-            if let Some(icon) = super::overview::search_result_icon(result) {
-                let icon_y = row.top + ((row.bottom - row.top) - icon_size) / 2;
-                let icon_rect = RECT {
-                    left: row.left,
-                    top: icon_y,
-                    right: row.left + icon_size,
-                    bottom: icon_y + icon_size,
-                };
-                if let Some(icon_bitmap) = icon_to_hbitmap(icon, icon_size) {
-                    if let Some(bitmap) = gpu::bitmap_from_hbitmap(ctx, icon_bitmap) {
-                        gpu::draw_rounded_bitmap(ctx, rect_to_d2d(icon_rect, 0, 0), 0.0, &bitmap);
-                    }
-                    // SAFETY: `icon_bitmap` was created locally above by
-                    // `icon_to_hbitmap` and is owned exclusively here.
-                    unsafe {
-                        let _ = DeleteObject(icon_bitmap);
-                    }
-                }
-                row.left += icon_size + icon_gap;
-            }
-            gpu::draw_text(ctx, rect_to_d2d(row, 0, 0), &label, super::design::color::text(), text_px, false);
+        // While a query is typed the panel replaces the workspaces: a
+        // near-opaque scrim hides the cards, previews and dash beneath.
+        if ov.search.is_active() {
+            let full = D2D_RECT_F { left: 0.0, top: 0.0, right: gpu.chrome.width() as f32, bottom: gpu.chrome.height() as f32 };
+            gpu::fill_rect_alpha(ctx, full, super::design::color::surface_base(), 0.94);
         }
+        let layout = super::search::panel::panel_layout(monitor, dpi, &ov.search);
+        super::search::panel::paint_panel(ctx, &layout, &ov.search, dpi);
 
         // The ghost: the window the user is holding. Where DWM can
         // preview the source live, the ghost *is* that live preview,

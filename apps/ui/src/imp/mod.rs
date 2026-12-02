@@ -65,7 +65,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_ESCAPE, VK_LEFT, VK_RIGHT,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -85,7 +85,7 @@ use movesize::{
 use overview::{
     close_overview, on_animation_tick, on_overview_arrow, on_overview_capture_lost,
     on_overview_char, on_overview_drag_end, on_overview_drag_move, on_overview_drag_start,
-    on_overview_hover, on_overview_right_click, paint_overview, repaint_overview,
+    on_overview_hover, on_overview_right_click, paint_overview,
 };
 use quick_settings::{
     hide_quick_settings, on_quick_settings_mouse_down, on_quick_settings_mouse_move,
@@ -1285,22 +1285,9 @@ unsafe extern "system" fn wndproc(
             if wparam.0 == VK_ESCAPE.0 as usize {
                 match role {
                     Role::Overview { monitor } => {
-                        // Escape backs out one layer: an active search
-                        // first, the overview itself second.
-                        let searching = STATE.with(|s| {
-                            s.borrow_mut()
-                                .as_mut()
-                                .and_then(|st| st.overviews.get_mut(&monitor))
-                                .map(|ov| {
-                                    let searching = !ov.search_query.is_empty();
-                                    ov.search_query.clear();
-                                    searching
-                                })
-                                .unwrap_or(false)
-                        });
-                        if searching {
-                            repaint_overview(hwnd);
-                        } else {
+                        // Escape backs out one layer: the full file list,
+                        // then the query, then the overview itself.
+                        if !search::on_key(&monitor, search::Key::Escape) {
                             close_overview(&monitor, None);
                         }
                     }
@@ -1314,10 +1301,21 @@ unsafe extern "system" fn wndproc(
                         s.borrow()
                             .as_ref()
                             .and_then(|st| st.overviews.get(monitor.as_str()))
-                            .map(|ov| !ov.search_query.is_empty())
+                            .map(|ov| ov.search.is_active())
                     })
                     .unwrap_or(false);
-                if !searching {
+                if searching {
+                    let key = match wparam.0 as u16 {
+                        k if k == VK_UP.0 => Some(search::Key::Up),
+                        k if k == VK_DOWN.0 => Some(search::Key::Down),
+                        k if k == VK_PRIOR.0 => Some(search::Key::PageUp),
+                        k if k == VK_NEXT.0 => Some(search::Key::PageDown),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        search::on_key(monitor, key);
+                    }
+                } else {
                     if wparam.0 == VK_LEFT.0 as usize {
                         on_overview_arrow(monitor, -1);
                     } else if wparam.0 == VK_RIGHT.0 as usize {

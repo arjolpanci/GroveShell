@@ -1,0 +1,249 @@
+//! Grouping results into layout A: one best match, then a few of each kind.
+
+use groveshell_search_core::rank::Kind;
+
+use super::Hit;
+
+/// Whether file results can come, and if not, why.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FilesState {
+    /// File search is not set up (no service); offer to turn it on.
+    #[default]
+    Off,
+    /// Asked, not answered yet. Previous rows stay until the answer comes.
+    Pending,
+    Ready,
+    /// Running from a build folder; the service only answers the installed copy.
+    NeedsInstalledCopy,
+    /// The installed service is from another version.
+    NeedsUpdate,
+}
+
+impl FilesState {
+    /// States shown as a single status row in place of file results.
+    pub(crate) fn has_status_row(self) -> bool {
+        matches!(self, Self::Off | Self::NeedsInstalledCopy | Self::NeedsUpdate)
+    }
+}
+
+/// The section order of layout A, each with its row cap. Files and
+/// folders share the Files section.
+const SECTIONS: &[(Kind, usize)] = &[(Kind::App, 4), (Kind::Setting, 3), (Kind::File, 5), (Kind::Window, 3), (Kind::Command, 2)];
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Sections {
+    pub(crate) best: Option<Hit>,
+    pub(crate) groups: Vec<(Kind, Vec<Hit>)>,
+    pub(crate) files_total: usize,
+    pub(crate) files_state: FilesState,
+}
+
+fn section_of(kind: Kind) -> Kind {
+    if kind == Kind::Folder {
+        Kind::File
+    } else {
+        kind
+    }
+}
+
+/// Arranges `hits` (apps, settings, windows, commands) and `files` into
+/// layout A. The best match is the highest score of all, except that
+/// files still `Pending` belong to the previous query and never take it.
+pub(crate) fn build_sections(hits: Vec<Hit>, files: Vec<Hit>, files_total: usize, files_state: FilesState) -> Sections {
+    let mut all: Vec<(bool, Hit)> = hits.into_iter().map(|h| (false, h)).chain(files.into_iter().map(|h| (true, h))).collect();
+    all.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+    let best_at = all.iter().position(|(is_file, _)| !(*is_file && files_state == FilesState::Pending));
+    let best = best_at.map(|i| all.remove(i).1);
+    let best_was_file = best.as_ref().is_some_and(|b| section_of(b.kind) == Kind::File);
+
+    let groups = SECTIONS
+        .iter()
+        .filter_map(|&(section, cap)| {
+            let rows: Vec<Hit> = all.iter().filter(|(_, h)| section_of(h.kind) == section).take(cap).map(|(_, h)| h.clone()).collect();
+            let status_row = section == Kind::File && files_state.has_status_row() && rows.is_empty() && !best_was_file;
+            (!rows.is_empty() || status_row).then_some((section, rows))
+        })
+        .collect();
+    Sections { best, groups, files_total, files_state }
+}
+
+/// One row of the panel, as a position in [`SearchState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowRef {
+    Best,
+    /// Row `.1` of group `.0`.
+    Group(usize, usize),
+    /// "Show all N files ›".
+    ShowAll,
+    /// "Turn on file search" and the other file-search states.
+    FilesStatus,
+    /// Row of the full file list.
+    AllFile(usize),
+}
+
+/// Everything the search panel shows, and where the selection is.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SearchState {
+    pub(crate) query: String,
+    /// Index into [`SearchState::rows`].
+    pub(crate) selected: usize,
+    /// The full file list instead of the grouped view.
+    pub(crate) show_all: bool,
+    /// First visible row of the full file list.
+    pub(crate) scroll: usize,
+    pub(crate) sections: Sections,
+    /// Rows of the full file list loaded so far.
+    pub(crate) all_files: Vec<Hit>,
+    /// The id of the latest file query; older answers are ignored.
+    pub(crate) file_query_id: u64,
+}
+
+impl SearchState {
+    pub(crate) fn is_active(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    pub(crate) fn rows(&self) -> Vec<RowRef> {
+        if self.query.is_empty() {
+            return Vec::new();
+        }
+        if self.show_all {
+            return (0..self.all_files.len()).map(RowRef::AllFile).collect();
+        }
+        let mut rows = Vec::new();
+        if self.sections.best.is_some() {
+            rows.push(RowRef::Best);
+        }
+        for (g, (kind, hits)) in self.sections.groups.iter().enumerate() {
+            if *kind == Kind::File && hits.is_empty() {
+                rows.push(RowRef::FilesStatus);
+                continue;
+            }
+            rows.extend((0..hits.len()).map(|i| RowRef::Group(g, i)));
+            if *kind == Kind::File {
+                let best_is_file = self.sections.best.as_ref().is_some_and(|b| section_of(b.kind) == Kind::File);
+                if self.sections.files_total > hits.len() + usize::from(best_is_file) {
+                    rows.push(RowRef::ShowAll);
+                }
+            }
+        }
+        rows
+    }
+
+    pub(crate) fn hit(&self, row: RowRef) -> Option<&Hit> {
+        match row {
+            RowRef::Best => self.sections.best.as_ref(),
+            RowRef::Group(g, i) => self.sections.groups.get(g)?.1.get(i),
+            RowRef::AllFile(i) => self.all_files.get(i),
+            RowRef::ShowAll | RowRef::FilesStatus => None,
+        }
+    }
+
+    pub(crate) fn selected_row(&self) -> Option<RowRef> {
+        self.rows().get(self.selected).copied()
+    }
+
+    /// Moves the selection by `delta` rows, stopping at either end.
+    pub(crate) fn move_selection(&mut self, delta: i32) {
+        let last = self.rows().len().saturating_sub(1) as i64;
+        self.selected = (self.selected as i64 + delta as i64).clamp(0, last) as usize;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imp::search::{Hit, Target};
+    use groveshell_search_core::rank::Kind;
+    use std::path::PathBuf;
+
+    fn hit(kind: Kind, title: &str, score: f32) -> Hit {
+        let target = match kind {
+            Kind::File | Kind::Folder => Target::File(PathBuf::from(title)),
+            _ => Target::Uri(title.into()),
+        };
+        Hit { kind, title: title.into(), subtitle: String::new(), target, score, icon_key: None }
+    }
+
+    #[test]
+    fn best_match_is_lifted_out_of_its_group() {
+        let s = build_sections(vec![hit(Kind::App, "a", 9.0), hit(Kind::Setting, "s", 5.0)], vec![], 0, FilesState::Ready);
+        assert_eq!(s.best.as_ref().unwrap().title, "a");
+        let kinds: Vec<Kind> = s.groups.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec![Kind::Setting]);
+    }
+
+    #[test]
+    fn groups_follow_the_fixed_order_and_caps() {
+        let mut hits: Vec<Hit> = (0..6).map(|i| hit(Kind::App, &format!("app{i}"), 30.0 - i as f32)).collect();
+        hits.push(hit(Kind::Window, "w", 1.0));
+        hits.push(hit(Kind::Command, "c", 1.5));
+        let files: Vec<Hit> = (0..10).map(|i| hit(Kind::File, &format!("f{i}"), 20.0 - i as f32)).collect();
+        let s = build_sections(hits, files, 10, FilesState::Ready);
+        let shape: Vec<(Kind, usize)> = s.groups.iter().map(|(k, v)| (*k, v.len())).collect();
+        assert_eq!(shape, vec![(Kind::App, 4), (Kind::File, 5), (Kind::Window, 1), (Kind::Command, 1)]);
+        assert_eq!(s.best.as_ref().unwrap().title, "app0");
+        assert_eq!(s.groups[0].1[0].title, "app1");
+    }
+
+    #[test]
+    fn folders_join_the_files_group() {
+        let s = build_sections(vec![], vec![hit(Kind::Folder, "d", 9.0), hit(Kind::File, "f", 8.0), hit(Kind::File, "g", 7.0)], 3, FilesState::Ready);
+        assert_eq!(s.best.as_ref().unwrap().title, "d");
+        assert_eq!(s.groups.len(), 1);
+        assert_eq!(s.groups[0].0, Kind::File);
+    }
+
+    #[test]
+    fn files_off_shows_a_single_status_row() {
+        let s = build_sections(vec![], vec![], 0, FilesState::Off);
+        let state = SearchState { query: "x".into(), sections: s, ..SearchState::default() };
+        assert_eq!(state.rows(), vec![RowRef::FilesStatus]);
+    }
+
+    #[test]
+    fn pending_files_never_supply_the_best_match() {
+        let s = build_sections(vec![hit(Kind::App, "a", 5.0)], vec![hit(Kind::File, "stale", 50.0)], 1, FilesState::Pending);
+        assert_eq!(s.best.as_ref().unwrap().title, "a");
+        assert_eq!(s.groups[0].0, Kind::File);
+    }
+
+    #[test]
+    fn show_all_appears_when_more_files_match_than_fit() {
+        let files: Vec<Hit> = (0..5).map(|i| hit(Kind::File, &format!("f{i}"), 10.0 - i as f32)).collect();
+        let s = build_sections(vec![hit(Kind::App, "a", 50.0)], files, 2_418, FilesState::Ready);
+        let state = SearchState { query: "x".into(), sections: s, ..SearchState::default() };
+        let rows = state.rows();
+        assert_eq!(rows[0], RowRef::Best);
+        assert!(rows.contains(&RowRef::ShowAll));
+        assert_eq!(rows.iter().filter(|r| matches!(r, RowRef::Group(0, _))).count(), 5);
+    }
+
+    #[test]
+    fn selection_starts_at_best_and_stays_in_bounds() {
+        let s = build_sections(vec![hit(Kind::App, "a", 9.0), hit(Kind::App, "b", 8.0), hit(Kind::Setting, "s", 5.0)], vec![], 0, FilesState::Ready);
+        let mut state = SearchState { query: "x".into(), sections: s, ..SearchState::default() };
+        assert_eq!(state.selected_row(), Some(RowRef::Best));
+        state.move_selection(-1);
+        assert_eq!(state.selected, 0);
+        state.move_selection(10);
+        assert_eq!(state.selected_row(), Some(RowRef::Group(1, 0)));
+        state.move_selection(-1);
+        assert_eq!(state.selected_row(), Some(RowRef::Group(0, 0)));
+    }
+
+    #[test]
+    fn show_all_lists_every_loaded_file() {
+        let mut state = SearchState { query: "x".into(), show_all: true, ..SearchState::default() };
+        state.all_files = (0..3).map(|i| hit(Kind::File, &format!("f{i}"), 1.0)).collect();
+        assert_eq!(state.rows(), vec![RowRef::AllFile(0), RowRef::AllFile(1), RowRef::AllFile(2)]);
+        state.move_selection(2);
+        assert_eq!(state.hit(RowRef::AllFile(2)).unwrap().title, "f2");
+        assert_eq!(state.hit(state.selected_row().unwrap()).unwrap().title, "f2");
+    }
+
+    #[test]
+    fn an_empty_query_has_no_rows() {
+        assert!(SearchState::default().rows().is_empty());
+    }
+}

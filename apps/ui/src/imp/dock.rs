@@ -31,14 +31,9 @@ use std::path::{Path, PathBuf};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, IPersistFile, STGM_READ};
-use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
-use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHGetImageList, ShellExecuteW, IShellLinkW, ShellLink, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHIL_JUMBO,
-};
+use windows::Win32::UI::Shell::{ShellExecuteW, IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
@@ -484,14 +479,6 @@ pub(crate) fn running_dot_rects(slot: RECT, window_count: usize, radius: i32, ga
 }
 
 thread_local! {
-    /// Icons extracted from pinned `.lnk` files via `SHGetFileInfoW`,
-    /// keyed by shortcut path. Unlike `window_icon`'s borrowed handles,
-    /// these are ours to free — but since the pinned set is small
-    /// (typically under twenty) and stable for the process's lifetime,
-    /// they're simply cached forever rather than churned every time the
-    /// overview rebuilds, the same tradeoff `WALLPAPER_BITMAP` makes.
-    static PINNED_ICON_CACHE: RefCell<HashMap<PathBuf, isize>> = RefCell::new(HashMap::new());
-
     /// GroveShell's own pinned-app list — the authoritative source for
     /// `build_dock_apps`'s pinned entries from now on (see
     /// `dock_pins.rs`'s module doc for why this isn't the real
@@ -574,78 +561,6 @@ pub(crate) fn unpin_app(path: &Path) {
             persist_pinned_paths(&pins);
         }
     });
-}
-
-/// The shell's 256x256 "jumbo" icon for `path`, via the system image
-/// list — much higher resolution than `SHGFI_LARGEICON`'s ~32x32, which
-/// left dock/search icons visibly blocky once stretched up to the
-/// configured `DOCK_ICON_SIZE` (44px and up, more at higher DPI or a
-/// larger configured size). `icon_to_hbitmap`/D2D's linear interpolation
-/// downscale a jumbo icon cleanly; GDI's `DrawIconEx` upscaling a small
-/// one cannot. `None` if the path has no shell icon or the jumbo image
-/// list is unavailable (older Windows) — `file_icon` falls back to the
-/// smaller icon in that case.
-fn jumbo_icon(path: &Path) -> Option<HICON> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut info = SHFILEINFOW::default();
-    // SAFETY: `wide` is nul-terminated and outlives the call; `info` is a
-    // local, zeroed struct outliving it too. `SHGFI_SYSICONINDEX` (no
-    // `SHGFI_ICON`) only fills `info.iIcon`, allocating no icon handle.
-    let result = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            Default::default(),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX,
-        )
-    };
-    if result == 0 {
-        return None;
-    }
-    // SAFETY: `SHGetImageList` is a standard, precondition-free shell32
-    // query; the returned `IImageList` is released when it goes out of
-    // scope. `GetIcon`'s returned `HICON`, on success, is a new icon
-    // this process owns.
-    unsafe {
-        let image_list: IImageList = SHGetImageList(SHIL_JUMBO as i32).ok()?;
-        let icon = image_list.GetIcon(info.iIcon, ILD_TRANSPARENT.0).ok()?;
-        (!icon.is_invalid()).then_some(icon)
-    }
-}
-
-/// Icon for any file path — the shell's jumbo icon (`jumbo_icon`) if
-/// available, falling back to `SHGetFileInfoW`'s smaller large icon
-/// otherwise. Cached forever per path, same tradeoff as
-/// `PINNED_ICON_CACHE`'s doc comment explains. Also usable for search
-/// results' app icons, not just the dock.
-pub(crate) fn file_icon(path: &Path) -> Option<HICON> {
-    if let Some(cached) = PINNED_ICON_CACHE.with(|c| c.borrow().get(path).copied()) {
-        return Some(HICON(cached as *mut c_void));
-    }
-    if let Some(icon) = jumbo_icon(path) {
-        PINNED_ICON_CACHE.with(|c| c.borrow_mut().insert(path.to_path_buf(), icon.0 as isize));
-        return Some(icon);
-    }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut info = SHFILEINFOW::default();
-    // SAFETY: `wide` is nul-terminated and outlives the call; `info` is
-    // a local, zeroed struct outliving it too. The returned `hIcon`, on
-    // success, is a new icon this process owns.
-    let result = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            Default::default(),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        )
-    };
-    if result == 0 || info.hIcon.is_invalid() {
-        return None;
-    }
-    PINNED_ICON_CACHE.with(|c| c.borrow_mut().insert(path.to_path_buf(), info.hIcon.0 as isize));
-    Some(info.hIcon)
 }
 
 /// Resolves a `.lnk` shortcut's real target path via `IShellLinkW`,

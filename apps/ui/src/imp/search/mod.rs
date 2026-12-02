@@ -9,6 +9,8 @@
 pub(crate) mod apps;
 pub(crate) mod catalog;
 pub(crate) mod commands;
+pub(crate) mod panel;
+pub(crate) mod sections;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -228,5 +230,260 @@ fn shell_open(file: &str, args: Option<&str>, as_admin: bool) {
     // ShellExecute reports success as a value above 32.
     if result.0 as isize <= 32 {
         tracing::warn!(code = result.0 as isize, "search could not open its result");
+    }
+}
+
+/// Everything but files, for `query`, grouped into layout A. Must run
+/// outside any `STATE` borrow: window results read `STATE`.
+fn compute(monitor: &str, query: &str) -> sections::Sections {
+    let q = Query::parse(query);
+    let now = now_secs();
+    let mut hits = with_usage(|u| {
+        let mut hits = apps::app_hits(&q, u, now);
+        hits.extend(catalog::setting_hits(&q, u, now));
+        hits.extend(commands::command_hits(&q, u, now));
+        hits
+    });
+    let windows = with_usage(|u| window_hits(monitor, &q, u, now));
+    hits.extend(windows);
+    sections::build_sections(hits, Vec::new(), 0, sections::FilesState::Off)
+}
+
+/// Rebuilds the panel for the overview's current query and repaints.
+/// Called after every edit to the query.
+pub(crate) fn refresh(monitor: &str) {
+    let Some(query) = super::state::STATE.with(|s| {
+        s.borrow().as_ref().and_then(|st| st.overviews.get(monitor)).map(|ov| ov.search.query.clone())
+    }) else {
+        return;
+    };
+    let new = if query.is_empty() { sections::Sections::default() } else { compute(monitor, &query) };
+    super::state::STATE.with(|s| {
+        if let Some(ov) = s.borrow_mut().as_mut().and_then(|st| st.overviews.get_mut(monitor)) {
+            if ov.search.query == query {
+                ov.search.sections = new;
+                ov.search.selected = 0;
+            }
+        }
+    });
+    super::overview::repaint_chrome(monitor);
+}
+
+/// A key the search panel handles while a query is typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    /// Enter; with Ctrl, open the containing folder instead.
+    Enter { open_folder: bool },
+    Escape,
+}
+
+/// Handles `key` for the overview on `monitor`. Returns `false` when
+/// search has nothing to do with it (no query typed), so the caller can
+/// treat it as an ordinary overview key: Escape then closes the overview.
+pub(crate) fn on_key(monitor: &str, key: Key) -> bool {
+    enum Then {
+        Repaint,
+        Refresh,
+        Activate(sections::RowRef, bool),
+    }
+    let then = super::state::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let ov = state.as_mut()?.overviews.get_mut(monitor)?;
+        let search = &mut ov.search;
+        if !search.is_active() {
+            return None;
+        }
+        let page = 10;
+        Some(match key {
+            Key::Up => {
+                search.move_selection(-1);
+                Then::Repaint
+            }
+            Key::Down => {
+                search.move_selection(1);
+                Then::Repaint
+            }
+            Key::PageUp => {
+                search.move_selection(-page);
+                Then::Repaint
+            }
+            Key::PageDown => {
+                search.move_selection(page);
+                Then::Repaint
+            }
+            Key::Enter { open_folder } => match search.selected_row() {
+                Some(row) => Then::Activate(row, open_folder),
+                None => Then::Repaint,
+            },
+            Key::Escape if search.show_all => {
+                search.show_all = false;
+                search.selected = 0;
+                search.scroll = 0;
+                Then::Repaint
+            }
+            Key::Escape => {
+                *search = sections::SearchState::default();
+                Then::Refresh
+            }
+        })
+    });
+    match then {
+        None => false,
+        Some(Then::Repaint) => {
+            keep_selection_visible(monitor);
+            super::overview::repaint_chrome(monitor);
+            true
+        }
+        Some(Then::Refresh) => {
+            refresh(monitor);
+            true
+        }
+        Some(Then::Activate(row, open_folder)) => {
+            activate_row(monitor, row, open_folder, false);
+            true
+        }
+    }
+}
+
+/// Scrolls the full file list so the selected row is on screen.
+fn keep_selection_visible(monitor: &str) {
+    let dpi = super::state::reference_dpi();
+    super::state::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let Some(ov) = state.as_mut().and_then(|st| st.overviews.get_mut(monitor)) else { return };
+        if !ov.search.show_all {
+            return;
+        }
+        let visible = panel::visible_file_rows(&panel::panel_layout(monitor, dpi, &ov.search));
+        let selected = ov.search.selected;
+        if selected < ov.search.scroll {
+            ov.search.scroll = selected;
+        } else if selected >= ov.search.scroll + visible {
+            ov.search.scroll = selected + 1 - visible;
+        }
+    });
+}
+
+/// Acts on a row: opens a result, expands "Show all", or opens Settings
+/// for the file-search status row.
+pub(crate) fn activate_row(monitor: &str, row: sections::RowRef, open_folder: bool, as_admin: bool) {
+    use sections::RowRef;
+    match row {
+        RowRef::ShowAll => {
+            super::state::STATE.with(|s| {
+                if let Some(ov) = s.borrow_mut().as_mut().and_then(|st| st.overviews.get_mut(monitor)) {
+                    ov.search.show_all = true;
+                    ov.search.selected = 0;
+                    ov.search.scroll = 0;
+                }
+            });
+            super::overview::repaint_chrome(monitor);
+        }
+        RowRef::FilesStatus => {
+            super::overview::close_overview(monitor, None);
+            super::bar::open_settings_page(Some("search"));
+        }
+        RowRef::Best | RowRef::Group(..) | RowRef::AllFile(_) => {
+            let picked = super::state::STATE.with(|s| {
+                let mut state = s.borrow_mut();
+                let ov = state.as_mut()?.overviews.get_mut(monitor)?;
+                let target = ov.search.hit(row)?.target.clone();
+                ov.search = sections::SearchState::default();
+                Some((target, ov.hwnd))
+            });
+            if let Some((target, overview_hwnd)) = picked {
+                activate(monitor, overview_hwnd, &target, open_folder, as_admin);
+            }
+        }
+    }
+}
+
+/// The search panel's right-click menu for `row`.
+pub(crate) fn show_row_menu(monitor: &str, overview_hwnd: HWND, row: sections::RowRef) {
+    use windows::core::w;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu, MF_STRING,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    };
+    const OPEN: usize = 1;
+    const OPEN_FOLDER: usize = 2;
+    const COPY_PATH: usize = 3;
+    const RUN_AS_ADMIN: usize = 4;
+
+    let Some(target) = super::state::STATE.with(|s| {
+        s.borrow().as_ref()?.overviews.get(monitor)?.search.hit(row).map(|h| h.target.clone())
+    }) else {
+        return;
+    };
+    let path = match &target {
+        Target::Launch(p) | Target::File(p) => Some(p.clone()),
+        _ => None,
+    };
+    let runnable = match &target {
+        Target::Launch(_) | Target::AppsFolder(_) => true,
+        Target::File(p) => p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+        _ => false,
+    };
+    // SAFETY: a standard synchronous popup-menu sequence; `menu` is
+    // destroyed on every path.
+    let chosen = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open"));
+        if path.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Open file location"));
+            let _ = AppendMenuW(menu, MF_STRING, COPY_PATH, w!("Copy path"));
+        }
+        if runnable {
+            let _ = AppendMenuW(menu, MF_STRING, RUN_AS_ADMIN, w!("Run as administrator"));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(overview_hwnd);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, overview_hwnd, None);
+        let _ = DestroyMenu(menu);
+        chosen.0 as usize
+    };
+    match chosen {
+        OPEN => activate_row(monitor, row, false, false),
+        OPEN_FOLDER => activate_row(monitor, row, true, false),
+        RUN_AS_ADMIN => activate_row(monitor, row, false, true),
+        COPY_PATH => {
+            if let Some(p) = path {
+                copy_text(overview_hwnd, &p.to_string_lossy());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Puts `text` on the clipboard.
+fn copy_text(owner: HWND, text: &str) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the clipboard is opened and closed here; the global block is
+    // sized for `wide`, filled while locked, and owned by the clipboard
+    // once `SetClipboardData` succeeds.
+    unsafe {
+        if OpenClipboard(owner).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let dst = GlobalLock(block) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(block);
+                let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(block.0));
+            }
+        }
+        let _ = CloseClipboard();
     }
 }

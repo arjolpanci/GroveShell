@@ -18,6 +18,7 @@ pub const CHEVRON_RIGHT: &str = "\u{E76C}";
 pub const OK: &str = "\u{E73E}";
 pub const WARNING: &str = "\u{E7BA}";
 pub const ERROR: &str = "\u{EA39}";
+pub const SETTINGS: &str = "\u{E713}";
 
 /// Every constant above, for the test that validates them.
 #[cfg(test)]
@@ -38,6 +39,7 @@ const ALL: &[(&str, &str)] = &[
     ("OK", OK),
     ("WARNING", WARNING),
     ("ERROR", ERROR),
+    ("SETTINGS", SETTINGS),
 ];
 
 #[cfg(test)]

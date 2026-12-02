@@ -7,7 +7,6 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
@@ -26,13 +25,12 @@ use windows::Win32::Graphics::GdiPlus::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, FindWindowW, GetClassLongPtrW, GetClientRect, GetForegroundWindow,
     KillTimer, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     ShowWindow, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL, LWA_ALPHA,
     SPI_GETDESKWALLPAPER,
-    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SystemParametersInfoW, WM_GETICON,
+    SW_HIDE, SW_SHOW, SystemParametersInfoW, WM_GETICON,
 };
 
 use super::bar::{raise_bars_topmost, refresh_bar_indicator};
@@ -107,14 +105,6 @@ pub(crate) const WINDOW_POP_DURATION: Duration = Duration::from_millis(140);
 /// pointer settles over a card while dragging a window.
 pub(crate) const WINDOW_HOVER_GLOW_DURATION: Duration = Duration::from_millis(220);
 
-/// Overview search: cap on rendered results, and 96-DPI layout metrics
-/// for the results panel (see `search_layout`).
-const SEARCH_MAX_RESULTS: usize = 8;
-const SEARCH_PANEL_WIDTH: i32 = 640;
-const SEARCH_ROW_HEIGHT: i32 = 36;
-const SEARCH_PANEL_GAP: i32 = 14;
-pub(crate) const SEARCH_ICON_SIZE: i32 = 22;
-pub(crate) const SEARCH_ICON_TEXT_GAP: i32 = 8;
 
 /// One window's grid slot within its workspace's card — a fixed,
 /// synthetic layout position (see `layout_grid`), *not* the window's
@@ -214,7 +204,8 @@ pub(crate) struct OverviewInstance {
     /// icon, for the ring) because the wave needs the continuous pointer
     /// position and eases on its own clock.
     pub(crate) dock_wave: super::dock::DockWave,
-    pub(crate) search_query: String,
+    /// Type-to-search: the query, its results and the selection.
+    pub(crate) search: super::search::sections::SearchState,
     /// When the composed overview may show itself, after being opened.
     ///
     /// DWM takes a frame or two to start drawing a newly registered live
@@ -256,7 +247,7 @@ impl OverviewInstance {
             dock_apps: Vec::new(),
             dock_hover: None,
             dock_wave: super::dock::DockWave::new(),
-            search_query: String::new(),
+            search: Default::default(),
             reveal_at: None,
             ease_on_reveal: false,
             gpu: super::overview_gpu::create(hwnd, width, height),
@@ -387,16 +378,6 @@ pub(crate) struct WindowPopAnim {
     /// `true` grows 0 -> full size (pickup); `false` shrinks full -> 0
     /// (drop, whether the move landed or was cancelled).
     pub(crate) growing: bool,
-}
-
-/// One row in the overview's search results.
-pub(crate) enum SearchResult {
-    /// An open window: activating switches to its workspace and
-    /// focuses it.
-    Window { hwnd: isize, title: String },
-    /// An installed application (a Start Menu shortcut): activating
-    /// launches it.
-    App { name: String, path: std::path::PathBuf },
 }
 
 enum OverviewHit {
@@ -722,7 +703,8 @@ pub(crate) fn layout_input(monitor: &str) -> Option<super::overview_layout::Layo
         // tall when empty (`search_layout`), so the band it occupies is
         // gap + row — not just the row. Measuring only the row left the
         // strip tucked under the panel's bottom edge.
-        search_height: scaled(SEARCH_PANEL_GAP + SEARCH_ROW_HEIGHT, dpi) as f64,
+        search_height: (super::search::panel::top(dpi) - scaled(super::state::bar_height_config(), dpi)
+            + super::search::panel::empty_height(dpi)) as f64,
         dash_height: super::dock::dash_height(dpi) as f64,
         monitor_aspect: if height > 0.0 { width / height } else { 1.0 },
     })
@@ -1307,7 +1289,7 @@ pub(crate) fn close_overview(monitor: &str, focus_after: Option<HWND>) {
         ov.clear_thumb_hover();
         ov.dock_hover = None;
         ov.dock_wave.reset();
-        ov.search_query.clear();
+        ov.search = Default::default();
         Some((ov.hwnd, anchor_target))
     });
 
@@ -1413,6 +1395,21 @@ fn reopen_overview(monitor: &str) {
 /// context menu for whichever one (if any) was clicked.
 pub(crate) fn on_overview_right_click(monitor: &str, x: i32, y: i32) {
     tracing::info!(monitor, x, y, "on_overview_right_click");
+    let search_row = STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        if !ov.search.is_active() {
+            return None;
+        }
+        let layout = super::search::panel::panel_layout(monitor, reference_dpi(), &ov.search);
+        Some((ov.hwnd, super::search::panel::row_at(&layout, x, y)))
+    });
+    if let Some((overview_hwnd, row)) = search_row {
+        if let Some(row) = row {
+            super::search::show_row_menu(monitor, overview_hwnd, row);
+        }
+        return;
+    }
     let hit = STATE.with(|s| {
         let state = s.borrow();
         let st = state.as_ref()?;
@@ -1445,56 +1442,22 @@ pub(crate) fn on_overview_right_click(monitor: &str, x: i32, y: i32) {
 /// current page, or missing everything, cancels — the pre-existing
 /// behavior.
 pub(crate) fn on_overview_click(monitor: &str, x: i32, y: i32) {
-    // An active search owns clicks: a result row activates it, anywhere
-    // else dismisses the search (but not the overview).
-    let query = STATE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .and_then(|st| st.overviews.get(monitor))
-            .filter(|ov| !ov.search_query.is_empty())
-            .map(|ov| ov.search_query.clone())
+    // An active search owns clicks: a result row activates it, a click
+    // elsewhere in the panel does nothing, and anywhere else dismisses
+    // the search (but not the overview).
+    let searching = STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        ov.search.is_active().then(|| super::search::panel::panel_layout(monitor, reference_dpi(), &ov.search))
     });
-    if let Some(query) = query {
-        let results = search_results(monitor, &query);
-        let (_, rows) = search_layout(monitor, reference_dpi(), results.len());
-        let hit_index = rows
-            .iter()
-            .skip(1)
-            .position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
-        match hit_index {
-            Some(i) => {
-                if let Some(result) = results.into_iter().nth(i) {
-                    activate_search_result(monitor, result);
-                }
-            }
-            None => {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow_mut().as_mut() {
-                        if let Some(ov) = state.overviews.get_mut(monitor) {
-                            ov.search_query.clear();
-                        }
-                    }
-                });
-                let overview_hwnd = STATE.with(|s| {
-                    s.borrow().as_ref().and_then(|st| st.overviews.get(monitor)).map(|ov| ov.hwnd)
-                });
-                if let Some(overview_hwnd) = overview_hwnd {
-                    let gpu_repainted = STATE.with(|s| {
-                        let state = s.borrow();
-                        let ov = state.as_ref()?.overviews.get(monitor)?;
-                        let gpu = ov.gpu.as_ref()?;
-                        super::overview_gpu::paint_root(gpu, monitor, ov);
-                        super::overview_gpu::paint_dash(gpu, monitor, ov);
-                        {
-                            let (pages, current) = strip_pages(monitor);
-                            super::overview_gpu::paint_strip_if_changed(gpu, monitor, pages, current);
-                        }
-                        Some(())
-                    });
-                    if gpu_repainted.is_none() {
-                        repaint_overview(overview_hwnd);
-                    }
-                }
+    if let Some(layout) = searching {
+        if let Some(row) = super::search::panel::row_at(&layout, x, y) {
+            super::search::activate_row(monitor, row, false, false);
+        } else {
+            let p = layout.panel;
+            let inside = x >= p.left && x < p.right && y >= p.top && y < p.bottom;
+            if !inside {
+                super::search::on_key(monitor, super::search::Key::Escape);
             }
         }
         return;
@@ -1603,7 +1566,7 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
         }
         // While searching, presses belong to the results panel
         // (handled as clicks on release), not to dragging.
-        if !ov.search_query.is_empty() {
+        if ov.search.is_active() {
             return None;
         }
         // A press on a **pinned** dock icon starts a reorder/drag-to-open
@@ -2318,138 +2281,6 @@ pub(crate) fn repaint_overview(overview_hwnd: HWND) {
     }
 }
 
-thread_local! {
-    /// Installed-application index for overview search: display name +
-    /// launchable path for every Start Menu `.lnk`, both per-user and
-    /// all-users. Built lazily on first search and kept for the process
-    /// lifetime — apps installed mid-session just don't show up until
-    /// restart, an acceptable staleness for a launcher.
-    static APP_INDEX: RefCell<Option<Vec<(String, std::path::PathBuf)>>> =
-        const { RefCell::new(None) };
-}
-
-fn collect_shortcuts(dir: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_shortcuts(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                out.push((stem.to_string(), path));
-            }
-        }
-    }
-}
-
-fn app_index_matches(query_lower: &str, limit: usize) -> Vec<(String, std::path::PathBuf)> {
-    APP_INDEX.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let index = cache.get_or_insert_with(|| {
-            let mut apps = Vec::new();
-            for base in [
-                std::env::var_os("APPDATA").map(std::path::PathBuf::from),
-                std::env::var_os("ProgramData").map(std::path::PathBuf::from),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                collect_shortcuts(&base.join(r"Microsoft\Windows\Start Menu\Programs"), &mut apps);
-            }
-            apps.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-            apps.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-            apps
-        });
-        index
-            .iter()
-            .filter(|(name, _)| name.to_lowercase().contains(query_lower))
-            .take(limit)
-            .cloned()
-            .collect()
-    })
-}
-
-/// Best-effort icon for a search result row: a window's own icon for an
-/// open-window result, or the shortcut's icon (resolved via the same
-/// arrow-free lookup the dock uses) for an installed-app result.
-pub(crate) fn search_result_icon(result: &SearchResult) -> Option<HICON> {
-    match result {
-        SearchResult::Window { hwnd, .. } => window_icon(HWND(*hwnd as *mut c_void)),
-        SearchResult::App { path, .. } => super::dock::file_icon(path),
-    }
-}
-
-/// Open windows whose title or exe matches, then installed apps whose
-/// name matches — capped at `SEARCH_MAX_RESULTS`, windows first since
-/// switching beats launching a duplicate.
-pub(crate) fn search_results(monitor: &str, query: &str) -> Vec<SearchResult> {
-    let q = query.to_lowercase();
-    let tracked: Vec<isize> = STATE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .and_then(|st| st.workspaces.get(monitor))
-            .map(|t| {
-                t.workspace_ids()
-                    .to_vec()
-                    .into_iter()
-                    .flat_map(|id| t.windows_on(id))
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-
-    let mut results = Vec::new();
-    for hwnd in tracked {
-        let Some(record) = groveshell_window_model::describe(hwnd) else {
-            continue;
-        };
-        let title_match = record.title.to_lowercase().contains(&q);
-        let exe_match = record
-            .exe_name
-            .as_deref()
-            .is_some_and(|e| e.to_lowercase().contains(&q));
-        if title_match || exe_match {
-            results.push(SearchResult::Window { hwnd, title: record.title });
-        }
-        if results.len() >= SEARCH_MAX_RESULTS {
-            return results;
-        }
-    }
-    for (name, path) in app_index_matches(&q, SEARCH_MAX_RESULTS - results.len()) {
-        results.push(SearchResult::App { name, path });
-    }
-    results
-}
-
-/// The search panel's rects in overview-client coordinates: the panel
-/// itself, then one rect per result row. Row 0 of `rows` is the header
-/// line showing the query. Pure function of dpi + row count so painting
-/// and click hit-testing can't disagree.
-pub(crate) fn search_layout(monitor: &str, dpi: u32, result_count: usize) -> (RECT, Vec<RECT>) {
-    let (card, _) = card_layout(monitor);
-    let width = scaled(SEARCH_PANEL_WIDTH, dpi);
-    let row_h = scaled(SEARCH_ROW_HEIGHT, dpi);
-    let left = (card.left + card.right) / 2 - width / 2;
-    let top = scaled(super::state::bar_height_config() + SEARCH_PANEL_GAP, dpi);
-    let rows: Vec<RECT> = (0..result_count + 1)
-        .map(|i| RECT {
-            left,
-            top: top + row_h * i as i32,
-            right: left + width,
-            bottom: top + row_h * (i as i32 + 1),
-        })
-        .collect();
-    let panel = RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + row_h * (result_count as i32 + 1),
-    };
-    (panel, rows)
-}
-
 /// Focuses a window picked in search: switches to its workspace first if
 /// it lives on another one, then closes the overview onto it.
 pub(crate) fn focus_window_from_search(monitor: &str, handle: HWND) {
@@ -2468,119 +2299,74 @@ pub(crate) fn focus_window_from_search(monitor: &str, handle: HWND) {
     }
 }
 
-fn activate_search_result(monitor: &str, result: SearchResult) {
-    STATE.with(|s| {
-        if let Some(state) = s.borrow_mut().as_mut() {
-            if let Some(ov) = state.overviews.get_mut(monitor) {
-                ov.search_query.clear();
-            }
-        }
-    });
-    match result {
-        SearchResult::Window { hwnd, .. } => focus_window_from_search(monitor, HWND(hwnd as *mut c_void)),
-        SearchResult::App { path, .. } => {
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: `wide` is nul-terminated and outlives the call;
-            // ShellExecuteW is fire-and-forget here.
-            unsafe {
-                let _ = ShellExecuteW(
-                    HWND(std::ptr::null_mut()),
-                    w!("open"),
-                    PCWSTR(wide.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
-            close_overview(monitor, None);
-        }
-    }
-}
-
 /// A printable keystroke (or backspace/Enter) while the overview is
 /// open — GNOME-style type-to-search, no click into a box needed.
 pub(crate) fn on_overview_char(monitor: &str, ch: u32) {
-    enum Action {
-        Repaint,
-        ActivateFirst(String),
-        Nothing,
-    }
-    let (action, overview_hwnd) = STATE.with(|s| {
-        let mut state_ref = s.borrow_mut();
-        let Some(state) = state_ref.as_mut() else {
-            return (Action::Nothing, None);
-        };
-        let Some(ov) = state.overviews.get_mut(monitor) else {
-            return (Action::Nothing, None);
-        };
-        if !matches!(ov.mode, OverviewMode::Live { .. }) {
-            return (Action::Nothing, None);
+    match ch {
+        // Enter opens the selected result; Ctrl+Enter arrives as a line
+        // feed and opens its folder instead.
+        0x0D => {
+            super::search::on_key(monitor, super::search::Key::Enter { open_folder: false });
+            return;
         }
-        let hwnd = ov.hwnd;
+        0x0A => {
+            super::search::on_key(monitor, super::search::Key::Enter { open_folder: true });
+            return;
+        }
+        _ => {}
+    }
+    let edited = STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let ov = state.as_mut()?.overviews.get_mut(monitor)?;
+        if !matches!(ov.mode, OverviewMode::Live { .. }) {
+            return None;
+        }
+        let search = &mut ov.search;
         match ch {
             0x08 => {
-                ov.search_query.pop();
-                (Action::Repaint, Some(hwnd))
+                search.query.pop()?;
             }
-            0x0D if !ov.search_query.is_empty() => {
-                (Action::ActivateFirst(ov.search_query.clone()), Some(hwnd))
-            }
-            c => match char::from_u32(c).filter(|c| !c.is_control()) {
-                Some(c) if ov.search_query.chars().count() < 64 => {
-                    ov.search_query.push(c);
-                    (Action::Repaint, Some(hwnd))
+            c => {
+                let c = char::from_u32(c).filter(|c| !c.is_control())?;
+                if search.query.chars().count() >= 64 || (search.query.is_empty() && c == ' ') {
+                    return None;
                 }
-                _ => (Action::Nothing, None),
-            },
+                search.query.push(c);
+            }
         }
+        // A new query starts back at the grouped view, at the top.
+        search.show_all = false;
+        search.scroll = 0;
+        search.selected = 0;
+        Some(())
     });
-    match action {
-        Action::ActivateFirst(query) => {
-            if let Some(first) = search_results(monitor, &query).into_iter().next() {
-                activate_search_result(monitor, first);
-            }
-            if let Some(overview_hwnd) = overview_hwnd {
-                let gpu_repainted = STATE.with(|s| {
-                    let state = s.borrow();
-                    let ov = state.as_ref()?.overviews.get(monitor)?;
-                    let gpu = ov.gpu.as_ref()?;
-                    super::overview_gpu::paint_root(gpu, monitor, ov);
-                    super::overview_gpu::paint_dash(gpu, monitor, ov);
-                    {
-                        let (pages, current) = strip_pages(monitor);
-                        super::overview_gpu::paint_strip_if_changed(gpu, monitor, pages, current);
-                    }
-                    Some(())
-                });
-                if gpu_repainted.is_none() {
-                    repaint_overview(overview_hwnd);
-                }
-            }
+    if edited.is_some() {
+        super::search::refresh(monitor);
+    }
+}
+
+/// Repaints what search draws on: the chrome surface (or, without a GPU,
+/// the whole overview).
+pub(crate) fn repaint_chrome(monitor: &str) {
+    let Some(overview_hwnd) =
+        STATE.with(|s| s.borrow().as_ref().and_then(|st| st.overviews.get(monitor)).map(|ov| ov.hwnd))
+    else {
+        return;
+    };
+    let gpu_repainted = STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        let gpu = ov.gpu.as_ref()?;
+        super::overview_gpu::paint_root(gpu, monitor, ov);
+        super::overview_gpu::paint_dash(gpu, monitor, ov);
+        {
+            let (pages, current) = strip_pages(monitor);
+            super::overview_gpu::paint_strip_if_changed(gpu, monitor, pages, current);
         }
-        Action::Repaint => {
-            if let Some(overview_hwnd) = overview_hwnd {
-                let gpu_repainted = STATE.with(|s| {
-                    let state = s.borrow();
-                    let ov = state.as_ref()?.overviews.get(monitor)?;
-                    let gpu = ov.gpu.as_ref()?;
-                    super::overview_gpu::paint_root(gpu, monitor, ov);
-                    super::overview_gpu::paint_dash(gpu, monitor, ov);
-                    {
-                        let (pages, current) = strip_pages(monitor);
-                        super::overview_gpu::paint_strip_if_changed(gpu, monitor, pages, current);
-                    }
-                    Some(())
-                });
-                if gpu_repainted.is_none() {
-                    repaint_overview(overview_hwnd);
-                }
-            }
-        }
-        Action::Nothing => {}
+        Some(())
+    });
+    if gpu_repainted.is_none() {
+        repaint_overview(overview_hwnd);
     }
 }
 
@@ -2798,7 +2584,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         // docs) rather than only once typing starts; the results
         // dropdown underneath it only appears once there's an actual
         // query (see the paint site).
-        let search = ov.search_query.clone();
+        let search = ov.search.clone();
         let dock_drag_ghost = ov.dock_drag.as_ref().and_then(|drag| {
             drag.icon.as_ref().map(|icon| (drag.cur_x, drag.cur_y, icon.hicon()))
         });
@@ -3030,86 +2816,54 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 }
             }
 
-            // The search bar itself is always visible while the overview
-            // is open — a placeholder when empty, the live query once
-            // typing starts — so people discover it's there without
-            // needing to already know to type. The results dropdown
-            // beneath it only appears once there's an actual query.
+            // The search panel: always shown (a hint when empty), with the
+            // results under it once something is typed. Without a GPU it
+            // is plain text — the same rows, no icons.
             {
-                let results = if search.is_empty() { Vec::new() } else { search_results(monitor, &search) };
-                let (panel, rows) = search_layout(monitor, dpi, results.len());
+                let layout = super::search::panel::panel_layout(monitor, dpi, &search);
+                let panel = layout.panel;
                 draw_shadow(mem, panel, thumb_radius, 4);
                 let panel_brush = CreateSolidBrush(COLORREF(super::design::color::surface_raised()));
                 let null_pen = GetStockObject(NULL_PEN);
                 let previous_brush = SelectObject(mem, panel_brush);
                 let previous_pen = SelectObject(mem, null_pen);
-                let _ = RoundRect(
-                    mem,
-                    panel.left,
-                    panel.top,
-                    panel.right,
-                    panel.bottom,
-                    thumb_radius * 2,
-                    thumb_radius * 2,
-                );
+                let _ = RoundRect(mem, panel.left, panel.top, panel.right, panel.bottom, thumb_radius * 2, thumb_radius * 2);
                 SelectObject(mem, previous_pen);
                 SelectObject(mem, previous_brush);
                 let _ = DeleteObject(panel_brush);
-
-                // First result gets a highlight — it's what Enter runs.
-                if !results.is_empty() {
-                    let hl_brush = CreateSolidBrush(COLORREF(super::design::color::surface_overlay()));
-                    FillRect(mem, &rows[1], hl_brush);
-                    let _ = DeleteObject(hl_brush);
-                }
 
                 let font = bar_font(dpi);
                 let previous_font = SelectObject(mem, font);
                 SetBkMode(mem, TRANSPARENT);
                 let pad = scaled(12, dpi);
-                let inset = |r: &RECT| RECT {
-                    left: r.left + pad,
-                    top: r.top,
-                    right: r.right - pad,
-                    bottom: r.bottom,
-                };
-                if search.is_empty() {
+                let inset = |r: &RECT| RECT { left: r.left + pad, top: r.top, right: r.right - pad, bottom: r.bottom };
+                let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+                if search.query.is_empty() {
                     SetTextColor(mem, COLORREF(super::design::color::text_muted()));
-                    draw_text_in(
-                        mem,
-                        inset(&rows[0]),
-                        "Type to search",
-                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
+                    draw_text_in(mem, inset(&layout.query), "Type to search", flags);
                 } else {
-                    SetTextColor(mem, COLORREF(super::design::color::text_muted()));
-                    draw_text_in(
-                        mem,
-                        inset(&rows[0]),
-                        &format!("Search: {search}"),
-                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
+                    SetTextColor(mem, COLORREF(super::design::color::text()));
+                    draw_text_in(mem, inset(&layout.query), &format!("{}|", search.query), flags);
                 }
-                SetTextColor(mem, COLORREF(super::design::color::text()));
-                let icon_size = scaled(SEARCH_ICON_SIZE, dpi);
-                let icon_gap = scaled(SEARCH_ICON_TEXT_GAP, dpi);
-                for (i, result) in results.iter().enumerate() {
-                    let label = match result {
-                        SearchResult::Window { title, .. } => title.clone(),
-                        SearchResult::App { name, .. } => format!("{name}  (launch)"),
-                    };
-                    let mut row = inset(&rows[i + 1]);
-                    if let Some(icon) = search_result_icon(result) {
-                        let icon_y = row.top + ((row.bottom - row.top) - icon_size) / 2;
-                        let _ = DrawIconEx(mem, row.left, icon_y, icon, icon_size, icon_size, 0, None, DI_NORMAL);
-                        row.left += icon_size + icon_gap;
+                let selected = search.selected_row();
+                for (row, r) in &layout.rows {
+                    if selected == Some(*row) {
+                        let hl_brush = CreateSolidBrush(COLORREF(super::design::color::surface_overlay()));
+                        FillRect(mem, r, hl_brush);
+                        let _ = DeleteObject(hl_brush);
                     }
-                    draw_text_in(
-                        mem,
-                        row,
-                        &label,
-                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
+                    let text = match row {
+                        super::search::sections::RowRef::ShowAll => format!(
+                            "Show all {} files",
+                            super::search::panel::group_thousands(search.sections.files_total)
+                        ),
+                        super::search::sections::RowRef::FilesStatus => {
+                            super::search::panel::status_text(search.sections.files_state).to_string()
+                        }
+                        _ => search.hit(*row).map(|h| h.title.clone()).unwrap_or_default(),
+                    };
+                    SetTextColor(mem, COLORREF(super::design::color::text()));
+                    draw_text_in(mem, inset(r), &text, flags);
                 }
                 SelectObject(mem, previous_font);
                 let _ = DeleteObject(font);

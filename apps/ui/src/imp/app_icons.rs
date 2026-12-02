@@ -116,6 +116,47 @@ pub(crate) fn for_window(hwnd: isize, pid: u32) -> Option<Rc<AppIcon>> {
     })
 }
 
+/// The icon for a shell parsing name such as `shell:AppsFolder\<AUMID>`.
+pub(crate) fn for_parsing_name(name: &str) -> Option<Rc<AppIcon>> {
+    cached(name, || from_shell(name))
+}
+
+/// The generic icon for a kind of file (by extension, without the dot)
+/// or for a folder, looked up without touching any real file: search
+/// shows many files, and reading each one's icon from disk would be
+/// slow and would wake sleeping drives.
+pub(crate) fn for_file_type(extension: Option<&str>, is_dir: bool) -> Option<Rc<AppIcon>> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES};
+    let (key, name, attributes) = match (is_dir, extension) {
+        (true, _) => ("type:folder".to_string(), "folder".to_string(), FILE_ATTRIBUTE_DIRECTORY),
+        (false, Some(ext)) => (format!("type:.{ext}"), format!("file.{ext}"), FILE_ATTRIBUTE_NORMAL),
+        (false, None) => ("type:".to_string(), "file".to_string(), FILE_ATTRIBUTE_NORMAL),
+    };
+    cached(&key, || {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut info = SHFILEINFOW::default();
+        // SAFETY: `wide` and `info` outlive the call; with
+        // SHGFI_USEFILEATTRIBUTES the name need not exist. The returned
+        // icon is ours; `from_hicon` copies it, and it is freed below.
+        unsafe {
+            let ok = SHGetFileInfoW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                attributes,
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            );
+            if ok == 0 || info.hIcon.is_invalid() {
+                return None;
+            }
+            let icon = from_hicon(info.hIcon);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(info.hIcon);
+            icon
+        }
+    })
+}
+
 fn cached(key: &str, load: impl FnOnce() -> Option<AppIcon>) -> Option<Rc<AppIcon>> {
     if let Some(hit) = ICONS.with(|c| c.borrow().get(key).cloned()) {
         return hit;

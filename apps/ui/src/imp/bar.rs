@@ -702,6 +702,12 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
 /// call regardless of whether GroveShell was originally started via
 /// `groveshell-settings.exe` or `scripts/dev-start.ps1`.
 fn open_settings_app() {
+    open_settings_page(None);
+}
+
+/// [`open_settings_app`], opened at `page` (a page id such as `"search"`)
+/// when given.
+pub(crate) fn open_settings_page(page: Option<&str>) {
     // The settings process is about to raise a window in answer to a
     // click it did not receive. Windows only lets it take the foreground
     // if the process that did receive the click says so; otherwise the
@@ -718,7 +724,10 @@ fn open_settings_app() {
         let envelope = groveshell_ipc::Envelope::new(
             "groveshell-ui",
             groveshell_ipc::message_type::SETTINGS_SHOW,
-            serde_json::json!({}),
+            match page {
+                Some(page) => serde_json::json!({ "page": page }),
+                None => serde_json::json!({}),
+            },
         );
         if groveshell_ipc::framing::write_envelope(&mut conn, &envelope).is_ok() {
             return;
@@ -733,7 +742,12 @@ fn open_settings_app() {
     exe.push("groveshell-settings.exe");
     // `--show`: a fresh instance otherwise starts as a tray icon only,
     // and the gear had to be pressed a second time to get a window.
-    if let Err(e) = std::process::Command::new(&exe).arg("--show").spawn() {
+    let mut command = std::process::Command::new(&exe);
+    command.arg("--show");
+    if let Some(page) = page {
+        command.args(["--page", page]);
+    }
+    if let Err(e) = command.spawn() {
         tracing::error!(error = ?e, path = ?exe, "failed to launch groveshell-settings.exe");
     }
 }
