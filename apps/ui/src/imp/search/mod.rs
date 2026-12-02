@@ -298,11 +298,12 @@ fn load_more_if_needed(monitor: &str) {
         let search = &mut ov.search;
         let loaded = search.all_files.len();
         let near_end = search.selected + 20 >= loaded;
-        if !search.show_all || !near_end || loaded >= search.sections.files_total {
+        if !search.show_all || !near_end {
             return None;
         }
+        let limit = files::next_page_limit(loaded, search.sections.files_total)?;
         search.file_query_id += 1;
-        Some((ov.hwnd, search.file_query_id, search.query.clone(), loaded + files::PAGE))
+        Some((ov.hwnd, search.file_query_id, search.query.clone(), limit))
     });
     if let Some((hwnd, id, query, limit)) = ask {
         files::request(hwnd, monitor, id, query, limit);

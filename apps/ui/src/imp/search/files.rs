@@ -31,6 +31,15 @@ pub(crate) const WM_SEARCH_FILES: u32 = WM_APP + 0x2A;
 pub(crate) const GROUPED_LIMIT: usize = 6;
 /// Files loaded at a time in the full list.
 pub(crate) const PAGE: usize = 500;
+/// The most rows the full list loads. Each page asks for every row so
+/// far, and the answer must fit one IPC frame (1 MiB) with long paths.
+pub(crate) const MAX_LISTED: usize = 2_000;
+
+/// How many rows to ask for next in the full list, holding `loaded` of
+/// `total`; `None` when there is nothing more to load.
+pub(crate) fn next_page_limit(loaded: usize, total: usize) -> Option<usize> {
+    (loaded < total.min(MAX_LISTED)).then(|| (loaded + PAGE).min(MAX_LISTED))
+}
 const SENDER_NAME: &str = "groveshell-ui";
 
 enum Request {
@@ -304,6 +313,17 @@ mod tests {
         assert!(apply_results(&mut state, 1, 900, rows, FilesState::Ready));
         assert_eq!(state.all_files.len(), 40);
         assert!(state.files.len() <= GROUPED_LIMIT);
+    }
+
+    #[test]
+    fn the_full_list_pages_up_to_a_cap() {
+        // Each page re-asks for every row so far; past a couple of thousand
+        // the answer would outgrow an IPC frame and the list would break.
+        assert_eq!(next_page_limit(6, 2_418), Some(PAGE + 6));
+        assert_eq!(next_page_limit(MAX_LISTED - 100, 1_000_000), Some(MAX_LISTED));
+        assert_eq!(next_page_limit(MAX_LISTED, 1_000_000), None);
+        assert_eq!(next_page_limit(40, 40), None);
+        assert!(MAX_LISTED * 400 < 1024 * 1024, "a full list must fit a frame at 400 bytes a row");
     }
 
     #[test]
