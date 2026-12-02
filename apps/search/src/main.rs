@@ -8,6 +8,8 @@
 
 #[cfg(windows)]
 mod sync;
+#[cfg(windows)]
+mod fallback;
 
 #[cfg(windows)]
 mod imp {
@@ -19,6 +21,7 @@ mod imp {
     use groveshell_search_core::protocol::VolumeStatus;
     use groveshell_search_core::snapshot::{read_snapshot, write_snapshot};
 
+    use crate::fallback::run_fallback;
     use crate::sync::{run_sync, Shared, Volume};
 
     const SNAPSHOT_EVERY: Duration = Duration::from_secs(300);
@@ -96,6 +99,10 @@ mod imp {
         {
             let shared = shared.clone();
             std::thread::Builder::new().name("search-sync".into()).spawn(move || run_sync(shared)).ok();
+        }
+        {
+            let shared = shared.clone();
+            std::thread::Builder::new().name("search-fallback".into()).spawn(move || run_fallback(shared)).ok();
         }
         {
             let shared = shared.clone();
