@@ -445,6 +445,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "groveshell-indexer"
+version = "0.1.0"
+dependencies = [
+ "groveshell-common",
+ "groveshell-search-core",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "groveshell-ipc"
 version = "0.1.0"
 dependencies = [
@@ -493,10 +503,12 @@ dependencies = [
  "groveshell-config",
  "groveshell-ipc",
  "groveshell-motion",
+ "groveshell-search-core",
  "groveshell-ui-kit",
  "groveshell-window-model",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "windows",
 ]
