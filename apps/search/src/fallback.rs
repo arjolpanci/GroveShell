@@ -261,16 +261,22 @@ fn watch(root: PathBuf, guid: String, mut fv: FallbackVolume, shared: Arc<Shared
         if ok.is_err() {
             return; // the drive went away
         }
-        let Ok(mut volumes) = shared.volumes.write() else { return };
-        let Some(v) = volumes.iter_mut().find(|v| v.state.volume_guid == guid) else { return };
         if returned == 0 {
+            // Too many changes to report: crawl again, into a fresh index
+            // built without holding the lock (a big drive takes minutes, and
+            // queries wait while the lock is held), then swap it in.
             let mut fresh = FallbackVolume::new(root.clone());
             let mut index = fresh.new_index();
             crawl(&mut fresh, &mut index);
             fv = fresh;
+            let Ok(mut volumes) = shared.volumes.write() else { return };
+            let Some(v) = volumes.iter_mut().find(|v| v.state.volume_guid == guid) else { return };
             v.index = index;
         } else {
-            for change in decode_notifications(&root, &buf[..returned as usize]) {
+            let changes = decode_notifications(&root, &buf[..returned as usize]);
+            let Ok(mut volumes) = shared.volumes.write() else { return };
+            let Some(v) = volumes.iter_mut().find(|v| v.state.volume_guid == guid) else { return };
+            for change in changes {
                 apply_change(&mut fv, &mut v.index, change);
             }
         }
