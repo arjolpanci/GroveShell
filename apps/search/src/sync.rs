@@ -10,6 +10,7 @@
 use std::fs::File;
 use std::io;
 use std::os::windows::io::FromRawHandle;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -137,48 +138,67 @@ pub fn run_sync(shared: Arc<Shared>) {
     }
 }
 
-fn sync_once(shared: &Arc<Shared>) -> io::Result<()> {
+/// How often the service's volume list is asked again, to notice drives
+/// that were plugged in, unplugged or remounted.
+const POLL_VOLUMES: Duration = Duration::from_secs(10);
+
+/// Drops volumes the service no longer reports (unplugged, reformatted),
+/// so no result points at a drive that is gone, and follows mount points
+/// that moved. Crawled (fallback) volumes are not the service's to drop.
+pub fn reconcile(volumes: &mut Vec<Volume>, live: &[VolumeInfo]) {
+    volumes.retain(|v| v.fallback || live.iter().any(|l| l.volume_guid == v.state.volume_guid));
+    for v in volumes.iter_mut() {
+        if let Some(mount) = live.iter().find(|l| l.volume_guid == v.state.volume_guid).and_then(|l| l.mounts.first()) {
+            v.index.set_mount(mount.clone());
+        }
+    }
+}
+
+/// The live volumes with no supervisor running: new ones, and ones whose
+/// sync ended (an error, a journal problem) and should start over.
+pub fn to_start(live: &[VolumeInfo], running: &HashSet<String>) -> Vec<VolumeInfo> {
+    live.iter().filter(|v| !running.contains(&v.volume_guid)).cloned().collect()
+}
+
+fn list_volumes(shared: &Shared) -> io::Result<Vec<VolumeInfo>> {
     let mut conn = connect(shared)?;
     write_request(&mut conn, &IndexerRequest::Volumes)?;
-    let live = match read_frame(&mut conn)? {
-        IndexerResponse::Volumes { version, volumes } if version == INDEXER_PROTOCOL_VERSION => volumes,
+    match read_frame(&mut conn)? {
+        IndexerResponse::Volumes { version, volumes } if version == INDEXER_PROTOCOL_VERSION => Ok(volumes),
         other if other.version() != INDEXER_PROTOCOL_VERSION => {
             give_up_on_service(shared, SearchState::NeedsUpdate);
-            return Err(io::Error::other("indexer speaks another protocol version"));
+            Err(io::Error::other("indexer speaks another protocol version"))
         }
-        _ => return Err(io::Error::other("unexpected answer to Volumes")),
-    };
-    drop(conn);
-    shared.set_problem(None);
-
-    // Volumes the service no longer reports (unplugged, reformatted) are
-    // dropped; mounts that moved are updated.
-    if let Ok(mut volumes) = shared.volumes.write() {
-        volumes.retain(|v| v.fallback || live.iter().any(|l| l.volume_guid == v.state.volume_guid));
-        for v in volumes.iter_mut() {
-            if let Some(l) = live.iter().find(|l| l.volume_guid == v.state.volume_guid) {
-                if let Some(mount) = l.mounts.first() {
-                    v.index.set_mount(mount.clone());
-                }
-            }
-        }
+        _ => Err(io::Error::other("unexpected answer to Volumes")),
     }
+}
 
-    let threads: Vec<_> = live
-        .into_iter()
-        .map(|info| {
+/// One session with the service: every volume gets its own supervisor
+/// thread, and the volume list is asked again every [`POLL_VOLUMES`] so
+/// drives that come, go or stop syncing are handled on their own. Ends
+/// (with an error) only when the service itself can't be reached.
+fn sync_once(shared: &Arc<Shared>) -> io::Result<()> {
+    let mut running: HashMap<String, std::thread::JoinHandle<()>> = HashMap::new();
+    loop {
+        let live = list_volumes(shared)?;
+        shared.set_problem(None);
+        if let Ok(mut volumes) = shared.volumes.write() {
+            reconcile(&mut volumes, &live);
+        }
+        running.retain(|_, handle| !handle.is_finished());
+        let names: HashSet<String> = running.keys().cloned().collect();
+        for info in to_start(&live, &names) {
             let shared = shared.clone();
-            std::thread::spawn(move || {
+            let guid = info.volume_guid.clone();
+            let handle = std::thread::spawn(move || {
                 if let Err(e) = sync_volume(&shared, &info) {
-                    tracing::debug!(error = %e, volume = %info.volume_guid, "volume sync ended");
+                    tracing::debug!(error = %e, volume = %info.volume_guid, "volume sync ended; it restarts at the next poll");
                 }
-            })
-        })
-        .collect();
-    for t in threads {
-        let _ = t.join();
+            });
+            running.insert(guid, handle);
+        }
+        std::thread::sleep(POLL_VOLUMES);
     }
-    Ok(())
 }
 
 fn sync_volume(shared: &Shared, info: &VolumeInfo) -> io::Result<()> {
@@ -404,6 +424,29 @@ mod tests {
         assert!(volumes[0].fallback);
         drop(volumes);
         assert_eq!(shared.status().state, SearchState::NeedsInstalledCopy);
+    }
+
+    #[test]
+    fn an_unplugged_ntfs_disk_leaves_the_index() {
+        let mut volumes = vec![volume("internal", false), volume("usb-ssd", false), volume("stick", true)];
+        let mut moved = live(7, 1);
+        moved.volume_guid = "internal".into();
+        moved.mounts = vec![r"D:\".into()];
+        reconcile(&mut volumes, &[moved]);
+        let guids: Vec<&str> = volumes.iter().map(|v| v.state.volume_guid.as_str()).collect();
+        assert_eq!(guids, vec!["internal", "stick"]);
+        assert_eq!(volumes[0].index.mount(), r"D:\");
+    }
+
+    #[test]
+    fn new_and_stopped_volumes_get_a_supervisor() {
+        let mut a = live(1, 1);
+        a.volume_guid = "a".into();
+        let mut b = live(1, 1);
+        b.volume_guid = "b".into();
+        let running: std::collections::HashSet<String> = ["a".to_string()].into_iter().collect();
+        let start: Vec<String> = to_start(&[a, b], &running).into_iter().map(|v| v.volume_guid).collect();
+        assert_eq!(start, vec!["b"]);
     }
 
     #[test]
