@@ -9,10 +9,11 @@ use groveshell_search_core::index::Entry;
 use groveshell_search_core::journal::JournalRecord;
 
 #[cfg(test)]
+pub const USN_REASON_CLOSE: u32 = 0x8000_0000;
+#[cfg(test)]
 pub const USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
 pub const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
 pub const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
-#[cfg(test)]
 pub const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
 pub const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
 pub const USN_REASON_BASIC_INFO_CHANGE: u32 = 0x0000_8000;
@@ -71,16 +72,21 @@ fn parse_one(r: &[u8]) -> Option<(i64, u32, Entry)> {
 }
 
 /// The index change a journal record stands for, if any. A delete wins
-/// over everything else in the same record; the old name of a rename and
-/// changes to a file's contents don't change the index.
+/// over everything else in the same record, and a record that is only the
+/// old name of a rename changes nothing (its new-name record follows).
+///
+/// Every other record upserts, data-only changes included. The MFT
+/// enumeration cannot include a file changed while it runs, so such a file
+/// first reaches the index through whatever record its change produced;
+/// upserting an entry that is already there is harmless.
 pub fn to_journal(reason: u32, e: Entry) -> Option<JournalRecord> {
     if reason & USN_REASON_FILE_DELETE != 0 {
         return Some(JournalRecord::Delete { frn: e.frn });
     }
-    if reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME | USN_REASON_BASIC_INFO_CHANGE) != 0 {
-        return Some(JournalRecord::Upsert(e));
+    if reason & USN_REASON_RENAME_OLD_NAME != 0 && reason & USN_REASON_RENAME_NEW_NAME == 0 {
+        return None;
     }
-    None
+    Some(JournalRecord::Upsert(e))
 }
 
 #[cfg(test)]
@@ -175,6 +181,9 @@ mod tests {
         assert_eq!(to_journal(USN_REASON_FILE_DELETE, e()), Some(JournalRecord::Delete { frn: 9 }));
         assert_eq!(to_journal(USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE, e()), Some(JournalRecord::Delete { frn: 9 }));
         assert_eq!(to_journal(USN_REASON_RENAME_OLD_NAME, e()), None);
-        assert_eq!(to_journal(USN_REASON_DATA_EXTEND, e()), None);
+        // A file written while the MFT was being enumerated is left out of
+        // the enumeration; its later data-only records must still add it.
+        assert!(matches!(to_journal(USN_REASON_DATA_EXTEND, e()), Some(JournalRecord::Upsert(_))));
+        assert!(matches!(to_journal(USN_REASON_DATA_EXTEND | USN_REASON_CLOSE, e()), Some(JournalRecord::Upsert(_))));
     }
 }

@@ -226,7 +226,9 @@ fn describe(guid: &str) -> io::Result<Option<VolumeInfo>> {
 pub fn enumerate(volume_guid: &str, mut sink: impl FnMut(Vec<Entry>)) -> io::Result<(u64, i64)> {
     let volume = open_volume(volume_guid)?;
     let journal = query_journal(&volume)?;
-    let mut request = MFT_ENUM_DATA_V0 { StartFileReferenceNumber: 0, LowUsn: 0, HighUsn: journal.NextUsn };
+    // Every record, whatever its last USN: limiting to the journal's
+    // position would leave out files changed while this runs.
+    let mut request = MFT_ENUM_DATA_V0 { StartFileReferenceNumber: 0, LowUsn: 0, HighUsn: i64::MAX };
     let mut buf = vec![0u8; BUFFER];
     loop {
         let mut returned = 0u32;
