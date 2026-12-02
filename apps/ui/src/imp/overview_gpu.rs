@@ -72,10 +72,14 @@ pub(crate) enum PreviewSource {
 /// of the client area, so the two never line up and every label in the
 /// title bar appeared twice. The capture is also as old as the last time
 /// the window was parked.
-pub(crate) fn preview_source(live: bool, iconic: bool, has_snapshot: bool) -> PreviewSource {
+///
+/// A minimized window's capture, when it has one, is the picture
+/// `last_seen` kept from before the minimize; nothing ever captures a
+/// window while it is minimized (that capture would be blank).
+pub(crate) fn preview_source(live: bool, has_snapshot: bool) -> PreviewSource {
     if live {
         PreviewSource::Backing
-    } else if has_snapshot && !iconic {
+    } else if has_snapshot {
         PreviewSource::Snapshot
     } else {
         PreviewSource::TitleChip
@@ -626,13 +630,8 @@ pub(crate) fn paint_thumb(thumb: &ThumbVisual, title: &str) {
         right: thumb.natural.width() as f32,
         bottom: thumb.natural.height() as f32,
     };
-    // SAFETY: a plain query; a stale handle reports false rather than
-    // misbehaving.
-    let iconic = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(thumb.hwnd as *mut c_void)).as_bool()
-    };
     let has_snapshot = super::overview::window_snapshot(thumb.hwnd).is_some();
-    let source = preview_source(thumb.live, iconic, has_snapshot);
+    let source = preview_source(thumb.live, has_snapshot);
 
     gpu::redraw(&thumb.surface, |ctx: &ID2D1DeviceContext| {
         // The surface is rounded off, so its corners must start empty.
@@ -652,8 +651,30 @@ pub(crate) fn paint_thumb(thumb: &ThumbVisual, title: &str) {
         match snapshot.and_then(|h| gpu::bitmap_from_hbitmap(ctx, HBITMAP(h as *mut c_void))) {
             Some(bitmap) => gpu::draw_rounded_bitmap(ctx, full, radius, &bitmap),
             None => {
+                // No picture to show (minimized since before the shell
+                // started, say): the app's own icon, large, with its title
+                // under it, rather than a bare grey plate.
                 gpu::fill_rounded_rect(ctx, full, radius, super::design::color::surface_overlay());
-                gpu::draw_text(ctx, full, title, super::design::color::text(), scaled(13, dpi) as f32, true);
+                let (w, h) = (full.right, full.bottom);
+                let icon_size = (w.min(h) * 0.35).clamp(24.0, scaled(96, dpi) as f32);
+                let text_h = scaled(20, dpi) as f32;
+                let top = (h - icon_size - text_h) / 2.0;
+                let icon_rect = D2D_RECT_F {
+                    left: (w - icon_size) / 2.0,
+                    top,
+                    right: (w + icon_size) / 2.0,
+                    bottom: top + icon_size,
+                };
+                let mut pid = 0u32;
+                // SAFETY: a stale handle yields pid 0, which `for_window` copes with.
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(thumb.hwnd as *mut c_void), Some(&mut pid));
+                }
+                if let Some(icon) = super::app_icons::for_window(thumb.hwnd, pid) {
+                    icon.draw(ctx, icon_rect);
+                }
+                let label = D2D_RECT_F { left: scaled(8, dpi) as f32, top: icon_rect.bottom + scaled(6, dpi) as f32, right: w - scaled(8, dpi) as f32, bottom: icon_rect.bottom + scaled(6, dpi) as f32 + text_h };
+                gpu::draw_text_aligned(ctx, label, title, super::design::color::text(), scaled(13, dpi) as f32, gpu::TextAlign::Center, true, "Segoe UI");
             }
         }
     });
@@ -1302,21 +1323,20 @@ mod preview_source_tests {
 
     #[test]
     fn an_on_screen_window_with_a_capture_shows_it() {
-        assert_eq!(preview_source(false, false, true), PreviewSource::Snapshot);
+        assert_eq!(preview_source(false, true), PreviewSource::Snapshot);
     }
 
-    /// A minimized window has no rendered content, so the capture taken
-    /// for it is blank — it rendered as a large grey gradient block
-    /// sitting where a preview should be.
+    /// A minimized window's capture is the picture kept from before it
+    /// was minimized (`last_seen`); a minimized window is never captured
+    /// itself, because that capture would be blank.
     #[test]
-    fn a_minimized_window_shows_its_title_not_its_blank_capture() {
-        assert_eq!(preview_source(false, true, true), PreviewSource::TitleChip);
+    fn a_minimized_window_shows_the_picture_kept_from_before() {
+        assert_eq!(preview_source(false, true), PreviewSource::Snapshot);
     }
 
     #[test]
     fn no_capture_means_the_title_whatever_the_window_is_doing() {
-        assert_eq!(preview_source(false, false, false), PreviewSource::TitleChip);
-        assert_eq!(preview_source(false, true, false), PreviewSource::TitleChip);
+        assert_eq!(preview_source(false, false), PreviewSource::TitleChip);
     }
 
     /// File Explorer's title bar is Mica, so its live thumbnail is
@@ -1324,8 +1344,8 @@ mod preview_source_tests {
     /// read twice, a few pixels apart.
     #[test]
     fn a_live_window_gets_a_plain_plate_even_when_a_capture_exists() {
-        assert_eq!(preview_source(true, false, true), PreviewSource::Backing);
-        assert_eq!(preview_source(true, false, false), PreviewSource::Backing);
+        assert_eq!(preview_source(true, true), PreviewSource::Backing);
+        assert_eq!(preview_source(true, false), PreviewSource::Backing);
     }
 }
 

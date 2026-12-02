@@ -217,8 +217,13 @@ pub(crate) fn clear(dest: HWND) {
 /// Everything else does need one: a window parked on another workspace
 /// is hidden and has no live contents, and that still is the only thing
 /// that can represent it.
-pub(crate) fn needs_still_capture(previewable: bool, has_capture: bool) -> bool {
-    !has_capture && !previewable
+///
+/// A minimized window is the exception: it renders nothing, so capturing
+/// it gives a blank picture (measured, even at the instant Windows
+/// announces the minimize). Its picture is the one `last_seen` kept from
+/// before it was minimized, or none.
+pub(crate) fn needs_still_capture(previewable: bool, has_capture: bool, iconic: bool) -> bool {
+    !has_capture && !previewable && !iconic
 }
 
 #[cfg(test)]
@@ -250,17 +255,25 @@ mod capture_tests {
 
     #[test]
     fn an_on_screen_window_needs_no_still_because_it_gets_a_live_one() {
-        assert!(!needs_still_capture(true, false));
+        assert!(!needs_still_capture(true, false, false));
     }
 
     #[test]
-    fn a_parked_or_minimized_window_still_needs_one() {
-        assert!(needs_still_capture(false, false));
+    fn a_hidden_window_still_needs_one() {
+        assert!(needs_still_capture(false, false, false));
+    }
+
+    /// Measured: capturing a minimized window, even at the instant
+    /// Windows announces the minimize, gives a blank picture. Its picture
+    /// comes from before (`last_seen`) or not at all.
+    #[test]
+    fn a_minimized_window_is_never_captured() {
+        assert!(!needs_still_capture(false, false, true));
     }
 
     #[test]
     fn nothing_is_recaptured_when_a_capture_already_exists() {
-        assert!(!needs_still_capture(false, true));
-        assert!(!needs_still_capture(true, true));
+        assert!(!needs_still_capture(false, true, false));
+        assert!(!needs_still_capture(true, true, false));
     }
 }

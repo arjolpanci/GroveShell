@@ -1,0 +1,277 @@
+//! A recent picture of the window being worked in, for when it is
+//! minimized.
+//!
+//! A minimized window renders nothing: neither DWM's live thumbnail nor
+//! `PrintWindow` gets any pixels from it, and Windows announces the
+//! minimize too late to capture it first (measured: at
+//! `EVENT_SYSTEM_MINIMIZESTART` the window is already iconic and a capture
+//! is 97% blank). The overview would otherwise show only its title.
+//!
+//! So the window in front is captured while it is still on screen: once
+//! focus has settled on it, then again every few seconds while it keeps
+//! focus. The work runs on a background thread (a capture costs tens of
+//! milliseconds), and the pictures are shrunk before being kept. Full-
+//! screen windows are skipped, so a game or video is never made to render
+//! extra frames.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromWindow,
+    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, HALFTONE, HBITMAP, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    SRCCOPY,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CopyImage, GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, GA_ROOT, IMAGE_BITMAP, IMAGE_FLAGS, WM_APP,
+};
+
+/// Posted to the primary bar with a boxed [`Captured`] in `lparam`.
+pub(crate) const WM_LAST_SEEN: u32 = WM_APP + 6;
+/// How long focus must rest on a window before it is captured: Alt+Tab
+/// passes through windows on the way to the one wanted.
+const SETTLE: Duration = Duration::from_millis(700);
+/// How often a window that keeps focus is captured again.
+const REFRESH: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(250);
+/// The longest side a kept picture may have; a preview slot is smaller.
+const MAX_SIDE: i32 = 960;
+/// `PW_RENDERFULLCONTENT`: captures DirectX/DComp-drawn windows too.
+const PW_RENDERFULLCONTENT: u32 = 2;
+
+pub(crate) struct Captured {
+    hwnd: isize,
+    width: i32,
+    height: i32,
+    bitmap: isize,
+}
+
+thread_local! {
+    /// window -> its latest picture: (width, height, HBITMAP). UI thread only.
+    static STORE: RefCell<HashMap<isize, (i32, i32, isize)>> = RefCell::new(HashMap::new());
+}
+
+/// Whether the window in front should be captured now, `since_focus`
+/// after it took focus and `since_capture` after its last capture (if any).
+pub(crate) fn capture_due(since_focus: Duration, since_capture: Option<Duration>) -> bool {
+    since_focus >= SETTLE && since_capture.is_none_or(|d| d >= REFRESH)
+}
+
+/// Whether `window` covers its whole `monitor` (a game, a full-screen video).
+pub(crate) fn is_fullscreen(window: RECT, monitor: RECT) -> bool {
+    window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom
+}
+
+/// The size a `width` x `height` capture is kept at: shrunk to fit
+/// [`MAX_SIDE`], never enlarged.
+pub(crate) fn fit(width: i32, height: i32) -> (i32, i32) {
+    if width <= 0 || height <= 0 {
+        return (0, 0);
+    }
+    let longest = width.max(height);
+    if longest <= MAX_SIDE {
+        return (width, height);
+    }
+    let scale = MAX_SIDE as f64 / longest as f64;
+    (((width as f64) * scale).round() as i32, ((height as f64) * scale).round() as i32)
+}
+
+/// Starts the capture thread. Call once, after the primary bar exists.
+pub(crate) fn start() {
+    let spawned = std::thread::Builder::new().name("last-seen".into()).spawn(worker);
+    if let Err(e) = spawned {
+        tracing::warn!(error = ?e, "could not start the last-seen capture thread");
+    }
+}
+
+fn worker() {
+    let own_pid = std::process::id();
+    let mut current: isize = 0;
+    let mut focused_at = Instant::now();
+    let mut captured_at: Option<Instant> = None;
+    loop {
+        std::thread::sleep(POLL);
+        // SAFETY: plain query.
+        let foreground = unsafe { GetForegroundWindow() };
+        let key = foreground.0 as isize;
+        if key != current {
+            current = key;
+            focused_at = Instant::now();
+            captured_at = None;
+        }
+        if key == 0 || !capture_due(focused_at.elapsed(), captured_at.map(|t| t.elapsed())) {
+            continue;
+        }
+        captured_at = Some(Instant::now());
+        if !eligible(foreground, own_pid) {
+            continue;
+        }
+        if let Some(captured) = capture(foreground) {
+            post(captured);
+        }
+    }
+}
+
+/// An ordinary on-screen top-level window of another process, not in
+/// full screen.
+fn eligible(hwnd: HWND, own_pid: u32) -> bool {
+    // SAFETY: plain queries on a window handle; a stale one fails them.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == own_pid || pid == 0 {
+            return false;
+        }
+        let mut window = RECT::default();
+        if GetWindowRect(hwnd, &mut window).is_err() {
+            return false;
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+            && is_fullscreen(window, info.rcMonitor)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// `hwnd`'s picture, shrunk to fit [`MAX_SIDE`].
+fn capture(hwnd: HWND) -> Option<Captured> {
+    // SAFETY: create-select-draw-restore on locally created GDI objects;
+    // the full-size bitmap is freed here, the shrunk one is returned.
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (sw, sh) = fit(w, h);
+        if sw == 0 {
+            return None;
+        }
+        let screen = GetDC(None);
+        let full_dc = CreateCompatibleDC(screen);
+        let full = CreateCompatibleBitmap(screen, w, h);
+        let old_full = SelectObject(full_dc, full);
+        let printed = PrintWindow(hwnd, full_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        let small_dc = CreateCompatibleDC(screen);
+        let small = CreateCompatibleBitmap(screen, sw, sh);
+        let old_small = SelectObject(small_dc, small);
+        if printed {
+            SetStretchBltMode(small_dc, HALFTONE);
+            let _ = StretchBlt(small_dc, 0, 0, sw, sh, full_dc, 0, 0, w, h, SRCCOPY);
+        }
+        SelectObject(small_dc, old_small);
+        SelectObject(full_dc, old_full);
+        let _ = DeleteDC(small_dc);
+        let _ = DeleteDC(full_dc);
+        let _ = DeleteObject(full);
+        ReleaseDC(None, screen);
+        // The window may have been minimized while it was being captured,
+        // which leaves a blank picture: better none than a blank one.
+        if !printed || IsIconic(hwnd).as_bool() {
+            let _ = DeleteObject(small);
+            return None;
+        }
+        Some(Captured { hwnd: hwnd.0 as isize, width: sw, height: sh, bitmap: small.0 as isize })
+    }
+}
+
+fn post(captured: Captured) {
+    let Some(bar) = super::state::primary_bar_hwnd() else {
+        // SAFETY: not handed to anyone; ours to free.
+        unsafe {
+            let _ = DeleteObject(HBITMAP(captured.bitmap as *mut _));
+        }
+        return;
+    };
+    let boxed = Box::into_raw(Box::new(captured));
+    // SAFETY: the window frees the box in `on_message`; reclaimed here if
+    // posting fails.
+    unsafe {
+        if PostMessageW(bar, WM_LAST_SEEN, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+            let captured = Box::from_raw(boxed);
+            let _ = DeleteObject(HBITMAP(captured.bitmap as *mut _));
+        }
+    }
+}
+
+/// Handles `WM_LAST_SEEN` on the UI thread: keeps the new picture.
+pub(crate) fn on_message(lparam: LPARAM) {
+    // SAFETY: `lparam` carries a `Box<Captured>` from `post`, received once.
+    let captured = unsafe { Box::from_raw(lparam.0 as *mut Captured) };
+    let previous = STORE.with(|s| {
+        s.borrow_mut().insert(captured.hwnd, (captured.width, captured.height, captured.bitmap))
+    });
+    if let Some((_, _, old)) = previous {
+        // SAFETY: the replaced bitmap was this store's alone.
+        unsafe {
+            let _ = DeleteObject(HBITMAP(old as *mut _));
+        }
+    }
+}
+
+/// A copy of `hwnd`'s kept picture, owned by the caller.
+pub(crate) fn copy_of(hwnd: isize) -> Option<(i32, i32, isize)> {
+    let (w, h, bitmap) = STORE.with(|s| s.borrow().get(&hwnd).copied())?;
+    // SAFETY: `bitmap` is a live bitmap owned by the store; the copy is new.
+    let copy = unsafe {
+        CopyImage(windows::Win32::Foundation::HANDLE(bitmap as *mut _), IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0)).ok()?
+    };
+    Some((w, h, copy.0 as isize))
+}
+
+/// Forgets pictures of windows that no longer exist.
+pub(crate) fn drop_closed() {
+    STORE.with(|s| {
+        s.borrow_mut().retain(|&hwnd, &mut (_, _, bitmap)| {
+            // SAFETY: plain query; the bitmap is ours to free.
+            let alive = unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() };
+            if !alive {
+                unsafe {
+                    let _ = DeleteObject(HBITMAP(bitmap as *mut _));
+                }
+            }
+            alive
+        })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_window_is_captured_once_focus_settles_then_refreshed() {
+        assert!(!capture_due(Duration::from_millis(200), None), "focus still settling (Alt+Tab passes through windows)");
+        assert!(capture_due(Duration::from_millis(800), None));
+        assert!(!capture_due(Duration::from_secs(3), Some(Duration::from_secs(2))));
+        assert!(capture_due(Duration::from_secs(9), Some(Duration::from_secs(6))));
+    }
+
+    #[test]
+    fn full_screen_windows_are_left_alone() {
+        // A game or video in full screen: forcing it to render a capture
+        // every few seconds could make it stutter.
+        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(is_fullscreen(monitor, monitor));
+        assert!(is_fullscreen(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, monitor));
+        assert!(!is_fullscreen(RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, monitor));
+        assert!(!is_fullscreen(RECT { left: 100, top: 100, right: 900, bottom: 700 }, monitor));
+    }
+
+    #[test]
+    fn pictures_are_kept_small() {
+        assert_eq!(fit(3840, 2160), (960, 540));
+        assert_eq!(fit(1000, 2000), (480, 960));
+        assert_eq!(fit(800, 600), (800, 600), "never enlarged");
+        assert_eq!(fit(0, 10), (0, 0));
+    }
+}

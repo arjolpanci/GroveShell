@@ -19,6 +19,7 @@ mod dock_pins;
 mod flyout;
 pub(crate) use groveshell_ui_kit::{canvas, gpu};
 mod hotplug;
+mod last_seen;
 pub(crate) use groveshell_ui_kit::glyph;
 pub(crate) use groveshell_ui_kit::icons;
 mod monitors;
@@ -651,6 +652,7 @@ pub fn main() -> Result<()> {
         install_primary_bar_extras(primary_bar_hwnd);
 
         install_win_event_hooks();
+        last_seen::start();
         install_move_size_hooks();
         // Where the mouse hook posts scroll events. The primary bar is
         // simply a window with a message loop that outlives every
@@ -1197,6 +1199,10 @@ unsafe extern "system" fn wndproc(
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        last_seen::WM_LAST_SEEN => {
+            last_seen::on_message(lparam);
+            LRESULT(0)
         }
         search::files::WM_SEARCH_FILES => {
             search::files::on_message(lparam);

@@ -364,6 +364,7 @@ pub(crate) fn on_window_sync_timer(bar_hwnd: HWND) {
         let _ = KillTimer(bar_hwnd, SYNC_TIMER_ID);
     }
     sync_workspaces();
+    super::last_seen::drop_closed();
     refresh_bar_indicator();
     let monitors: Vec<String> = STATE.with(|s| {
         s.borrow().as_ref().map(|st| st.overviews.keys().cloned().collect()).unwrap_or_default()

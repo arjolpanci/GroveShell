@@ -790,9 +790,20 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
             // Only windows DWM will not preview live need a still; see
             // `thumbnails::needs_still_capture`. Capturing one for every
             // window blocked the open path for ~31ms each.
+            // SAFETY: a plain query; a stale handle reports false.
+            let iconic = unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(source).as_bool() };
+            if iconic {
+                // The latest picture kept from before it was minimized, if
+                // any; refreshed every time, so a window minimized again
+                // later doesn't show what it looked like the first time.
+                if let Some(copy) = super::last_seen::copy_of(window.hwnd) {
+                    store_window_snapshot(window.hwnd, copy);
+                }
+            }
             if super::thumbnails::needs_still_capture(
                 super::thumbnails::can_preview(source),
                 window_snapshot(window.hwnd).is_some(),
+                iconic,
             ) {
                 capture_window_snapshot(source);
             }
@@ -3294,6 +3305,15 @@ thread_local! {
 
 pub(crate) fn window_snapshot(hwnd: isize) -> Option<(i32, i32, isize)> {
     WINDOW_SNAPSHOTS.with(|s| s.borrow().get(&hwnd).copied())
+}
+
+/// Keeps `(width, height, bitmap)` as `hwnd`'s snapshot, taking ownership
+/// of the bitmap and replacing any snapshot it had.
+pub(crate) fn store_window_snapshot(hwnd: isize, snapshot: (i32, i32, isize)) {
+    drop_window_snapshot(hwnd);
+    WINDOW_SNAPSHOTS.with(|s| {
+        s.borrow_mut().insert(hwnd, snapshot);
+    });
 }
 
 pub(crate) fn drop_window_snapshot(hwnd: isize) {
