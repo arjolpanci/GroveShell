@@ -48,7 +48,7 @@ pub fn handle(shared: &Shared, usage: &Mutex<UsageHistory>, usage_file: Option<&
             let refs: Vec<&VolumeIndex> = volumes.iter().map(|v| &v.index).collect();
             let history = usage.lock().ok()?;
             let (hits, total) = search(&refs, &Query::parse(&q.text), &exclusions(), &history, now_secs(), q.limit.min(5_000));
-            let rows = hits.into_iter().map(|h| FileRow { path: h.path, name: h.name, is_dir: h.is_dir }).collect();
+            let rows = hits.into_iter().map(|h| FileRow { path: h.path, name: h.name, is_dir: h.is_dir, score: h.score }).collect();
             let payload = serde_json::to_value(ResultsPayload { id: q.id, total, rows }).ok()?;
             Some(Envelope::new(SENDER, message_type::SEARCH_RESULTS, payload))
         }

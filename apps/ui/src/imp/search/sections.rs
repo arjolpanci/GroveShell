@@ -92,6 +92,10 @@ pub(crate) struct SearchState {
     /// First visible row of the full file list.
     pub(crate) scroll: usize,
     pub(crate) sections: Sections,
+    /// This query's apps, settings, windows and commands.
+    pub(crate) others: Vec<Hit>,
+    /// The best few files for the grouped view.
+    pub(crate) files: Vec<Hit>,
     /// Rows of the full file list loaded so far.
     pub(crate) all_files: Vec<Hit>,
     /// The id of the latest file query; older answers are ignored.
@@ -101,6 +105,11 @@ pub(crate) struct SearchState {
 impl SearchState {
     pub(crate) fn is_active(&self) -> bool {
         !self.query.is_empty()
+    }
+
+    /// Regroups the current results, keeping the file count and state.
+    pub(crate) fn rebuild(&mut self, files_total: usize, files_state: FilesState) {
+        self.sections = build_sections(self.others.clone(), self.files.clone(), files_total, files_state);
     }
 
     pub(crate) fn rows(&self) -> Vec<RowRef> {

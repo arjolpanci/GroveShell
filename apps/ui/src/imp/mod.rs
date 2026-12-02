@@ -1185,6 +1185,19 @@ unsafe extern "system" fn wndproc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_MOUSEWHEEL if matches!(role, Role::Overview { .. }) => {
+            if let Role::Overview { monitor } = &role {
+                let delta = (wparam.0 >> 16) as u16 as i16 as i32;
+                if search::on_wheel(monitor, delta / 120) {
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        search::files::WM_SEARCH_FILES => {
+            search::files::on_message(lparam);
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL if role == Role::QuickSettings => {
             quick_settings::scroll_networks(hwnd, if (wparam.0 >> 16) as u16 as i16 > 0 { -1 } else { 1 });
             LRESULT(0)

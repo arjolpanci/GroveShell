@@ -244,18 +244,21 @@ pub struct QueryPayload {
 }
 
 /// `search.results`: the best rows for query `id`, and how many matched.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResultsPayload {
     pub id: u64,
     pub total: usize,
     pub rows: Vec<FileRow>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileRow {
     pub path: String,
     pub name: String,
     pub is_dir: bool,
+    /// The row's score on the same scale the UI ranks apps and settings
+    /// by, so the best match can be chosen across all of them.
+    pub score: f32,
 }
 
 /// `search.status_reply`: whether file search works, and per volume.
@@ -394,7 +397,7 @@ mod tests {
     fn ui_payloads_round_trip_as_json() {
         let q = QueryPayload { id: 4, text: "rep".into(), limit: 5 };
         assert_eq!(serde_json::from_value::<QueryPayload>(serde_json::to_value(&q).unwrap()).unwrap(), q);
-        let r = ResultsPayload { id: 4, total: 9, rows: vec![FileRow { path: r"C:\a.txt".into(), name: "a.txt".into(), is_dir: false }] };
+        let r = ResultsPayload { id: 4, total: 9, rows: vec![FileRow { path: r"C:\a.txt".into(), name: "a.txt".into(), is_dir: false, score: 31.5 }] };
         assert_eq!(serde_json::from_value::<ResultsPayload>(serde_json::to_value(&r).unwrap()).unwrap(), r);
         let s = StatusPayload {
             state: SearchState::Indexing,

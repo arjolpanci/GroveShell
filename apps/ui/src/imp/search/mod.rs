@@ -9,6 +9,7 @@
 pub(crate) mod apps;
 pub(crate) mod catalog;
 pub(crate) mod commands;
+pub(crate) mod files;
 pub(crate) mod panel;
 pub(crate) mod sections;
 
@@ -136,6 +137,7 @@ fn record_use(target: &Target) {
 /// Forgets everything opened from search (the files side is cleared by
 /// `groveshell-search`).
 pub(crate) fn clear_usage() {
+    files::clear_history();
     USAGE.with(|u| *u.borrow_mut() = Some(UsageHistory::default()));
     if let Some(path) = usage_path() {
         let _ = std::fs::remove_file(path);
@@ -187,6 +189,9 @@ fn tracked_windows(monitor: &str) -> Vec<isize> {
 /// locks it anyway).
 pub(crate) fn activate(monitor: &str, overview_hwnd: HWND, target: &Target, open_folder: bool, as_admin: bool) {
     record_use(target);
+    if let Target::File(path) = target {
+        files::opened(path);
+    }
     match target {
         Target::Window(hwnd) => {
             super::overview::focus_window_from_search(monitor, HWND(*hwnd as *mut c_void));
@@ -233,9 +238,9 @@ fn shell_open(file: &str, args: Option<&str>, as_admin: bool) {
     }
 }
 
-/// Everything but files, for `query`, grouped into layout A. Must run
-/// outside any `STATE` borrow: window results read `STATE`.
-fn compute(monitor: &str, query: &str) -> sections::Sections {
+/// Everything but files, for `query`. Must run outside any `STATE`
+/// borrow: window results read `STATE`.
+fn compute(monitor: &str, query: &str) -> Vec<Hit> {
     let q = Query::parse(query);
     let now = now_secs();
     let mut hits = with_usage(|u| {
@@ -246,7 +251,7 @@ fn compute(monitor: &str, query: &str) -> sections::Sections {
     });
     let windows = with_usage(|u| window_hits(monitor, &q, u, now));
     hits.extend(windows);
-    sections::build_sections(hits, Vec::new(), 0, sections::FilesState::Off)
+    hits
 }
 
 /// Rebuilds the panel for the overview's current query and repaints.
@@ -257,16 +262,71 @@ pub(crate) fn refresh(monitor: &str) {
     }) else {
         return;
     };
-    let new = if query.is_empty() { sections::Sections::default() } else { compute(monitor, &query) };
-    super::state::STATE.with(|s| {
-        if let Some(ov) = s.borrow_mut().as_mut().and_then(|st| st.overviews.get_mut(monitor)) {
-            if ov.search.query == query {
-                ov.search.sections = new;
-                ov.search.selected = 0;
-            }
+    let others = if query.is_empty() { Vec::new() } else { compute(monitor, &query) };
+    // Files keep showing the previous query's rows until this one's answer
+    // arrives (no jump), unless file search is known not to answer at all.
+    let files_state = match files::last_status() {
+        Some(s) if s.has_status_row() => s,
+        _ => sections::FilesState::Pending,
+    };
+    let ask = super::state::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let ov = state.as_mut()?.overviews.get_mut(monitor)?;
+        if ov.search.query != query {
+            return None;
         }
+        let search = &mut ov.search;
+        search.others = others;
+        search.selected = 0;
+        let total = search.sections.files_total;
+        search.rebuild(total, files_state);
+        search.file_query_id += 1;
+        (!query.is_empty()).then(|| (ov.hwnd, search.file_query_id))
     });
+    if let Some((hwnd, id)) = ask {
+        files::request(hwnd, monitor, id, query, files::GROUPED_LIMIT);
+    }
     super::overview::repaint_chrome(monitor);
+}
+
+/// In the full file list, asks for the next page once the selection gets
+/// near the end of what is loaded.
+fn load_more_if_needed(monitor: &str) {
+    let ask = super::state::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let ov = state.as_mut()?.overviews.get_mut(monitor)?;
+        let search = &mut ov.search;
+        let loaded = search.all_files.len();
+        let near_end = search.selected + 20 >= loaded;
+        if !search.show_all || !near_end || loaded >= search.sections.files_total {
+            return None;
+        }
+        search.file_query_id += 1;
+        Some((ov.hwnd, search.file_query_id, search.query.clone(), loaded + files::PAGE))
+    });
+    if let Some((hwnd, id, query, limit)) = ask {
+        files::request(hwnd, monitor, id, query, limit);
+    }
+}
+
+/// Mouse wheel over the overview while the full file list is shown.
+/// Returns whether it was used.
+pub(crate) fn on_wheel(monitor: &str, notches: i32) -> bool {
+    let used = super::state::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let Some(ov) = state.as_mut().and_then(|st| st.overviews.get_mut(monitor)) else { return false };
+        if !ov.search.show_all {
+            return false;
+        }
+        ov.search.move_selection(-notches * 3);
+        true
+    });
+    if used {
+        keep_selection_visible(monitor);
+        load_more_if_needed(monitor);
+        super::overview::repaint_chrome(monitor);
+    }
+    used
 }
 
 /// A key the search panel handles while a query is typed.
@@ -335,6 +395,7 @@ pub(crate) fn on_key(monitor: &str, key: Key) -> bool {
         None => false,
         Some(Then::Repaint) => {
             keep_selection_visible(monitor);
+            load_more_if_needed(monitor);
             super::overview::repaint_chrome(monitor);
             true
         }
@@ -374,13 +435,20 @@ pub(crate) fn activate_row(monitor: &str, row: sections::RowRef, open_folder: bo
     use sections::RowRef;
     match row {
         RowRef::ShowAll => {
-            super::state::STATE.with(|s| {
-                if let Some(ov) = s.borrow_mut().as_mut().and_then(|st| st.overviews.get_mut(monitor)) {
-                    ov.search.show_all = true;
-                    ov.search.selected = 0;
-                    ov.search.scroll = 0;
-                }
+            let ask = super::state::STATE.with(|s| {
+                let mut state = s.borrow_mut();
+                let ov = state.as_mut()?.overviews.get_mut(monitor)?;
+                let search = &mut ov.search;
+                search.show_all = true;
+                search.selected = 0;
+                search.scroll = 0;
+                search.all_files = search.files.clone();
+                search.file_query_id += 1;
+                Some((ov.hwnd, search.file_query_id, search.query.clone()))
             });
+            if let Some((hwnd, id, query)) = ask {
+                files::request(hwnd, monitor, id, query, files::PAGE);
+            }
             super::overview::repaint_chrome(monitor);
         }
         RowRef::FilesStatus => {
