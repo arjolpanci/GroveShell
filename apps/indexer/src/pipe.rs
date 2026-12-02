@@ -178,6 +178,17 @@ fn client_image(pipe: HANDLE) -> Option<PathBuf> {
     }
 }
 
+/// Whether a client may ask for `volume_guid`: only a volume name exactly
+/// as `ntfs_volumes` reported it. The name is opened as SYSTEM, so
+/// anything else (a share, a device path) must never reach `CreateFileW`.
+pub fn volume_allowed(volume_guid: &str, known: &[String]) -> bool {
+    known.iter().any(|k| k == volume_guid)
+}
+
+fn known_volumes() -> Vec<String> {
+    volume::ntfs_volumes().into_iter().map(|v| v.volume_guid).collect()
+}
+
 fn respond(file: &mut File, msg: &IndexerResponse) -> io::Result<()> {
     write_frame(file, msg)
 }
@@ -200,6 +211,17 @@ fn handle_client(mut file: File, stop: &AtomicBool) -> io::Result<()> {
                 return Err(e);
             }
         };
+        let volume = match &request {
+            IndexerRequest::Volumes => None,
+            IndexerRequest::Enumerate { volume_guid } | IndexerRequest::Tail { volume_guid, .. } => Some(volume_guid.clone()),
+        };
+        if let Some(guid) = volume {
+            if !volume_allowed(&guid, &known_volumes()) {
+                tracing::warn!("refused a request for a volume the service did not report");
+                respond(&mut file, &IndexerResponse::Error { version: v, message: "unknown volume".into() })?;
+                continue;
+            }
+        }
         match request {
             IndexerRequest::Volumes => {
                 respond(&mut file, &IndexerResponse::Volumes { version: v, volumes: volume::ntfs_volumes() })?;
@@ -321,6 +343,18 @@ mod tests {
     #[test]
     fn the_pipe_dacl_names_system_and_the_installing_user() {
         assert_eq!(pipe_sddl("S-1-5-21-1-2-3-1001").as_deref(), Some("D:P(A;;GA;;;SY)(A;;GRGW;;;S-1-5-21-1-2-3-1001)"));
+    }
+
+    #[test]
+    fn only_volumes_the_service_reported_may_be_opened() {
+        let known = [r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\".to_string()];
+        assert!(volume_allowed(&known[0], &known));
+        // Anything else would be opened as SYSTEM: a share (machine-account
+        // authentication to a remote host), a device, another volume.
+        assert!(!volume_allowed(r"\\host\share", &known));
+        assert!(!volume_allowed(r"\\.\PhysicalDrive0", &known));
+        assert!(!volume_allowed(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\", &known));
+        assert!(!volume_allowed("", &known));
     }
 
     #[test]
