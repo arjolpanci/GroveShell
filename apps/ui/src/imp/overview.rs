@@ -262,6 +262,8 @@ impl OverviewInstance {
     /// before, no hover now" and had nothing to update.
     pub(crate) fn clear_thumb_hover(&mut self) {
         self.hover_thumb = None;
+        // The close button belongs to the hovered preview.
+        super::close_button::hide();
         if let Some(gpu) = self.gpu.as_mut() {
             super::overview_gpu::set_hover_ring(gpu, None, 0.0);
         }
@@ -1886,7 +1888,8 @@ pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
         // preview, so at most one of `hovered`/`dock_hit` is ever Some.
         let dock_hit = super::dock::dash_hit(&geo, x, y);
 
-        let hovered = if dock_hit.is_some() {
+        // While a query is typed the search panel covers the previews.
+        let hovered = if dock_hit.is_some() || ov.search.is_active() {
             None
         } else {
             let (card_rect, pitch) = card_layout(monitor);
@@ -1951,6 +1954,24 @@ pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
     // holding a mutable borrow across the painting above would mean no
     // other read could run inside it.
     let _ = old_hover;
+    // The close button follows the hovered preview, at the rect the pointer
+    // was hit-tested against, in screen coordinates (the overview window
+    // covers its monitor).
+    let button = STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        let OverviewMode::Live { thumbs, .. } = &ov.mode else { return None };
+        let th = thumbs.iter().find(|t| Some(t.hwnd.0 as isize) == new_hover)?;
+        let (card_rect, pitch) = card_layout(monitor);
+        let r = displayed_rect(th.rect, th.page, ov.carousel.value(), pitch, card_rect);
+        let origin = super::monitors::monitors_sorted_by_x().iter().find(|m| m.device_name == monitor).map(|m| m.rect)?;
+        let screen = RECT { left: r.left + origin.left, top: r.top + origin.top, right: r.right + origin.left, bottom: r.bottom + origin.top };
+        Some((ov.hwnd, th.hwnd, screen))
+    });
+    match button {
+        Some((owner, target, rect)) => super::close_button::show(owner, monitor, target, rect),
+        None => super::close_button::hide(),
+    }
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         let ov = state.as_mut()?.overviews.get_mut(monitor)?;

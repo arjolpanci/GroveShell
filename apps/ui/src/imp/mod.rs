@@ -7,6 +7,7 @@ mod app_identity;
 mod bar;
 mod bar_gpu;
 mod calendar;
+mod close_button;
 /// The design tokens live in the shared kit now (`apps/settings` draws
 /// from the same ones). Re-exported under the name every module in this
 /// binary already calls them by, so `super::design::color::text()` keeps
