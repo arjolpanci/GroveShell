@@ -10,6 +10,8 @@
 mod sync;
 #[cfg(windows)]
 mod fallback;
+#[cfg(windows)]
+mod server;
 
 #[cfg(windows)]
 mod imp {
@@ -114,9 +116,7 @@ mod imp {
                 })
                 .ok();
         }
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        }
+        crate::server::serve(shared);
     }
 }
 
