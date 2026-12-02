@@ -107,12 +107,23 @@ pub fn installed_dir() -> Option<PathBuf> {
     is_installed_dir(&dir, &program_files).then_some(dir)
 }
 
+/// Stops serving anything the service indexed, and reports why: for a copy
+/// the service will never answer, its volumes (loaded from a snapshot
+/// the installed copy wrote) would otherwise be searched forever, never
+/// updated.
+pub fn give_up_on_service(shared: &Shared, reason: SearchState) {
+    if let Ok(mut volumes) = shared.volumes.write() {
+        volumes.retain(|v| v.fallback);
+    }
+    shared.set_problem(Some(reason));
+}
+
 /// Keeps every NTFS volume's index current, reconnecting with backoff
 /// whenever the service goes away. Runs forever.
 pub fn run_sync(shared: Arc<Shared>) {
     if installed_dir().is_none() {
         tracing::info!("not the installed copy; file search on NTFS volumes is off");
-        shared.set_problem(Some(SearchState::NeedsInstalledCopy));
+        give_up_on_service(&shared, SearchState::NeedsInstalledCopy);
         return;
     }
     let mut backoff = Duration::from_secs(1);
@@ -132,7 +143,7 @@ fn sync_once(shared: &Arc<Shared>) -> io::Result<()> {
     let live = match read_frame(&mut conn)? {
         IndexerResponse::Volumes { version, volumes } if version == INDEXER_PROTOCOL_VERSION => volumes,
         other if other.version() != INDEXER_PROTOCOL_VERSION => {
-            shared.set_problem(Some(SearchState::NeedsUpdate));
+            give_up_on_service(shared, SearchState::NeedsUpdate);
             return Err(io::Error::other("indexer speaks another protocol version"));
         }
         _ => return Err(io::Error::other("unexpected answer to Volumes")),
@@ -371,6 +382,28 @@ mod tests {
     #[test]
     fn a_snapshot_ahead_of_the_journal_means_starting_over() {
         assert_eq!(decide(Some(&snap(7, 900)), &live(7, 500)), SyncPlan::Reenumerate);
+    }
+
+    fn volume(guid: &str, fallback: bool) -> Volume {
+        Volume {
+            state: VolumeState { volume_guid: guid.into(), journal_id: 1, next_usn: 1 },
+            index: groveshell_search_core::index::VolumeIndex::new(5, r"C:\".into()),
+            status: VolumeStatus::Ready { entries: 0 },
+            fallback,
+        }
+    }
+
+    #[test]
+    fn a_copy_the_service_wont_answer_drops_service_volumes() {
+        // A snapshot of the installed copy's index would otherwise be
+        // searched forever, never updated, by a copy run from a build folder.
+        let shared = Shared::new(vec![volume("ntfs", false), volume("stick", true)]);
+        give_up_on_service(&shared, SearchState::NeedsInstalledCopy);
+        let volumes = shared.volumes.read().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert!(volumes[0].fallback);
+        drop(volumes);
+        assert_eq!(shared.status().state, SearchState::NeedsInstalledCopy);
     }
 
     #[test]

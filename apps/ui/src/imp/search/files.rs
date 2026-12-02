@@ -45,7 +45,10 @@ pub(crate) struct Reply {
 }
 
 enum ReplyKind {
-    Results { id: u64, total: usize, rows: Vec<FileRow> },
+    /// The answer to query `id`, with the file-search state it was given
+    /// under: a status row must survive an empty answer.
+    Results { id: u64, total: usize, rows: Vec<FileRow>, state: FilesState },
+    /// File search could not be asked at all.
     Status(FilesState),
 }
 
@@ -118,8 +121,10 @@ pub(crate) fn rows_to_hits(rows: Vec<FileRow>) -> Vec<Hit> {
 }
 
 /// Puts the answer to query `id` into `state`. `false` (and no change) if
-/// a newer query has been asked since.
-pub(crate) fn apply_results(state: &mut SearchState, id: u64, total: usize, rows: Vec<FileRow>) -> bool {
+/// a newer query has been asked since. `files_state` is the file-search
+/// state reported alongside the answer; a state with a status row keeps
+/// its row when no files came back.
+pub(crate) fn apply_results(state: &mut SearchState, id: u64, total: usize, rows: Vec<FileRow>, files_state: FilesState) -> bool {
     if id != state.file_query_id {
         return false;
     }
@@ -128,7 +133,7 @@ pub(crate) fn apply_results(state: &mut SearchState, id: u64, total: usize, rows
         state.all_files = hits.clone();
     }
     state.files = hits.into_iter().take(GROUPED_LIMIT).collect();
-    state.rebuild(total, FilesState::Ready);
+    state.rebuild(total, files_state);
     true
 }
 
@@ -152,11 +157,20 @@ fn worker(rx: Receiver<Request>) {
         for (i, request) in batch.into_iter().enumerate() {
             match request {
                 Request::Query { hwnd, monitor, id, text, limit } if Some(i) == newest => {
-                    match ask(&mut conn, &text, id, limit) {
-                        Ok((status, results)) => {
-                            post(hwnd, Reply { monitor: monitor.clone(), kind: ReplyKind::Status(map_state(status.state)) });
-                            post(hwnd, Reply { monitor, kind: ReplyKind::Results { id, total: results.total, rows: results.rows } });
-                        }
+                    // A dropped connection (search restarted) gets one fresh
+                    // try before file search is reported as off.
+                    let answer = ask(&mut conn, &text, id, limit).or_else(|_| {
+                        conn = None;
+                        ask(&mut conn, &text, id, limit)
+                    });
+                    match answer {
+                        Ok((status, results)) => post(
+                            hwnd,
+                            Reply {
+                                monitor,
+                                kind: ReplyKind::Results { id, total: results.total, rows: results.rows, state: map_state(status.state) },
+                            },
+                        ),
                         Err(e) => {
                             tracing::debug!(error = %e, "file search unavailable");
                             conn = None;
@@ -218,7 +232,10 @@ pub(crate) fn on_message(lparam: LPARAM) {
             return None;
         }
         match kind {
-            ReplyKind::Results { id, total, rows } => apply_results(search, id, total, rows).then_some(()),
+            ReplyKind::Results { id, total, rows, state } => {
+                LAST_STATUS.with(|l| l.set(Some(state)));
+                apply_results(search, id, total, rows, state).then_some(())
+            }
             ReplyKind::Status(status) => {
                 LAST_STATUS.with(|l| l.set(Some(status)));
                 let current = search.sections.files_state;
@@ -261,19 +278,30 @@ mod tests {
     #[test]
     fn a_stale_reply_is_ignored() {
         let mut state = SearchState { query: "q".into(), file_query_id: 5, ..SearchState::default() };
-        assert!(!apply_results(&mut state, 4, 10, vec![row(r"C:\old.txt", false, 9.0)]));
+        assert!(!apply_results(&mut state, 4, 10, vec![row(r"C:\old.txt", false, 9.0)], FilesState::Ready));
         assert!(state.files.is_empty());
-        assert!(apply_results(&mut state, 5, 1, vec![row(r"C:\new.txt", false, 9.0)]));
+        assert!(apply_results(&mut state, 5, 1, vec![row(r"C:\new.txt", false, 9.0)], FilesState::Ready));
         assert_eq!(state.files[0].title, "new.txt");
         assert_eq!(state.sections.files_state, FilesState::Ready);
         assert_eq!(state.sections.files_total, 1);
     }
 
     #[test]
+    fn a_status_answer_keeps_its_row_when_no_files_come_back() {
+        // The worker sends the status and the (empty) results together;
+        // the results must not erase "Turn on file search".
+        let mut state = SearchState { query: "q".into(), file_query_id: 3, ..SearchState::default() };
+        assert!(apply_results(&mut state, 3, 0, vec![], FilesState::Off));
+        assert_eq!(state.rows(), vec![crate::imp::search::sections::RowRef::FilesStatus]);
+        assert!(apply_results(&mut state, 3, 0, vec![], FilesState::NeedsInstalledCopy));
+        assert_eq!(state.sections.files_state, FilesState::NeedsInstalledCopy);
+    }
+
+    #[test]
     fn in_show_all_the_whole_list_is_kept() {
         let mut state = SearchState { query: "q".into(), file_query_id: 1, show_all: true, ..SearchState::default() };
         let rows: Vec<FileRow> = (0..40).map(|i| row(&format!(r"C:\f{i}.txt"), false, 40.0 - i as f32)).collect();
-        assert!(apply_results(&mut state, 1, 900, rows));
+        assert!(apply_results(&mut state, 1, 900, rows, FilesState::Ready));
         assert_eq!(state.all_files.len(), 40);
         assert!(state.files.len() <= GROUPED_LIMIT);
     }
