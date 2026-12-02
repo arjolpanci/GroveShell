@@ -69,6 +69,8 @@ pub mod message_type {
     pub const SEARCH_STATUS_REPLY: &str = "search.status_reply";
     pub const SEARCH_OPENED: &str = "search.opened";
     pub const SEARCH_CLEAR_HISTORY: &str = "search.clear_history";
+    /// Asks `groveshell-search` to save its index snapshot and exit.
+    pub const SEARCH_SHUTDOWN: &str = "search.shutdown";
 }
 
 #[cfg(test)]

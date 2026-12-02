@@ -20,7 +20,7 @@ const ROW_TOGGLE_SHELL: u32 = 2;
 const ROW_AUTOSTART: u32 = 3;
 const ROW_PROCESS_BASE: u32 = 10;
 
-const PROCESSES: [&str; 3] = ["watchdog", "host", "ui"];
+const PROCESSES: [&str; 4] = ["watchdog", "host", "ui", "search"];
 
 /// How long a health reading stays good for.
 ///

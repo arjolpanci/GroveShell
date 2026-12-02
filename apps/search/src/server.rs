@@ -67,6 +67,11 @@ pub fn handle(shared: &Shared, usage: &Mutex<UsageHistory>, usage_file: Option<&
             }
             None
         }
+        message_type::SEARCH_SHUTDOWN => {
+            tracing::info!("asked to shut down");
+            crate::imp::save_snapshot(shared);
+            std::process::exit(0);
+        }
         message_type::SEARCH_CLEAR_HISTORY => {
             let mut history = usage.lock().ok()?;
             history.clear();

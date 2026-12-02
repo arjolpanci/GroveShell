@@ -36,11 +36,12 @@ pub struct ManagedProcesses {
     watchdog: Option<Child>,
     host: Option<Child>,
     ui: Option<Child>,
+    search: Option<Child>,
 }
 
 impl ManagedProcesses {
     pub fn new() -> Self {
-        Self { watchdog: None, host: None, ui: None }
+        Self { watchdog: None, host: None, ui: None, search: None }
     }
 
     /// Starts whichever of watchdog, host and ui is not running, in that
@@ -65,6 +66,12 @@ impl ManagedProcesses {
         if self.pid_of("ui").is_none() {
             self.ui = spawn_hidden("groveshell-ui.exe");
         }
+        // Outside the shell job: the watchdog's recovery terminates the
+        // job, and search (which holds the file index) has no part in what
+        // it is recovering from.
+        if self.pid_of("search").is_none() {
+            self.search = spawn_outside_job("groveshell-search.exe");
+        }
     }
 
     /// Alias used by the "Start GroveShell" tray/Home-page action — spawns
@@ -78,7 +85,7 @@ impl ManagedProcesses {
         self.pid_of("ui").is_some()
     }
 
-    /// The process id of `name` (`"watchdog"`, `"host"` or `"ui"`), if
+    /// The process id of `name` (`"watchdog"`, `"host"`, `"ui"` or `"search"`), if
     /// it is running.
     ///
     /// A child this process spawned is asked directly. Otherwise the
@@ -92,6 +99,7 @@ impl ManagedProcesses {
             "watchdog" => self.watchdog.as_mut(),
             "host" => self.host.as_mut(),
             "ui" => self.ui.as_mut(),
+            "search" => self.search.as_mut(),
             _ => return None,
         };
         if let Some(child) = child {
@@ -118,6 +126,8 @@ impl ManagedProcesses {
         );
         stop_ui_gracefully(self.ui.take());
         stop_via_ipc_or_kill("groveshell-host", self.host.take(), groveshell_ipc::message_type::SHUTDOWN);
+        // Asked to stop rather than killed, so it saves its index first.
+        stop_via_ipc_or_kill("groveshell-search", self.search.take(), groveshell_ipc::message_type::SEARCH_SHUTDOWN);
     }
 }
 
@@ -157,6 +167,22 @@ fn find_any_window_by_class_hwnd(class_name: &str) -> Option<windows::Win32::Fou
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut SearchState as isize));
     }
     state.found
+}
+
+/// [`spawn_hidden`], with the child started outside this process's job.
+fn spawn_outside_job(exe_name: &str) -> Option<Child> {
+    use std::os::windows::process::CommandExt;
+    let path = sibling_exe_path(exe_name);
+    match Command::new(&path).creation_flags(groveshell_common::jobobject::CREATE_BREAKAWAY_FROM_JOB).spawn() {
+        Ok(child) => {
+            tracing::info!(exe = exe_name, pid = child.id(), "spawned outside the shell job");
+            Some(child)
+        }
+        Err(e) => {
+            tracing::error!(exe = exe_name, error = ?e, "failed to spawn");
+            None
+        }
+    }
 }
 
 fn spawn_hidden(exe_name: &str) -> Option<Child> {

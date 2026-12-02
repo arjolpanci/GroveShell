@@ -8,6 +8,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $hostExe = "$repoRoot\target\debug\groveshell-host.exe"
 $watchdogExe = "$repoRoot\target\debug\groveshell-watchdog.exe"
 $uiExe = "$repoRoot\target\debug\groveshell-ui.exe"
+$searchExe = "$repoRoot\target\debug\groveshell-search.exe"
 $cliExe = "$repoRoot\target\debug\groveshell-cli.exe"
 $logDir = "$env:LOCALAPPDATA\GroveShell\logs"
 
@@ -17,6 +18,7 @@ $logDir = "$env:LOCALAPPDATA\GroveShell\logs"
 $hostErrLog = "$repoRoot\target\groveshell-host.stderr.log"
 $watchdogErrLog = "$repoRoot\target\groveshell-watchdog.stderr.log"
 $uiErrLog = "$repoRoot\target\groveshell-ui.stderr.log"
+$searchErrLog = "$repoRoot\target\groveshell-search.stderr.log"
 
 # Interop for gracefully closing a running groveshell-ui by posting WM_CLOSE
 # to its bar window (used by Stop-ExistingGroveShell and Stop-UiGracefully).
@@ -87,6 +89,7 @@ if ($LASTEXITCODE -ne 0) {
 $script:watchdogProc = $null
 $script:hostProc = $null
 $script:uiProc = $null
+$script:searchProc = $null
 
 # groveshell-ui restores the Windows taskbar/work areas in its WM_DESTROY
 # handler, so it must be closed via WM_CLOSE, not Stop-Process — a force
@@ -143,6 +146,14 @@ function Start-Ui {
         -RedirectStandardError $uiErrLog -PassThru
 }
 
+# File search's index process. Runs from target\ here, so file search on
+# NTFS drives reports "needs the installed copy" (see scripts\deploy.ps1);
+# apps, settings and windows work as usual.
+function Start-Search {
+    $script:searchProc = Start-Process -FilePath $searchExe -WindowStyle Hidden `
+        -RedirectStandardError $searchErrLog -PassThru
+}
+
 function Test-Alive {
     param($proc)
     if ($null -eq $proc) { return $false }
@@ -162,6 +173,9 @@ function Stop-Tracked {
     if (Test-Alive $script:watchdogProc) {
         Stop-Process -Id $script:watchdogProc.Id -Force -Confirm:$false -ErrorAction SilentlyContinue
     }
+    if (Test-Alive $script:searchProc) {
+        Stop-Process -Id $script:searchProc.Id -Force -Confirm:$false -ErrorAction SilentlyContinue
+    }
     Stop-UiGracefully | Out-Null
 }
 
@@ -172,6 +186,8 @@ Write-Host "Starting groveshell-host..."
 Start-HostProcess
 Write-Host "Starting groveshell-ui..."
 Start-Ui
+Write-Host "Starting groveshell-search..."
+Start-Search
 
 function Show-Dashboard {
     Clear-Host
@@ -195,6 +211,12 @@ function Show-Dashboard {
         Write-Host ("  ui         RUNNING  (pid {0})" -f $script:uiProc.Id) -ForegroundColor Green
     } else {
         Write-Host "  ui         STOPPED" -ForegroundColor Red
+    }
+
+    if (Test-Alive $script:searchProc) {
+        Write-Host ("  search     RUNNING  (pid {0})" -f $script:searchProc.Id) -ForegroundColor Green
+    } else {
+        Write-Host "  search     STOPPED" -ForegroundColor Red
     }
 
     Write-Host ""
@@ -253,6 +275,7 @@ while (-not $exitDashboard) {
             Start-Sleep -Seconds 1
             Start-HostProcess
             Start-Ui
+            Start-Search
         }
         'k' {
             Write-Host ""
@@ -262,7 +285,7 @@ while (-not $exitDashboard) {
         }
         'q' {
             Write-Host ""
-            Write-Host "Leaving groveshell-host / groveshell-watchdog / groveshell-ui running in the background."
+            Write-Host "Leaving groveshell-host / groveshell-watchdog / groveshell-ui / groveshell-search running in the background."
             $exitDashboard = $true
         }
     }
