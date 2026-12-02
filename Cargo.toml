@@ -26,5 +26,6 @@ groveshell-common = { path = "crates/common" }
 groveshell-config = { path = "crates/config" }
 groveshell-ipc = { path = "crates/ipc" }
 groveshell-motion = { path = "crates/motion" }
+groveshell-search-core = { path = "crates/search-core" }
 groveshell-ui-kit = { path = "crates/ui-kit" }
 groveshell-window-model = { path = "crates/window-model" }
