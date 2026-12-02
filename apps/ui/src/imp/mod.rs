@@ -800,6 +800,8 @@ fn sync_desktop_dock() {
 /// Not a real Win32-defined message; app-private, matching the pattern
 /// `apps/settings/src/imp/tray.rs`'s `WM_TRAYICON` uses.
 const WM_APP_CONFIG_RELOADED: u32 = WM_APP + 1;
+/// Settings cleared search history: forget what this process remembers.
+const WM_APP_SEARCH_CLEAR_HISTORY: u32 = WM_APP + 5;
 /// A wheel / two-finger-scroll event, posted from the low-level mouse
 /// hook (which must only enqueue) for the UI thread to turn into gesture
 /// progress. Payload packed by `gestures::pack_scroll`.
@@ -932,9 +934,11 @@ fn config_reload_listener() {
 
 fn handle_config_reload_connection(mut conn: std::fs::File) {
     let Ok(request) = groveshell_ipc::framing::read_envelope(&mut conn) else { return };
-    if request.message_type != groveshell_ipc::message_type::CONFIG_RELOAD {
-        return;
-    }
+    let message = match request.message_type.as_str() {
+        groveshell_ipc::message_type::CONFIG_RELOAD => WM_APP_CONFIG_RELOADED,
+        groveshell_ipc::message_type::SEARCH_CLEAR_HISTORY => WM_APP_SEARCH_CLEAR_HISTORY,
+        _ => return,
+    };
     // Deliberately `state::primary_bar_hwnd()` (a plain atomic), not
     // `STATE.with(...)`: this runs on a pipe-connection thread, and
     // `STATE` is thread-local to the UI thread — reading it here would
@@ -945,7 +949,7 @@ fn handle_config_reload_connection(mut conn: std::fs::File) {
         // message across threads is the documented, safe way to hand
         // work back to a window's owning thread.
         unsafe {
-            let _ = PostMessageW(hwnd, WM_APP_CONFIG_RELOADED, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(hwnd, message, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -1405,6 +1409,10 @@ unsafe extern "system" fn wndproc(
             if let Some(monitor) = monitors::monitor_under_cursor() {
                 gestures::on_scroll(wheel, horizontal, time_ms, &monitor);
             }
+            LRESULT(0)
+        }
+        WM_APP_SEARCH_CLEAR_HISTORY => {
+            search::clear_usage();
             LRESULT(0)
         }
         WM_APP_CONFIG_RELOADED => {

@@ -12,6 +12,7 @@ pub(crate) mod dock;
 pub(crate) mod home;
 pub(crate) mod input;
 pub(crate) mod overview;
+pub(crate) mod search;
 pub(crate) mod top_bar;
 
 pub(crate) trait Page {

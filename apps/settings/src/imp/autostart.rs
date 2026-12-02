@@ -54,40 +54,70 @@ pub fn is_enabled() -> bool {
 /// process's own `.exe` path — always `groveshell-settings.exe`, per the
 /// design decision that it's the process a user wants launched at login.
 pub fn set_enabled(enabled: bool) {
+    if enabled {
+        if let Ok(exe) = std::env::current_exe() {
+            set_path(&exe);
+        }
+        return;
+    }
     let Some(key) = open_run_key((KEY_READ | KEY_WRITE).0) else {
         tracing::warn!("could not open Run registry key");
         return;
     };
     let name: Vec<u16> = VALUE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-
-    if enabled {
-        let Ok(exe_path) = std::env::current_exe() else {
-            // SAFETY: `key` was opened by this function and is not used past
-            // this point.
-            unsafe { let _ = RegCloseKey(key); }
-            return;
-        };
-        let quoted = format!("\"{}\"", exe_path.display());
-        let value: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `value` is a live Vec<u16>; reinterpreting as &[u8] with
-        // length doubled is valid because each u16 is 2 bytes. The slice is
-        // used synchronously and does not outlive `value`.
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2)
-        };
-        // SAFETY: `key` is open with write access; `name`/`bytes` are
-        // valid, live buffers for the duration of this call.
-        unsafe {
-            let _ = RegSetValueExW(key, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes));
-        }
-    } else {
-        // SAFETY: same key/name contract as above.
-        unsafe {
-            let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
-        }
+    // SAFETY: `key` is open with write access and `name` outlives the call.
+    unsafe {
+        let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
     }
 
     // SAFETY: `key` was opened by this function and is not used past
     // this point.
     unsafe { let _ = RegCloseKey(key); }
+}
+
+/// Points the `GroveShell` Run value at `exe` (quoted), creating it.
+pub fn set_path(exe: &std::path::Path) {
+    let Some(key) = open_run_key((KEY_READ | KEY_WRITE).0) else {
+        tracing::warn!("could not open Run registry key");
+        return;
+    };
+    let name: Vec<u16> = VALUE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let quoted = format!("\"{}\"", exe.display());
+    let bytes: Vec<u8> = quoted.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
+    // SAFETY: `key` is open with write access; `name` and `bytes` outlive
+    // the call; the key is closed after.
+    unsafe {
+        let _ = RegSetValueExW(key, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(&bytes));
+        let _ = RegCloseKey(key);
+    }
+}
+
+/// Removes the `GroveShell` Run value if it starts a program in `dir`
+/// (an install being removed).
+pub fn remove_if_points_into(dir: &std::path::Path) {
+    let Some(key) = open_run_key((KEY_READ | KEY_WRITE).0) else { return };
+    let name: Vec<u16> = VALUE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: `key` is open; `buf`/`len` describe a live buffer; the key is
+    // closed before returning.
+    unsafe {
+        let read = windows::Win32::System::Registry::RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut len),
+        );
+        if read.is_ok() {
+            let units = ((len as usize) / 2).min(buf.len());
+            let value = String::from_utf16_lossy(&buf[..units]).trim_end_matches(char::from(0)).trim_matches('"').to_lowercase();
+            let dir = dir.to_string_lossy().to_lowercase();
+            if value.starts_with(&format!("{dir}\\")) {
+                let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+            }
+        }
+        let _ = RegCloseKey(key);
+    }
 }

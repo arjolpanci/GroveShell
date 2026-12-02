@@ -502,6 +502,7 @@ dependencies = [
  "groveshell-common",
  "groveshell-config",
  "groveshell-ipc",
+ "groveshell-search-core",
  "groveshell-ui-kit",
  "ico",
  "image",

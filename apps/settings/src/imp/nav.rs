@@ -18,7 +18,14 @@ pub(crate) const NAV_ITEMS: &[NavItem] = &[
     NavItem { label: "Activities", glyph: glyph::OVERVIEW },
     NavItem { label: "Input", glyph: glyph::INPUT },
     NavItem { label: "Accessibility", glyph: glyph::ACCESSIBILITY },
+    NavItem { label: "Search", glyph: glyph::SEARCH },
 ];
+
+/// The nav index of the page called `page` (`"search"`), as named by
+/// `--page` or a `settings.show` request.
+pub(crate) fn nav_index_for(page: &str) -> Option<usize> {
+    NAV_ITEMS.iter().position(|item| item.label.eq_ignore_ascii_case(page))
+}
 
 /// Logical metrics, scaled at use. Measured against Windows 11 Settings'
 /// own rail: a 40px row with the selection pill inset inside it.

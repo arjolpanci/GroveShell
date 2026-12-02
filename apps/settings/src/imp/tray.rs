@@ -1,7 +1,7 @@
 //! The system tray icon and its right-click context menu.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -27,6 +27,62 @@ pub(crate) const WM_TRAYICON: u32 = WM_APP + 1;
 /// process asks this already-running instance to show its settings
 /// window, instead of spawning a second, redundant one.
 const WM_SETTINGS_SHOW: u32 = WM_APP + 2;
+/// File search was just installed: hand over to the installed copy.
+const WM_SWITCH_TO_INSTALLED: u32 = WM_APP + 3;
+/// The page `WM_SETTINGS_SHOW` should open at (a nav index), or
+/// `usize::MAX` for whatever page was showing.
+static PENDING_PAGE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Records the page named by `--page`/`SETTINGS_SHOW` for the next show.
+fn request_page(page: Option<&str>) {
+    let index = page.and_then(super::nav::nav_index_for).unwrap_or(usize::MAX);
+    PENDING_PAGE.store(index, Ordering::SeqCst);
+}
+
+fn show_requested_page() {
+    let page = PENDING_PAGE.swap(usize::MAX, Ordering::SeqCst);
+    super::window::open_settings_window_at((page != usize::MAX).then_some(page));
+}
+
+/// Asks the tray thread to stop this copy of GroveShell and start the one
+/// just installed in Program Files (which file search answers).
+pub(crate) fn post_switch_to_installed() {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: a process-lifetime window; posting across threads is safe.
+    unsafe {
+        let _ = PostMessageW(HWND(raw as *mut std::ffi::c_void), WM_SWITCH_TO_INSTALLED, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Stops the shell, starts the installed Settings (which starts the rest)
+/// at the Search page, and quits this one. The startup entry follows.
+fn switch_to_installed() {
+    let Some(dir) = std::env::var_os("ProgramFiles").map(|pf| std::path::PathBuf::from(pf).join("GroveShell")) else {
+        return;
+    };
+    let exe = dir.join("groveshell-settings.exe");
+    if std::env::current_exe().is_ok_and(|own| own.eq(&exe)) {
+        return; // already the installed copy
+    }
+    PROCESSES.with(|p| {
+        if let Some(proc) = p.borrow_mut().as_mut() {
+            proc.stop_all();
+        }
+    });
+    if super::autostart::is_enabled() {
+        super::autostart::set_path(&exe);
+    }
+    match std::process::Command::new(&exe).args(["--show", "--page", "search"]).spawn() {
+        Ok(_) => {
+            // SAFETY: ends this thread's message loop.
+            unsafe { PostQuitMessage(0) };
+        }
+        Err(e) => tracing::error!(error = ?e, "could not start the installed GroveShell"),
+    }
+}
 const MENU_ID_OPEN: u32 = 1;
 const MENU_ID_TOGGLE: u32 = 2;
 const MENU_ID_EXIT: u32 = 3;
@@ -110,6 +166,9 @@ pub fn run_message_loop(processes: ManagedProcesses) -> groveshell_common::Resul
         // Started to show the window, not just to sit in the tray: the
         // bar's gear launches it this way when it was not running yet.
         if std::env::args().any(|arg| arg == "--show") {
+            let args: Vec<String> = std::env::args().collect();
+            let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1));
+            request_page(page.map(String::as_str));
             let _ = PostMessageW(hwnd, WM_SETTINGS_SHOW, WPARAM(0), LPARAM(0));
         }
 
@@ -165,6 +224,7 @@ fn handle_settings_show_connection(mut conn: std::fs::File) {
     if request.message_type != groveshell_ipc::message_type::SETTINGS_SHOW {
         return;
     }
+    request_page(request.payload.get("page").and_then(|p| p.as_str()));
     let raw = TRAY_HWND.load(Ordering::Relaxed);
     if raw == 0 {
         return;
@@ -274,7 +334,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_SETTINGS_SHOW => {
-            super::window::open_settings_window();
+            show_requested_page();
+            LRESULT(0)
+        }
+        WM_SWITCH_TO_INSTALLED => {
+            switch_to_installed();
             LRESULT(0)
         }
         WM_DESTROY => {
