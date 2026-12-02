@@ -9,3 +9,4 @@ pub mod rank;
 pub mod index;
 pub mod journal;
 pub mod snapshot;
+pub mod protocol;

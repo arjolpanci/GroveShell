@@ -57,6 +57,18 @@ pub mod message_type {
     /// by `apps/ui`'s top-bar settings button. No payload, no response
     /// expected — the sender doesn't wait for one.
     pub const SETTINGS_SHOW: &str = "settings.show";
+    /// Sent to the `groveshell-search` pipe. Payloads are the structs in
+    /// `groveshell_search_core::protocol`: a query (`QueryPayload`) is
+    /// answered with `search.results` (`ResultsPayload`); `search.status`
+    /// (no payload) with `search.status_reply` (`StatusPayload`);
+    /// `search.opened` (`OpenedPayload`) and `search.clear_history` (no
+    /// payload) get no reply.
+    pub const SEARCH_QUERY: &str = "search.query";
+    pub const SEARCH_RESULTS: &str = "search.results";
+    pub const SEARCH_STATUS: &str = "search.status";
+    pub const SEARCH_STATUS_REPLY: &str = "search.status_reply";
+    pub const SEARCH_OPENED: &str = "search.opened";
+    pub const SEARCH_CLEAR_HISTORY: &str = "search.clear_history";
 }
 
 #[cfg(test)]
