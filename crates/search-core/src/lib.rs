@@ -5,3 +5,4 @@
 //! Windows-specific parts live in `apps/indexer` and `apps/search`.
 
 pub mod query;
+pub mod rank;
