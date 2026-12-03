@@ -87,6 +87,10 @@
 //! cloaked-window filter already excludes those from every workspace's
 //! page), hot corners, and a dock.
 
+// Release builds have no console: launched from Explorer or a shortcut,
+// a console-subsystem exe drags a cmd window along for its whole life.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod imp;
 

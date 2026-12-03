@@ -5,6 +5,10 @@
 //! `groveshell-watchdog` pipe every [`imp::HEARTBEAT_INTERVAL`], per
 //! `docs/PROJECT_PLAN.md` §13.2.
 
+// Release builds have no console: launched from Explorer or a shortcut,
+// a console-subsystem exe drags a cmd window along for its whole life.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod imp {
     use std::time::Duration;

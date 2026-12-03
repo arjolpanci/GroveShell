@@ -6,6 +6,10 @@
 //! `groveshell-settings` outside the shell's job object, so a problem
 //! here never counts as a shell failure.
 
+// Release builds have no console: launched from Explorer or a shortcut,
+// a console-subsystem exe drags a cmd window along for its whole life.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod sync;
 #[cfg(windows)]
