@@ -53,14 +53,6 @@ pub(crate) const CAROUSEL_DRAG_CLICK_THRESHOLD_PX: i32 = 6;
 /// Milliseconds rather than a `Duration` because `motion::effective_ms`
 /// both takes and returns milliseconds.
 pub(crate) const CAROUSEL_SNAP_MS: u32 = 220;
-/// How many pixels of pointer movement it takes to drag the carousel by
-/// one full page, at 96 DPI (scaled at the drag's use site same as every
-/// other layout constant here). Deliberately independent of the actual
-/// page-to-page pixel pitch (`card_layout`'s card width can be over a
-/// thousand pixels on a large monitor) — this is a fixed, comfortable
-/// swipe distance instead, same idea as a touch or trackpad paging
-/// gesture.
-const CAROUSEL_DRAG_PAGE_DISTANCE_PX: f64 = 480.0;
 
 /// A workspace card's width as a fraction of the overview's full
 /// (virtual-screen) width — GNOME-style: big enough to read
@@ -1663,9 +1655,11 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
                             groveshell_motion::InputKind::Touchpad,
                         );
                         // `allow_long_swipes` stays false: one hard flick
-                        // may advance one page, never three.
+                        // may advance one page, never three. One page of
+                        // progress is one card pitch of pointer travel, so
+                        // the card under the cursor stays under it.
                         t.confirm_swipe(
-                            scaled(CAROUSEL_DRAG_PAGE_DISTANCE_PX as i32, reference_dpi()) as f64,
+                            card_layout(monitor).1.max(1) as f64,
                             carousel_snap_points(page_count),
                             ov.carousel.value(),
                             ov.carousel.value().round(),
@@ -2091,13 +2085,15 @@ pub(crate) fn on_overview_drag_end(monitor: &str, x: i32, y: i32) {
             .saturating_sub(1)
     });
     let target = end.end_progress.round().clamp(0.0, max_index as f64) as usize;
-    snap_carousel_to(monitor, target, None);
+    snap_carousel_over(monitor, target, None, end.duration_ms);
 }
 
-/// Milliseconds on the tick clock, for gesture velocity.
+/// Milliseconds for gesture velocity. Not `GetTickCount64`: its ~15.6 ms
+/// granularity stamps several mouse moves with one time and skews the
+/// release velocity.
 fn now_ms() -> u64 {
-    // SAFETY: no preconditions; returns a tick count.
-    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// Drops any in-progress drag without treating it as a click or a
@@ -2266,6 +2262,18 @@ pub(crate) fn on_overview_arrow(monitor: &str, delta: i32) {
 /// to animate). If `close_after` is `Some`, the overview closes
 /// (focusing that window) once the slide lands.
 pub(crate) fn snap_carousel_to(monitor: &str, target_index: usize, close_after: Option<HWND>) {
+    snap_carousel_over(monitor, target_index, close_after, CAROUSEL_SNAP_MS);
+}
+
+/// `snap_carousel_to` over `duration_ms` — a released drag or fling
+/// passes the tracker's velocity-matched duration so the landing
+/// carries on at the speed the pointer let go.
+pub(crate) fn snap_carousel_over(
+    monitor: &str,
+    target_index: usize,
+    close_after: Option<HWND>,
+    duration_ms: u32,
+) {
     commit_workspace_switch(monitor, target_index);
 
     let overview_hwnd = STATE.with(|s| {
@@ -2284,7 +2292,7 @@ pub(crate) fn snap_carousel_to(monitor: &str, target_index: usize, close_after: 
         }
         ov.carousel.ease_to_at(
             to,
-            super::design::motion::effective_ms(CAROUSEL_SNAP_MS),
+            super::design::motion::effective_ms(duration_ms),
             Easing::OutCubic,
             Instant::now(),
         );

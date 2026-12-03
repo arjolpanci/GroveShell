@@ -689,7 +689,7 @@ fn finish_gesture(monitor: &str) {
     // workspace switch, same as a released pointer drag does.
     if target == Target::Carousel {
         let page = end.end_progress.round().max(0.0) as usize;
-        super::overview::snap_carousel_to(monitor, page, None);
+        super::overview::snap_carousel_over(monitor, page, None, end.duration_ms);
     }
 }
 
