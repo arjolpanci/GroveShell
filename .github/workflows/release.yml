@@ -94,22 +94,35 @@ jobs:
           & $signtool.FullName sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /f "$env:RUNNER_TEMP\cert.pfx" /p $env:CERT_PASSWORD target\release\groveshell-*.exe
           if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
 
+      # Upgraded even when the runner image has one: the script needs 6.3 or
+      # later (x64compatible), and images have shipped older versions.
       - name: Install Inno Setup
         shell: pwsh
         run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup --no-progress -y
-          }
+          choco upgrade innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /? | Select-Object -First 1
 
+      # Failures are repeated as ::error:: annotations, which are readable
+      # on the run page without signing in, unlike the log.
       - name: Build the installer
         shell: pwsh
         run: |
-          powershell -NoProfile -File installer\make-assets.ps1 -Profile release
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+          $assets = powershell -NoProfile -File installer\make-assets.ps1 -Profile release 2>&1
+          $assets | Write-Host
+          if ($LASTEXITCODE -ne 0) {
+            ($assets | Out-String).Trim() -split "`r?`n" | Select-Object -Last 5 | ForEach-Object { Write-Host "::error title=make-assets::$_" }
+            exit 1
+          }
+          $iscc = & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
             "/DAppVersion=${{ steps.version.outputs.version }}" `
             "/DAppVersionNumeric=${{ steps.version.outputs.numeric }}" `
-            installer\groveshell.iss
-          if ($LASTEXITCODE -ne 0) { throw 'the installer did not build' }
+            installer\groveshell.iss 2>&1
+          $code = $LASTEXITCODE
+          $iscc | Write-Host
+          if ($code -ne 0) {
+            $iscc | Select-String -Pattern 'Error|Warning|Line \d+' | Select-Object -First 8 | ForEach-Object { Write-Host "::error title=iscc::$($_.Line.Trim())" }
+            exit 1
+          }
 
       - name: Sign the installer
         if: env.CERT != ''
