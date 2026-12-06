@@ -550,9 +550,14 @@ fn paint_media(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, card: RECT, info: 
     let mid = (open.top + open.bottom) / 2;
     let art_size = s(44);
     let art = RECT { left: open.left + s(10), top: mid - art_size / 2, right: open.left + s(10) + art_size, bottom: mid - art_size / 2 + art_size };
-    c.fill_round_rect(art, s(6), COLORREF(super::design::color::accent()));
-    c.set_text_color(COLORREF(super::design::color::accent_text()));
-    c.glyph(centered(art, s(20)), MUSIC_GLYPH);
+    match &info.art {
+        Some((pixels, w, h)) => c.bitmap_bgra(art, s(6), pixels, *w, *h),
+        None => {
+            c.fill_round_rect(art, s(6), COLORREF(super::design::color::accent()));
+            c.set_text_color(COLORREF(super::design::color::accent_text()));
+            c.glyph(centered(art, s(20)), MUSIC_GLYPH);
+        }
+    }
 
     let text_left = art.right + s(12);
     let text_right = open.right - s(4);

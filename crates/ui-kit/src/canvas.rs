@@ -70,6 +70,11 @@ pub trait Canvas {
     /// Draws a bare Segoe Fluent Icons glyph in the current color.
     fn glyph(&mut self, rect: RECT, glyph: &str);
 
+    /// Draws a premultiplied 32-bit BGRA picture of `width` × `height`
+    /// scaled into `rect`, corners rounded by `radius`. The GDI backend
+    /// draws square corners; it has no clean way to round a bitmap.
+    fn bitmap_bgra(&mut self, rect: RECT, radius: i32, pixels: &[u8], width: u32, height: u32);
+
     /// Restricts later drawing to `rect` until [`Canvas::pop_clip`].
     ///
     /// A scrolling surface needs this: its content is drawn at an offset
@@ -225,6 +230,49 @@ impl Canvas for GdiCanvas {
         // SAFETY: as `fill_rect`.
         unsafe {
             crate::icons::draw_fluent_glyph(self.hdc, rect, glyph, COLORREF(self.color));
+        }
+    }
+
+    fn bitmap_bgra(&mut self, rect: RECT, _radius: i32, pixels: &[u8], width: u32, height: u32) {
+        use windows::Win32::Graphics::Gdi::{
+            SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
+            SRCCOPY,
+        };
+        if width == 0 || height == 0 || pixels.len() < (width * height * 4) as usize {
+            return;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // Negative: rows run top to bottom, as the buffer does.
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: as `fill_rect`; `pixels` holds at least `width * height`
+        // 32-bit pixels, which is what `StretchDIBits` reads for `info`.
+        unsafe {
+            SetStretchBltMode(self.hdc, HALFTONE);
+            StretchDIBits(
+                self.hdc,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(pixels.as_ptr() as *const core::ffi::c_void),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
         }
     }
 
@@ -384,5 +432,55 @@ impl Canvas for D2DCanvas<'_> {
             true,
             crate::design::typography::ICON_FACE,
         );
+    }
+
+    fn bitmap_bgra(&mut self, rect: RECT, radius: i32, pixels: &[u8], width: u32, height: u32) {
+        if let Some(bitmap) = crate::gpu::bitmap_from_bgra_sized(self.ctx, pixels, width as i32, height as i32) {
+            crate::gpu::draw_rounded_bitmap(self.ctx, Self::rect(rect), radius as f32, &bitmap);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdi_bitmap_lands_in_its_rect() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        // SAFETY: the test owns its memory DC and DIB, keeps the bitmap
+        // selected while drawing and reading, then releases both.
+        unsafe {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: 40,
+                    biWidth: 20,
+                    biHeight: -20,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = CreateCompatibleDC(None);
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bitmap);
+            let mut canvas = GdiCanvas::new(dc, 96);
+            let red: Vec<u8> = [0u8, 0, 255, 255].repeat(4);
+            canvas.bitmap_bgra(RECT { left: 5, top: 5, right: 15, bottom: 15 }, 0, &red, 2, 2);
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits as *const u8, 20 * 20 * 4);
+            let at = |x: usize, y: usize| &pixels[(y * 20 + x) * 4..(y * 20 + x) * 4 + 3];
+            assert_eq!(at(10, 10), &[0, 0, 255], "inside the rect is the bitmap");
+            assert_eq!(at(1, 1), &[0, 0, 0], "outside the rect is untouched");
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+        }
     }
 }

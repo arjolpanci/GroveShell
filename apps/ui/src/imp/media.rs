@@ -74,6 +74,9 @@ fn spawn() -> Worker {
         let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
         let mut active = false;
         let mut last: Option<MediaInfo> = None;
+        // Album art is decoded once per track, not once per poll.
+        let mut art_key = String::new();
+        let mut art_cache: Option<(Vec<u8>, u32, u32)> = None;
         loop {
             let message = if active {
                 match requests.recv_timeout(POLL) {
@@ -106,7 +109,15 @@ fn spawn() -> Worker {
             if !active {
                 continue;
             }
-            let info = session.as_ref().and_then(read);
+            let mut info = session.as_ref().and_then(read);
+            if let (Some(info), Some(s)) = (info.as_mut(), session.as_ref()) {
+                let key = format!("{}\u{1}{}\u{1}{}", info.title, info.artist, info.aumid);
+                if key != art_key {
+                    art_cache = album_art(s);
+                    art_key = key;
+                }
+                info.art = art_cache.clone();
+            }
             if info != last {
                 last = info.clone();
                 if results.send(info).is_err() {
@@ -149,6 +160,50 @@ fn read(session: &GlobalSystemMediaTransportControlsSession) -> Option<MediaInfo
         aumid,
         art: None,
     })
+}
+
+/// Edge length the art is decoded at: twice the card's 44 px, so it stays
+/// sharp at 200% scaling.
+const ART_SIZE: u32 = 96;
+
+/// The track's cover as premultiplied BGRA, `ART_SIZE` square: scaled so
+/// its short side fits, then cropped to the centre, so a 16:9 video
+/// thumbnail is not squashed.
+fn album_art(session: &GlobalSystemMediaTransportControlsSession) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
+        ColorManagementMode, ExifOrientationMode,
+    };
+    let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok()?;
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().and_then(|op| op.get()).ok()?;
+    let decoder = BitmapDecoder::CreateAsync(&stream).and_then(|op| op.get()).ok()?;
+    let (w, h) = (decoder.PixelWidth().ok()?, decoder.PixelHeight().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scale = ART_SIZE as f64 / w.min(h) as f64;
+    let (sw, sh) = (((w as f64 * scale).round() as u32).max(ART_SIZE), ((h as f64 * scale).round() as u32).max(ART_SIZE));
+    let transform = BitmapTransform::new().ok()?;
+    transform.SetScaledWidth(sw).ok()?;
+    transform.SetScaledHeight(sh).ok()?;
+    transform.SetInterpolationMode(BitmapInterpolationMode::Fant).ok()?;
+    transform
+        .SetBounds(BitmapBounds { X: (sw - ART_SIZE) / 2, Y: (sh - ART_SIZE) / 2, Width: ART_SIZE, Height: ART_SIZE })
+        .ok()?;
+    let pixels = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Premultiplied,
+            &transform,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )
+        .and_then(|op| op.get())
+        .and_then(|provider| provider.DetachPixelData())
+        .map_err(|e| tracing::debug!(error = %e, "album art did not decode"))
+        .ok()?;
+    let pixels = pixels.to_vec();
+    (pixels.len() == (ART_SIZE * ART_SIZE * 4) as usize).then_some((pixels, ART_SIZE, ART_SIZE))
 }
 
 /// The name the Start menu shows for the app with this user model id
