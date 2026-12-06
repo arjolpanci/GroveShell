@@ -186,6 +186,7 @@ fn presence(page: Page, s: &control_state::Snapshot) -> Presence {
         media: false,
         // The Wi-Fi page shows messages in its own summary line.
         message: page != Page::Wifi && !s.message.is_empty(),
+        summary: page == Page::Wifi && !wifi_summary(s).is_empty(),
         link_count: detail_links(page).len(),
         network_count: s.networks.len(),
     }
@@ -521,7 +522,7 @@ fn paint_details(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snap
     }
     for (index, (label, _)) in detail_links(page).into_iter().enumerate() {
         let Some(rect) = rect_of(l, Target::Link(index)) else { continue };
-        c.fill_round_rect(rect, s(6), COLORREF(super::design::color::surface_overlay()));
+        row_background(c, dpi, Target::Link(index), rect);
         c.set_text_color(text);
         let chevron = s(16);
         c.text(
@@ -553,6 +554,8 @@ fn draw_focus(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout) {
         let i = i.borrow();
         (i.hover, i.focus)
     });
+    // List rows already show hover as a fill (`row_background`).
+    let hover = hover.filter(|t| !matches!(t, Target::Link(_) | Target::Network(_) | Target::WifiRefresh | Target::WifiAll | Target::WifiSaved));
     for (target, color) in [(hover, super::design::color::stroke()), (focus, super::design::color::accent())] {
         let Some(t) = target else { continue };
         if let Some(r) = rect_of(l, t) {
@@ -728,13 +731,18 @@ fn visible_networks() -> Vec<super::wifi::Network> {
     networks.into_iter().skip(offset).take(MAX_NETWORK_ROWS).collect()
 }
 
+/// The scroll offset after moving `delta` rows through `count` networks:
+/// never before the first, never past the last full window.
+fn scrolled_offset(offset: usize, delta: i32, count: usize) -> usize {
+    (offset as i32 + delta).clamp(0, count.saturating_sub(MAX_NETWORK_ROWS) as i32) as usize
+}
+
 pub(crate) fn scroll_networks(hwnd: HWND, delta: i32) {
     let count = control_state::snapshot().networks.len();
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         if i.page == Page::Wifi {
-            i.network_offset = (i.network_offset as i32 + delta)
-                .clamp(0, count.saturating_sub(MAX_NETWORK_ROWS) as i32) as usize;
+            i.network_offset = scrolled_offset(i.network_offset, delta, count);
             i.hover = None;
             i.focus = Some(Target::Back);
         }
@@ -744,10 +752,10 @@ pub(crate) fn scroll_networks(hwnd: HWND, delta: i32) {
     }
 }
 
-fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
-    let s = |v: i32| scaled(v, dpi);
-    let networks = visible_networks();
-    let summary = if snapshot.network_error == Some(5) {
+/// The Wi-Fi page's status line, or nothing when the list speaks for
+/// itself — in which case the line takes no room at all.
+fn wifi_summary(snapshot: &control_state::Snapshot) -> String {
+    if snapshot.network_error == Some(5) {
         "Windows requires location access to list networks.".into()
     } else if snapshot.wifi == Some(false) {
         "Wi-Fi is off.".into()
@@ -755,19 +763,39 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
         "Networks unavailable. Check your adapter in Windows.".into()
     } else if !snapshot.message.is_empty() {
         snapshot.message.clone()
-    } else if networks.is_empty() {
+    } else if snapshot.networks.is_empty() {
         "No networks found. Refresh to scan again.".into()
     } else {
-        // Nothing else: the list is visibly a list.
         String::new()
-    };
-    if let (Some(r), false) = (l.summary, summary.is_empty()) {
+    }
+}
+
+/// Whether the pointer or the keyboard is on `target`. List rows show it
+/// as a fill, the way Windows' own lists do, rather than a ring.
+fn is_lit(target: Target) -> bool {
+    INTERACTION.with(|i| {
+        let i = i.borrow();
+        i.hover == Some(target) || i.focus == Some(target)
+    })
+}
+
+/// A list row: no fill at rest, a soft fill when lit.
+fn row_background(c: &mut dyn Canvas, dpi: u32, target: Target, rect: RECT) {
+    if is_lit(target) {
+        c.fill_round_rect(rect, scaled(4, dpi), COLORREF(super::design::color::surface_overlay()));
+    }
+}
+
+fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
+    let s = |v: i32| scaled(v, dpi);
+    let networks = visible_networks();
+    if let Some(r) = l.summary {
         c.set_text_color(COLORREF(super::design::color::text_muted()));
-        c.text(r, &summary, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        c.text(r, &wifi_summary(snapshot), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
     for (index, network) in networks.iter().enumerate() {
         let Some(rect) = rect_of(l, Target::Network(index)) else { continue };
-        c.fill_round_rect(rect, s(6), COLORREF(super::design::color::surface_overlay()));
+        row_background(c, dpi, Target::Network(index), rect);
         // Signal as bars, and a padlock when the network is secured —
         // the two things Windows shows, in place of a "97%" readout.
         let glyph_box = s(16);
@@ -809,9 +837,10 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
             DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_RIGHT,
         );
     }
-    c.set_text_color(COLORREF(super::design::color::accent()));
     for (target, label) in [(Target::WifiRefresh, "Refresh"), (Target::WifiAll, "All networks"), (Target::WifiSaved, "Saved networks")] {
         if let Some(r) = rect_of(l, target) {
+            row_background(c, dpi, target, r);
+            c.set_text_color(COLORREF(super::design::color::accent()));
             c.text(r, label, DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
         }
     }
@@ -1166,6 +1195,21 @@ mod tests {
         control_state::set_test_snapshot(control_state::Snapshot::default());
         assert!(visible_networks().is_empty());
         INTERACTION.with(|i| i.borrow_mut().network_offset = 0);
+    }
+
+    #[test]
+    fn scrolling_stops_at_the_last_window() {
+        assert_eq!(scrolled_offset(0, 100, 12), 12 - MAX_NETWORK_ROWS);
+        assert_eq!(scrolled_offset(3, -100, 12), 0);
+        assert_eq!(scrolled_offset(0, 5, 4), 0, "a list that fits never scrolls");
+    }
+
+    #[test]
+    fn the_wifi_summary_only_asks_for_room_when_it_has_something_to_say() {
+        let mut snap = example_snapshot();
+        assert!(!presence(Page::Wifi, &snap).summary);
+        snap.wifi = Some(false);
+        assert!(presence(Page::Wifi, &snap).summary);
     }
 
     #[test]

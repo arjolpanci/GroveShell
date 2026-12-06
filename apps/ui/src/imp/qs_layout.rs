@@ -67,6 +67,8 @@ pub(crate) struct Presence {
     pub brightness: bool,
     pub media: bool,
     pub message: bool,
+    /// The Wi-Fi page has a status line to show above its list.
+    pub summary: bool,
     pub link_count: usize,
     pub network_count: usize,
 }
@@ -173,8 +175,10 @@ pub(crate) fn layout(dpi: u32, page: Page, presence: Presence) -> PanelLayout {
         targets.push((Target::Back, rect(s(4), s(4), s(44), s(40))));
         y = s(44);
         if page == Page::Wifi {
-            out.summary = Some(rect(left, y, right, y + s(32)));
-            y += s(32);
+            if presence.summary {
+                out.summary = Some(rect(left, y, right, y + s(32)));
+                y += s(32);
+            }
             let rows = presence.network_count.min(MAX_NETWORK_ROWS) as i32;
             for n in 0..rows {
                 let top = y + n * s(40);
@@ -255,7 +259,7 @@ mod tests {
     const TOGGLES: [Toggle; 4] = [Toggle::Wifi, Toggle::Bluetooth, Toggle::Theme, Toggle::Airplane];
 
     fn full() -> Presence {
-        Presence { brightness: true, media: true, message: true, link_count: 3, network_count: 12 }
+        Presence { brightness: true, media: true, message: true, summary: true, link_count: 3, network_count: 12 }
     }
 
     fn every_layout() -> Vec<(u32, Page, PanelLayout)> {
@@ -354,6 +358,16 @@ mod tests {
         let l = layout(96, Page::Wifi, full());
         let rows = l.targets.iter().filter(|(t, _)| matches!(t, Target::Network(_))).count();
         assert_eq!(rows, MAX_NETWORK_ROWS);
+    }
+
+    #[test]
+    fn wifi_summary_takes_no_room_when_empty() {
+        for dpi in DPIS {
+            let quiet = layout(dpi, Page::Wifi, Presence { network_count: 3, ..Default::default() });
+            let said = layout(dpi, Page::Wifi, Presence { network_count: 3, summary: true, ..Default::default() });
+            assert!(quiet.summary.is_none());
+            assert_eq!(quiet.height + scaled(32, dpi), said.height, "at {dpi} dpi");
+        }
     }
 
     #[test]
