@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use groveshell_ui_kit::canvas::Canvas;
 use groveshell_ui_kit::design::{color, material, typography};
 use groveshell_ui_kit::gpu::GpuSurface;
+use groveshell_ui_kit::hover;
 use groveshell_ui_kit::rows::dropdown;
 use groveshell_ui_kit::rows::input::{clamp_scroll, hit_test, next_focus, Hit};
 use groveshell_ui_kit::rows::layout::{layout_page, PageLayout, MIN_CONTENT_WIDTH};
@@ -80,6 +81,30 @@ struct WindowState {
     /// only ever a single click at the press point.
     dragging_slider: Option<u32>,
     tracking_mouse: bool,
+    /// The nav item under the pointer, if any.
+    hovered_nav: Option<usize>,
+    /// How lit each recently hovered row and nav item is (see
+    /// `groveshell_ui_kit::hover`), stepped by `HOVER_TIMER`.
+    glows: Vec<(HoverTarget, f32)>,
+}
+
+/// Something that lights up under the pointer. A row is keyed by its
+/// page as well as its id: ids repeat from page to page, and a glow
+/// fading out on the page just left must not light the new one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HoverTarget {
+    Row { page: usize, id: u32 },
+    Nav(usize),
+}
+
+impl WindowState {
+    fn hover_target(&self) -> Option<HoverTarget> {
+        match (self.hovered_nav, self.hovered_row) {
+            (Some(index), _) => Some(HoverTarget::Nav(index)),
+            (None, Some(id)) => Some(HoverTarget::Row { page: self.selected_nav, id }),
+            (None, None) => None,
+        }
+    }
 }
 
 thread_local! {
@@ -307,6 +332,8 @@ pub(crate) fn open_settings_window() {
                 hovered_option: None,
                 dragging_slider: None,
                 tracking_mouse: false,
+                hovered_nav: None,
+                glows: Vec::new(),
             });
         });
 
@@ -321,6 +348,21 @@ pub(crate) fn open_settings_window() {
 /// Repaints the Home page so its process status stays current.
 const STATUS_TIMER: usize = 1;
 const STATUS_TIMER_MS: u32 = 2000;
+/// Eases hover glows in and out; runs only while one is moving.
+const HOVER_TIMER: usize = 2;
+
+/// Starts the hover animation if it is not already running.
+fn animate_hover(hwnd: HWND) {
+    // SAFETY: our own window; re-arming a running timer is harmless.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetTimer(
+            hwnd,
+            HOVER_TIMER,
+            groveshell_ui_kit::design::motion::FRAME_INTERVAL_MS,
+            None,
+        );
+    }
+}
 
 /// Puts the window in front of everything and gives it the keyboard.
 ///
@@ -426,18 +468,20 @@ fn paint_window(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut client);
     }
 
-    let (selected, scroll, focused, hovered, open_choice, hovered_option) = STATE.with(|s| {
+    let (selected, scroll, focused, glows, open_choice, hovered_option) = STATE.with(|s| {
         let state = s.borrow();
-        let Some(st) = state.as_ref() else { return (0, 0, None, None, None, None) };
+        let Some(st) = state.as_ref() else { return (0, 0, None, Vec::new(), None, None) };
         (
             st.selected_nav,
             st.scroll,
             st.focus_visible.then_some(st.focused_row).flatten(),
-            st.hovered_row,
+            st.glows.clone(),
             st.open_choice,
             st.hovered_option,
         )
     });
+    let row_glow = |id: u32| hover::ease(&glows, HoverTarget::Row { page: selected, id });
+    let nav_glow = |index: usize| hover::ease(&glows, HoverTarget::Nav(index));
 
     let (cards, layout) = page_layout(client, dpi, selected);
     let scroll = clamp_scroll(scroll, layout.content_height, client.bottom - content_rect(client, dpi).top);
@@ -472,8 +516,8 @@ fn paint_window(hwnd: HWND) {
     });
 
     surface::paint(hwnd, surface.as_ref(), client, dpi, |canvas, client| {
-        paint_chrome(canvas, client, dpi, selected);
-        paint_page(canvas, &cards, &layout, content_rect(client, dpi), focused, hovered, scroll, dpi);
+        paint_chrome(canvas, client, dpi, selected, &nav_glow);
+        paint_page(canvas, &cards, &layout, content_rect(client, dpi), focused, &row_glow, scroll, dpi);
         if let Some((options, chosen, popup)) = open_popup {
             paint_dropdown(canvas, options, chosen, hovered_option, popup, dpi);
         }
@@ -488,7 +532,7 @@ fn paint_window(hwnd: HWND) {
 
 /// The window's own chrome: the backdrop fill, the nav rail and the page
 /// title.
-fn paint_chrome(canvas: &mut dyn Canvas, client: RECT, dpi: u32, selected: usize) {
+fn paint_chrome(canvas: &mut dyn Canvas, client: RECT, dpi: u32, selected: usize, glow: &dyn Fn(usize) -> f32) {
     // On the Direct2D path the surface was cleared to alpha 0, so this
     // fill is what gives the content area its tint over the Mica; the
     // rail is left unpainted so the backdrop shows through it, the way
@@ -500,14 +544,19 @@ fn paint_chrome(canvas: &mut dyn Canvas, client: RECT, dpi: u32, selected: usize
 
     for (index, rect) in nav_layout(dpi).into_iter().enumerate() {
         let item = &NAV_ITEMS[index];
+        let pill = RECT {
+            left: rect.left + scaled(8, dpi),
+            top: rect.top + scaled(2, dpi),
+            right: rect.right - scaled(8, dpi),
+            bottom: rect.bottom - scaled(2, dpi),
+        };
+        if index != selected {
+            // Another page under the pointer: its pill eases in.
+            hover::wash(canvas, pill, scaled(4, dpi), color::surface_base(), glow(index));
+        }
         if index == selected {
-            let pill = RECT {
-                left: rect.left + scaled(8, dpi),
-                top: rect.top + scaled(2, dpi),
-                right: rect.right - scaled(8, dpi),
-                bottom: rect.bottom - scaled(2, dpi),
-            };
             canvas.fill_round_rect(pill, scaled(4, dpi), COLORREF(color::surface_overlay()));
+            hover::wash(canvas, pill, scaled(4, dpi), color::surface_overlay(), glow(index) * 0.5);
             // The accent bar that marks the current page in every
             // Windows 11 nav rail.
             canvas.fill_round_rect(
@@ -709,14 +758,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
 
+            // Rows light up only if clicking them does something; a
+            // slider's row counts while the pointer is on its track.
             let hovered = if y < content_rect(client, dpi).top {
                 None
             } else {
                 match hit_test(&cards, &layout, x, y, scroll) {
-                    Hit::Row(id) | Hit::SliderDrag { id, .. } => Some(id),
-                    Hit::None => None,
+                    Hit::Row(id) if control_of(&cards, id).is_some_and(|c| c.is_clickable()) => Some(id),
+                    Hit::SliderDrag { id, .. } => Some(id),
+                    _ => None,
                 }
             };
+            let hovered_nav = nav_hit_test(x, y, dpi);
 
             let changed = STATE.with(|s| {
                 let mut state = s.borrow_mut();
@@ -731,14 +784,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     };
                     let _ = TrackMouseEvent(&mut track);
                 }
-                if st.hovered_row == hovered {
+                if st.hovered_row == hovered && st.hovered_nav == hovered_nav {
                     return false;
                 }
                 st.hovered_row = hovered;
+                st.hovered_nav = hovered_nav;
                 true
             });
             if changed {
-                repaint(hwnd);
+                animate_hover(hwnd);
             }
             LRESULT(0)
         }
@@ -770,8 +824,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.tracking_mouse = false;
                     st.hovered_row = None;
+                    st.hovered_nav = None;
                 }
             });
+            animate_hover(hwnd);
+            LRESULT(0)
+        }
+
+        // A hand over anything a click acts on: a nav item, an option in
+        // an open list, or a row that does something. Sliders keep the
+        // arrow, as Windows' own do.
+        windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR
+            if (lparam.0 & 0xFFFF) as u32 == windows::Win32::UI::WindowsAndMessaging::HTCLIENT =>
+        {
+            if wants_hand(hwnd) {
+                if let Ok(cursor) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
+                ) {
+                    windows::Win32::UI::WindowsAndMessaging::SetCursor(cursor);
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == HOVER_TIMER => {
+            let moving = STATE.with(|s| {
+                let mut state = s.borrow_mut();
+                let Some(st) = state.as_mut() else { return false };
+                let target = st.hover_target();
+                hover::step_glows(&mut st.glows, target, hover::frame_step())
+            });
+            if !moving {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, HOVER_TIMER);
+            }
             repaint(hwnd);
             LRESULT(0)
         }
@@ -1001,12 +1088,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_DESTROY => {
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, STATUS_TIMER);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, HOVER_TIMER);
             STATE.with(|s| *s.borrow_mut() = None);
             LRESULT(0)
         }
 
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Whether the pointer is over something a click acts on (see the
+/// `WM_SETCURSOR` arm). Hit-tested here rather than read from the hover
+/// state, which only updates on the mouse move after the cursor query.
+fn wants_hand(hwnd: HWND) -> bool {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    // SAFETY: plain queries against our own window.
+    let ok = unsafe {
+        GetCursorPos(&mut pt).is_ok() && windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt).as_bool()
+    };
+    if !ok {
+        return false;
+    }
+    // SAFETY: plain query on a live window.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    if nav_hit_test(pt.x, pt.y, dpi).is_some() {
+        return true;
+    }
+    let mut client = RECT::default();
+    // SAFETY: plain query on a live window.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let Some((selected, scroll, open)) =
+        STATE.with(|s| s.borrow().as_ref().map(|st| (st.selected_nav, st.scroll, st.open_choice)))
+    else {
+        return false;
+    };
+    let (cards, layout) = page_layout(client, dpi, selected);
+    if let Some(id) = open {
+        return match (open_popup_rect(hwnd, &cards, &layout, id, scroll, dpi), control_of(&cards, id)) {
+            (Some(popup), Some(Control::Choice { options, .. })) => {
+                dropdown::option_at(popup, options.len(), pt.x, pt.y, dpi).is_some()
+            }
+            _ => false,
+        };
+    }
+    if pt.y < content_rect(client, dpi).top {
+        return false;
+    }
+    matches!(
+        hit_test(&cards, &layout, pt.x, pt.y, scroll),
+        Hit::Row(id) if control_of(&cards, id).is_some_and(|c| c.is_clickable())
+    )
 }
 
 /// Moves focus to `row`, scrolling it into view.

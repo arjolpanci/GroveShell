@@ -272,7 +272,10 @@ mod tests {
                     let mut canvas = groveshell_ui_kit::canvas::GdiCanvas::new(dc, dpi);
                     use groveshell_ui_kit::canvas::Canvas;
                     canvas.fill_rect(viewport, windows::Win32::Foundation::COLORREF(groveshell_ui_kit::design::color::surface_base()));
-                    paint_page(&mut canvas, &cards, &layout, viewport, None, None, 0, dpi);
+                    // The "available" preview shows the Install button and
+                    // the auto-check switch under the pointer.
+                    let lit = |id: u32| if name == "available" && (id == ROW_UPDATE || id == ROW_AUTO_CHECK) { 1.0 } else { 0.0 };
+                    paint_page(&mut canvas, &cards, &layout, viewport, None, &lit, 0, dpi);
                     let _ = GdiFlush();
                     let size = (width * height * 4) as usize;
                     let mut bytes = Vec::new();

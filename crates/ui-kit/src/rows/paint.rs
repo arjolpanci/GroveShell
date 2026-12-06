@@ -18,10 +18,14 @@ use super::{Card, Control, Hero, Row, Severity};
 use crate::canvas::Canvas;
 use crate::design::{color, metrics, typography};
 use crate::glyph;
+use crate::hover;
 use crate::runtime::scaled;
 
 /// Corner radius of a card, measured off Windows 11 Settings.
 const CARD_RADIUS: i32 = 4;
+/// A whole row lights up less than a button does: it is a large area,
+/// and the control inside it carries its own, stronger glow.
+const ROW_TINT: f32 = 0.6;
 /// Height of a toggle's pill.
 const TOGGLE_HEIGHT: i32 = 20;
 const TOGGLE_WIDTH: i32 = 40;
@@ -31,7 +35,8 @@ const SLIDER_THUMB_RADIUS: i32 = 8;
 /// one on a WinUI ComboBox.
 const CHEVRON_SIZE: i32 = 12;
 
-/// Paints every card and row. `focused` and `hovered` are row ids;
+/// Paints every card and row. `focused` is a row id; `glow` answers how
+/// lit a row is (0..1, eased; see `hover`), so hover fades in and out.
 /// `scroll` shifts the whole page up by that many pixels.
 ///
 /// `viewport` is the area the page is allowed to paint in. Scrolling
@@ -44,7 +49,7 @@ pub fn paint_page(
     layout: &PageLayout,
     viewport: RECT,
     focused: Option<u32>,
-    hovered: Option<u32>,
+    glow: &dyn Fn(u32) -> f32,
     scroll: i32,
     dpi: u32,
 ) {
@@ -74,7 +79,8 @@ pub fn paint_page(
 
         for (row_index, rects) in row_rects.iter().enumerate() {
             let Some(row) = card.rows.get(row_index) else { continue };
-            paint_row(canvas, row, rects, focused == Some(row.id), hovered == Some(row.id), scroll, dpi);
+            let lit = if row.enabled { glow(row.id) } else { 0.0 };
+            paint_row(canvas, row, rects, focused == Some(row.id), lit, scroll, dpi);
 
             // A hairline between adjacent rows, never after the last one:
             // the card's own rounded edge ends the group.
@@ -134,13 +140,15 @@ fn paint_row(
     row: &Row,
     rects: &RowRects,
     focused: bool,
-    hovered: bool,
+    lit: f32,
     scroll: i32,
     dpi: u32,
 ) {
     let r = shift(rects.row, scroll);
-    if hovered && row.enabled {
-        canvas.fill_rect(r, COLORREF(color::surface_overlay()));
+    // Only a row that does something when clicked lights up as a whole;
+    // a status line under the pointer stays as it is.
+    if row.control.is_clickable() {
+        hover::wash(canvas, r, 0, color::surface_raised(), lit * ROW_TINT);
     }
 
     // A disabled row draws every part muted, control included, so it
@@ -186,7 +194,7 @@ fn paint_row(
         }
     }
 
-    paint_control(canvas, row, shift(rects.control, scroll), r, dpi);
+    paint_control(canvas, row, shift(rects.control, scroll), r, lit, dpi);
 
     if focused {
         // The system focus rectangle: a stroke just inside the row, in
@@ -198,7 +206,7 @@ fn paint_row(
 /// `rect` is the control itself; `row_rect` is the whole row, used by
 /// the slider to place its value label beyond the track (see
 /// `layout::SLIDER_LABEL_WIDTH` for why the label is not inside `rect`).
-fn paint_control(canvas: &mut dyn Canvas, row: &Row, rect: RECT, row_rect: RECT, dpi: u32) {
+fn paint_control(canvas: &mut dyn Canvas, row: &Row, rect: RECT, row_rect: RECT, lit: f32, dpi: u32) {
     let enabled = row.enabled;
     match &row.control {
         Control::Toggle { on } => {
@@ -223,11 +231,14 @@ fn paint_control(canvas: &mut dyn Canvas, row: &Row, rect: RECT, row_rect: RECT,
 
             let track = if *on && enabled { color::accent() } else { color::stroke() };
             canvas.fill_round_rect(pill, height / 2, COLORREF(track));
+            hover::wash(canvas, pill, height / 2, track, lit);
             if !on || !enabled {
                 canvas.stroke_round_rect(pill, height / 2, COLORREF(color::text_muted()), 1.0);
             }
 
-            let inset = scaled(3, dpi);
+            // The thumb grows a little under the pointer, as Windows'
+            // own switches do.
+            let inset = scaled(3, dpi) - (scaled(1, dpi) as f32 * lit).round() as i32;
             let diameter = height - inset * 2;
             let thumb_left = if *on { pill.right - inset - diameter } else { pill.left + inset };
             canvas.fill_ellipse(
@@ -266,7 +277,7 @@ fn paint_control(canvas: &mut dyn Canvas, row: &Row, rect: RECT, row_rect: RECT,
                 );
             }
 
-            let radius = scaled(SLIDER_THUMB_RADIUS, dpi);
+            let radius = scaled(SLIDER_THUMB_RADIUS, dpi) + (scaled(2, dpi) as f32 * lit).round() as i32;
             canvas.fill_ellipse(
                 RECT {
                     left: filled_right - radius,
@@ -286,11 +297,9 @@ fn paint_control(canvas: &mut dyn Canvas, row: &Row, rect: RECT, row_rect: RECT,
             );
         }
         Control::Choice { options, selected } => {
-            canvas.fill_round_rect(
-                inset_vertically(rect, dpi),
-                scaled(CARD_RADIUS, dpi),
-                COLORREF(color::surface_overlay()),
-            );
+            let field = inset_vertically(rect, dpi);
+            hover::raised(canvas, dpi, field, scaled(CARD_RADIUS, dpi), color::surface_overlay(), lit);
+            hover::wash(canvas, field, scaled(CARD_RADIUS, dpi), color::surface_overlay(), lit);
             canvas.stroke_round_rect(
                 inset_vertically(rect, dpi),
                 scaled(CARD_RADIUS, dpi),
@@ -321,9 +330,14 @@ fn paint_control(canvas: &mut dyn Canvas, row: &Row, rect: RECT, row_rect: RECT,
             );
         }
         Control::Action { label } => {
+            // A button stands on a soft shadow and lights up under the
+            // pointer, the same as the control center's buttons.
             let button = inset_vertically(rect, dpi);
-            canvas.fill_round_rect(button, scaled(CARD_RADIUS, dpi), COLORREF(color::surface_overlay()));
-            canvas.stroke_round_rect(button, scaled(CARD_RADIUS, dpi), COLORREF(color::stroke()), 1.0);
+            let radius = scaled(CARD_RADIUS, dpi);
+            let lift = if enabled { lit } else { 0.0 };
+            hover::raised(canvas, dpi, button, radius, color::surface_overlay(), lift);
+            hover::wash(canvas, button, radius, color::surface_overlay(), lift);
+            canvas.stroke_round_rect(button, radius, COLORREF(color::stroke()), 1.0);
             canvas.set_text_color(COLORREF(if enabled { color::text() } else { color::text_muted() }));
             canvas.set_font_size(typography::BODY_PX);
             canvas.text(button, label, DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);

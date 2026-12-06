@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::calendar::hide_calendar;
 use super::canvas::Canvas;
+use groveshell_ui_kit::hover;
 use super::control_state::{self, Action};
 use super::icons::{battery_icon, volume_icon, Icon};
 use super::overview::close_overview;
@@ -161,31 +162,9 @@ fn page_progress(tr: PageTransition) -> f32 {
 
 /// How far pages slide during a transition (96 DPI).
 const PAGE_SLIDE: i32 = 36;
-/// How long a hover glow takes to come up or go down.
-const HOVER_MS: u32 = 120;
-
-/// Moves every glow one frame toward lit (`hover`) or out (everything
-/// else), dropping the ones that have gone out. Whether anything moved.
-fn step_glows(glows: &mut Vec<(Target, f32)>, hover: Option<Target>, step: f32) -> bool {
-    if let Some(h) = hover {
-        if !glows.iter().any(|(t, _)| *t == h) {
-            glows.push((h, 0.0));
-        }
-    }
-    let mut moved = false;
-    for (target, level) in glows.iter_mut() {
-        let next = if Some(*target) == hover { (*level + step).min(1.0) } else { (*level - step).max(0.0) };
-        moved |= next != *level;
-        *level = next;
-    }
-    glows.retain(|(t, level)| *level > 0.0 || Some(*t) == hover);
-    moved
-}
-
 /// How lit `target` is right now, eased, 0..1.
 fn glow(target: Target) -> f32 {
-    let level = INTERACTION.with(|i| i.borrow().glows.iter().find(|(t, _)| *t == target).map_or(0.0, |(_, v)| *v));
-    super::design::motion::ease_out_cubic(level)
+    INTERACTION.with(|i| hover::ease(&i.borrow().glows, target))
 }
 
 #[derive(Clone, Copy)]
@@ -504,52 +483,6 @@ fn paint_page(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snapsho
     }
 }
 
-/// The tint hovering lays over whatever it lights up, and its strength
-/// when fully lit: a little white on the dark theme, a little black on
-/// the light one, so it reads on any fill, accent included.
-fn hover_wash() -> (COLORREF, f32) {
-    if groveshell_ui_kit::runtime::light_theme() {
-        (COLORREF(0x0000_0000), 0.06)
-    } else {
-        (COLORREF(0x00FF_FFFF), 0.10)
-    }
-}
-
-/// Lights `rect` up by `level` (0..1) of the hover tint. On GDI, which
-/// cannot tint, a lightened `base` stands in once the glow is mostly up.
-/// High contrast skips it: `draw_focus` rings the hovered target there.
-fn wash(c: &mut dyn Canvas, rect: RECT, radius: i32, base: u32, level: f32) {
-    if level <= 0.0 || groveshell_ui_kit::runtime::high_contrast() {
-        return;
-    }
-    if c.supports_alpha() {
-        let (color, strength) = hover_wash();
-        c.fill_round_rect_alpha(rect, radius, color, strength * level);
-    } else if level >= 0.5 {
-        c.fill_round_rect(rect, radius, super::util::blend_toward_white(base, 0.12));
-    }
-}
-
-/// A control standing on the card: its fill over a soft drop shadow,
-/// which deepens and spreads as `lift` (the hover glow, 0..1) rises.
-///
-/// The shadow is a few concentric translucent rings, so it fades out
-/// rather than ending in an edge. Skipped on GDI, where each ring would
-/// be an opaque black band.
-fn raised(c: &mut dyn Canvas, dpi: u32, rect: RECT, radius: i32, color: u32, lift: f32) {
-    if c.supports_alpha() && !groveshell_ui_kit::runtime::high_contrast() {
-        const RINGS: i32 = 4;
-        let px = scaled(1, dpi) as f32;
-        let drop = (px * (1.0 + 2.0 * lift)).round() as i32;
-        let alpha = 0.035 + 0.04 * lift;
-        for k in (1..=RINGS).rev() {
-            let grow = (k as f32 * px * (1.0 + 0.6 * lift)).round() as i32;
-            let ring = RECT { left: rect.left - grow, top: rect.top - grow + drop, right: rect.right + grow, bottom: rect.bottom + grow + drop };
-            c.fill_round_rect_alpha(ring, radius + grow, COLORREF(0), alpha);
-        }
-    }
-    c.fill_round_rect(rect, radius, COLORREF(color));
-}
 
 fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
     let s = |v: i32| scaled(v, dpi);
@@ -569,11 +502,11 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
         // The whole pill rises; only the half under the pointer lights,
         // so it is clear which of the two a click will hit.
         let (body_glow, more_glow) = (glow(Target::Toggle(toggle)), glow(Target::ToggleMore(toggle)));
-        raised(c, dpi, pill, radius, fill, body_glow.max(more_glow));
+        hover::raised(c, dpi, pill, radius, fill, body_glow.max(more_glow));
         for (half, level) in [(body, body_glow), (more, more_glow)] {
             if level > 0.0 {
                 c.push_clip(half);
-                wash(c, pill, radius, fill, level);
+                hover::wash(c, pill, radius, fill, level);
                 c.pop_clip();
             }
         }
@@ -629,7 +562,7 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
     if let Some(r) = rect_of(l, Target::Mute) {
         let muted_now = get_mute().unwrap_or(false);
         let halo = centered(r, s(32));
-        wash(c, halo, s(16), super::design::color::surface_raised(), glow(Target::Mute));
+        hover::wash(c, halo, s(16), super::design::color::surface_raised(), glow(Target::Mute));
         c.icon_colored(centered(r, s(QS_ICON_SIZE)), volume_icon(muted_now, get_volume_percent().unwrap_or(0)), text);
     }
     if let Some(r) = rect_of(l, Target::Volume) {
@@ -638,8 +571,8 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
     if let Some(r) = rect_of(l, Target::SoundMore) {
         let fill = super::design::color::surface_overlay();
         let lift = glow(Target::SoundMore);
-        raised(c, dpi, r, s(6), fill, lift);
-        wash(c, r, s(6), fill, lift);
+        hover::raised(c, dpi, r, s(6), fill, lift);
+        hover::wash(c, r, s(6), fill, lift);
         c.set_text_color(text);
         c.glyph(centered(r, s(12)), super::glyph::CHEVRON_RIGHT);
     }
@@ -670,8 +603,8 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
     for (target, glyph) in [(Target::Settings, SETTINGS_GLYPH), (Target::Lock, LOCK_GLYPH), (Target::Power, POWER_GLYPH)] {
         if let Some(r) = rect_of(l, target) {
             let (radius, fill, lift) = ((r.bottom - r.top) / 2, super::design::color::surface_overlay(), glow(target));
-            raised(c, dpi, r, radius, fill, lift);
-            wash(c, r, radius, fill, lift);
+            hover::raised(c, dpi, r, radius, fill, lift);
+            hover::wash(c, r, radius, fill, lift);
             c.set_text_color(text);
             c.glyph(centered(r, s(16)), glyph);
         }
@@ -693,13 +626,13 @@ fn paint_media(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, card: RECT, info: 
     let muted = COLORREF(super::design::color::text_muted());
     let fill = super::design::color::surface_overlay();
     let open_glow = glow(Target::MediaOpen);
-    raised(c, dpi, card, s(8), fill, open_glow);
+    hover::raised(c, dpi, card, s(8), fill, open_glow);
 
     let Some(open) = rect_of(l, Target::MediaOpen) else { return };
     // Opening the player is the card's left part; that part lights.
     if open_glow > 0.0 {
         c.push_clip(open);
-        wash(c, card, s(8), fill, open_glow);
+        hover::wash(c, card, s(8), fill, open_glow);
         c.pop_clip();
     }
     let mid = (open.top + open.bottom) / 2;
@@ -739,7 +672,7 @@ fn paint_media(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, card: RECT, info: 
     ] {
         if let Some(r) = rect_of(l, target) {
             if enabled {
-                wash(c, r, (r.bottom - r.top) / 2, fill, glow(target));
+                hover::wash(c, r, (r.bottom - r.top) / 2, fill, glow(target));
             }
             c.set_text_color(if enabled { text } else { muted });
             c.glyph(centered(r, s(size)), glyph);
@@ -911,7 +844,7 @@ fn paint_details(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snap
     let s = |v: i32| scaled(v, dpi);
     let text = COLORREF(super::design::color::text());
     if let Some(back) = rect_of(l, Target::Back) {
-        wash(c, back, s(6), super::design::color::surface_raised(), glow(Target::Back));
+        hover::wash(c, back, s(6), super::design::color::surface_raised(), glow(Target::Back));
         c.set_text_color(text);
         c.glyph(centered(back, s(16)), super::glyph::CHEVRON_LEFT);
         c.text(
@@ -1218,7 +1151,7 @@ fn wifi_summary(snapshot: &control_state::Snapshot) -> String {
 fn row_background(c: &mut dyn Canvas, dpi: u32, target: Target, rect: RECT) {
     let focused = INTERACTION.with(|i| i.borrow().focus == Some(target));
     let level = if focused { 1.0 } else { glow(target) };
-    wash(c, rect, scaled(4, dpi), super::design::color::surface_raised(), level);
+    hover::wash(c, rect, scaled(4, dpi), super::design::color::surface_raised(), level);
 }
 
 fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
@@ -1339,10 +1272,8 @@ pub(crate) fn tick(hwnd: HWND) {
     // Hover glows and a page transition both ease frame by frame.
     let animating = INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
-        let duration = super::design::motion::effective_ms(HOVER_MS);
-        let step = if duration == 0 { 1.0 } else { super::design::motion::FRAME_INTERVAL_MS as f32 / duration as f32 };
-        let hover = i.hover;
-        let glowing = step_glows(&mut i.glows, hover, step);
+        let target = i.hover;
+        let glowing = hover::step_glows(&mut i.glows, target, hover::frame_step());
         let sliding = i.transition.is_some();
         if i.transition.is_some_and(|tr| page_progress(tr) >= 1.0) {
             i.transition = None;
@@ -1778,21 +1709,6 @@ mod tests {
         assert!(!presence(Page::Wifi, &snap).summary);
         snap.wifi = Some(false);
         assert!(presence(Page::Wifi, &snap).summary);
-    }
-
-    #[test]
-    fn a_glow_rises_under_the_pointer_and_fades_after_it_leaves() {
-        let mut glows = Vec::new();
-        assert!(step_glows(&mut glows, Some(Target::Settings), 0.5));
-        assert_eq!(glows, vec![(Target::Settings, 0.5)]);
-        step_glows(&mut glows, Some(Target::Settings), 0.5);
-        assert!(!step_glows(&mut glows, Some(Target::Settings), 0.5), "fully lit stays put");
-        // The pointer moves on: the old glow fades while the new one rises.
-        step_glows(&mut glows, Some(Target::Lock), 0.5);
-        assert_eq!(glows, vec![(Target::Settings, 0.5), (Target::Lock, 0.5)]);
-        step_glows(&mut glows, None, 0.5);
-        step_glows(&mut glows, None, 0.5);
-        assert!(glows.is_empty(), "gone-out glows are dropped: {glows:?}");
     }
 
     #[test]

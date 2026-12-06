@@ -32,6 +32,15 @@ pub enum Control {
     None,
 }
 
+impl Control {
+    /// Whether clicking the row does something: what earns a hover glow
+    /// and a hand cursor. A slider is dragged, not clicked, so it keeps
+    /// the arrow; its thumb still answers the pointer.
+    pub fn is_clickable(&self) -> bool {
+        matches!(self, Control::Toggle { .. } | Control::Choice { .. } | Control::Action { .. } | Control::Link)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Ok,

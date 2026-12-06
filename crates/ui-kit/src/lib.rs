@@ -10,6 +10,7 @@ pub mod canvas;
 pub mod design;
 pub mod glyph;
 pub mod gpu;
+pub mod hover;
 pub mod icons;
 pub mod rows;
 pub mod runtime;
