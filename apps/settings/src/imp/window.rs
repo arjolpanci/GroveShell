@@ -31,10 +31,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
-    RegisterClassW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOW, WNDCLASSW, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics,
+    LoadCursorW, LoadImageW, RegisterClassExW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MINMAXINFO, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOW, WNDCLASSEXW, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_CAPTURECHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WS_EX_NOREDIRECTIONBITMAP,
     WS_OVERLAPPEDWINDOW, WS_VISIBLE,
@@ -194,17 +195,29 @@ pub(crate) fn open_settings_window() {
         let hinstance = GetModuleHandleW(None).expect("own module handle always resolves");
         let hinstance = windows::Win32::Foundation::HINSTANCE(hinstance.0);
 
-        let class = WNDCLASSW {
+        // The exe's own icon (resource 1, embedded by `build.rs`), loaded
+        // at both sizes so the title bar and the taskbar each get a frame
+        // drawn for them rather than one scaled from the other.
+        let icon = |metric| {
+            let size = GetSystemMetrics(metric);
+            let handle = LoadImageW(hinstance, windows::core::PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+                .unwrap_or_default();
+            HICON(handle.0)
+        };
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
             lpszClassName: w!("GroveShellSettingsWindow"),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: icon(SM_CXICON),
+            hIconSm: icon(SM_CXSMICON),
             // No background brush: the window paints every pixel itself,
             // and a class brush would fill the Mica backdrop with a flat
             // color before the first frame.
             ..Default::default()
         };
-        let _ = RegisterClassW(&class);
+        let _ = RegisterClassExW(&class);
 
         let (x, y, width, height) = spawn_rect();
 
