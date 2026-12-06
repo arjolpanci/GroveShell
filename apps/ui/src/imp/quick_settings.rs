@@ -53,11 +53,63 @@ struct Interaction {
     focus: Option<Target>,
     motion: super::flyout::Flyout,
     network_offset: usize,
+    /// The window's height easing between two pages (or as a page grows
+    /// or shrinks), once the open animation has finished.
+    tween: Option<HeightTween>,
 }
 thread_local! {
     static INTERACTION: RefCell<Interaction> = RefCell::new(Interaction {
-        page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), network_offset: 0,
+        page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), network_offset: 0, tween: None,
     });
+}
+
+#[derive(Clone, Copy)]
+struct HeightTween {
+    from: i32,
+    to: i32,
+    started: std::time::Instant,
+}
+
+/// The height `t` of the way from `from` to `to`, eased like the open
+/// animation. `t` past either end clamps.
+fn tween_height(from: i32, to: i32, t: f32) -> i32 {
+    let p = super::design::motion::ease_out_cubic(t.clamp(0.0, 1.0));
+    from + ((to - from) as f32 * p).round() as i32
+}
+
+/// How tall the window should end up for `page` given `snapshot`. The
+/// open animation and any height tween both aim here, so a page change
+/// mid-animation lands on the new page's height.
+fn next_target_height(dpi: u32, page: Page, snapshot: &control_state::Snapshot) -> i32 {
+    layout(dpi, page, presence(page, snapshot)).height
+}
+
+/// Eases the window from its current height to the current page's.
+/// While the open animation is still running it already aims at the
+/// current page, so nothing extra is needed.
+fn retarget_height(hwnd: HWND) {
+    // SAFETY: plain queries on a live window.
+    let (dpi, from) = unsafe {
+        let mut client = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+        (GetDpiForWindow(hwnd).max(96), client.bottom)
+    };
+    let page = INTERACTION.with(|i| i.borrow().page);
+    let to = next_target_height(dpi, page, &control_state::snapshot());
+    let start = INTERACTION.with(|i| {
+        let mut i = i.borrow_mut();
+        if i.motion.is_animating() || from == to {
+            return false;
+        }
+        i.tween = Some(HeightTween { from, to, started: std::time::Instant::now() });
+        true
+    });
+    if start {
+        // SAFETY: `hwnd` is a live window; the timer drives `tick`.
+        unsafe {
+            SetTimer(hwnd, QS_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None);
+        }
+    }
 }
 
 /// Opacity of the card on the Direct2D backend. Opaque enough to keep
@@ -666,9 +718,7 @@ fn change_page(hwnd: HWND, page: Page) {
     if page == Page::Wifi {
         control_state::request(Action::Scan);
     }
-    // SAFETY: plain query on a live window.
-    let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-    set_height(hwnd, current_layout(dpi).height);
+    retarget_height(hwnd);
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -886,9 +936,21 @@ pub(crate) fn tick(hwnd: HWND) {
         }
         Some(i.motion.tick(std::time::Instant::now()))
     });
+    let duration = super::design::motion::effective_ms(super::design::motion::FAST_MS).max(1) as f32;
+    let tween = INTERACTION.with(|i| {
+        let mut i = i.borrow_mut();
+        let tw = i.tween?;
+        let t = tw.started.elapsed().as_millis() as f32 / duration;
+        if t >= 1.0 {
+            i.tween = None;
+        }
+        Some(tween_height(tw.from, tw.to, t))
+    });
     unsafe {
         if let Some(p) = progress {
             apply_reveal(hwnd, p);
+        } else if let Some(h) = tween {
+            set_height(hwnd, h);
         }
         if INTERACTION.with(|i| !i.borrow().motion.is_visible()) {
             let _ = KillTimer(hwnd, QS_TIMER_ID);
@@ -897,9 +959,8 @@ pub(crate) fn tick(hwnd: HWND) {
         if changed {
             // A message appearing or the network list changing can change
             // how tall the page is.
-            if progress.is_none() && INTERACTION.with(|i| i.borrow().motion.is_visible()) {
-                let dpi = GetDpiForWindow(hwnd).max(96);
-                set_height(hwnd, current_layout(dpi).height);
+            if INTERACTION.with(|i| i.borrow().motion.is_visible()) {
+                retarget_height(hwnd);
             }
             let _ = InvalidateRect(hwnd, None, false);
             super::bar::refresh_bar_indicator();
@@ -1092,6 +1153,7 @@ pub(crate) fn toggle_quick_settings() {
         i.network_offset = 0;
         i.focus = None;
         i.hover = None;
+        i.tween = None;
         i.motion.open();
     });
     // SAFETY: `hwnd` is a valid, process-lifetime window.
@@ -1195,6 +1257,33 @@ mod tests {
         control_state::set_test_snapshot(control_state::Snapshot::default());
         assert!(visible_networks().is_empty());
         INTERACTION.with(|i| i.borrow_mut().network_offset = 0);
+    }
+
+    #[test]
+    fn tween_starts_at_from_and_lands_on_to() {
+        assert_eq!(tween_height(100, 300, 0.0), 100);
+        assert_eq!(tween_height(100, 300, 1.0), 300);
+        assert_eq!(tween_height(100, 300, 2.0), 300);
+        let steps: Vec<i32> = (0..=10).map(|n| tween_height(100, 300, n as f32 / 10.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
+    }
+
+    #[test]
+    fn tween_can_shrink() {
+        assert_eq!(tween_height(300, 100, 1.0), 100);
+        let steps: Vec<i32> = (0..=10).map(|n| tween_height(300, 100, n as f32 / 10.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] >= w[1]), "{steps:?}");
+    }
+
+    #[test]
+    fn a_page_change_mid_reveal_targets_the_new_page() {
+        let snap = example_snapshot();
+        for dpi in [96, 144] {
+            let wifi = next_target_height(dpi, Page::Wifi, &snap);
+            assert_eq!(wifi, layout(dpi, Page::Wifi, presence(Page::Wifi, &snap)).height);
+            assert_ne!(wifi, scaled(QS_MAX_HEIGHT, dpi));
+            assert_ne!(wifi, next_target_height(dpi, Page::Home, &snap));
+        }
     }
 
     #[test]
