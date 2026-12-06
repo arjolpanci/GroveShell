@@ -375,7 +375,12 @@ pub(crate) fn gesture_allowed(overview_live: bool, pointer_class: &str) -> bool 
         // The desktop: `Progman` normally, `WorkerW` when a wallpaper
         // host has been slid underneath it.
         "Progman" | "WorkerW"
-    ) || pointer_class.starts_with("GroveShell")
+        // The shell's own surfaces that stand in for the desktop. Named
+        // one by one: a `GroveShell` prefix also matched the Settings
+        // window, so scrolling a settings page pulled Activities open,
+        // and the flyouts that scroll their own lists.
+        | "GroveShellBar" | "GroveShellDock" | "GroveShellOverview" | "GroveShellCloseButton"
+    )
 }
 
 /// The class of the **root** window under the pointer, for
@@ -757,6 +762,16 @@ mod tests {
     fn a_scroll_starts_a_gesture_over_our_own_surfaces() {
         assert!(gesture_allowed(false, "GroveShellBar"));
         assert!(gesture_allowed(false, "GroveShellOverview"));
+        assert!(gesture_allowed(false, "GroveShellDock"));
+    }
+
+    #[test]
+    fn a_scroll_over_settings_or_a_flyout_belongs_to_that_window() {
+        // Settings is an ordinary application window; the control center,
+        // calendar and tray overflow scroll their own contents.
+        for class in ["GroveShellSettingsWindow", "GroveShellQuickSettings", "GroveShellCalendar", "GroveShellTrayOverflow"] {
+            assert!(!gesture_allowed(false, class), "{class} started a gesture");
+        }
     }
 
     #[test]
