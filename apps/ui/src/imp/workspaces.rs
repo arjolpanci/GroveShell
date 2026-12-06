@@ -50,6 +50,20 @@ const SYNC_DEBOUNCE_MS: u32 = 250;
 /// instead of a live thumbnail for parked windows.
 const WORKSPACE_PARK_DY: i32 = 20000;
 
+/// Where a window will sit once its workspace is current again: `rect`
+/// moved back up if `park_window` pushed it down, else unchanged. Uses
+/// the same `DY / 2` threshold `park_window` does to tell the two apart.
+pub(crate) fn unparked_rect(rect: windows::Win32::Foundation::RECT) -> windows::Win32::Foundation::RECT {
+    if rect.top < WORKSPACE_PARK_DY / 2 {
+        return rect;
+    }
+    windows::Win32::Foundation::RECT {
+        top: rect.top - WORKSPACE_PARK_DY,
+        bottom: rect.bottom - WORKSPACE_PARK_DY,
+        ..rect
+    }
+}
+
 /// Moves `hwnd` to its parked (off-screen) position. Skips minimized
 /// windows — their on-screen rect is a `-32000` placeholder whose
 /// restore position Windows manages separately, and they have no live

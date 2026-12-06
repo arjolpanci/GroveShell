@@ -223,6 +223,24 @@ pub(crate) fn strip_slots(strip: RectF, page_count: usize, aspect: f64) -> Vec<R
         .collect()
 }
 
+/// Where a window's outline goes in a strip miniature: its rect on the
+/// monitor scaled down into `slot`, cut off at the slot's edges. `None`
+/// when nothing of it lands inside (a window entirely off this monitor).
+pub(crate) fn strip_outline(window: RectF, monitor: RectF, slot: RectF) -> Option<RectF> {
+    if monitor.width() <= 0.0 || monitor.height() <= 0.0 {
+        return None;
+    }
+    let sx = slot.width() / monitor.width();
+    let sy = slot.height() / monitor.height();
+    let r = RectF::new(
+        (slot.left + (window.left - monitor.left) * sx).max(slot.left),
+        (slot.top + (window.top - monitor.top) * sy).max(slot.top),
+        (slot.left + (window.right - monitor.left) * sx).min(slot.right),
+        (slot.top + (window.bottom - monitor.top) * sy).min(slot.bottom),
+    );
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
 /// Which page's strip slot contains `(x, y)`, if any. Gutters between
 /// slots deliberately hit nothing rather than rounding to a neighbour —
 /// a mis-click that switches workspace is worse than one that does
@@ -332,6 +350,23 @@ mod tests {
             dash_height: 72.0,
             monitor_aspect: 1920.0 / 1080.0,
         }
+    }
+
+    #[test]
+    fn strip_outline_scales_a_window_into_its_slot() {
+        let monitor = RectF::new(0.0, 0.0, 1000.0, 500.0);
+        let slot = RectF::new(100.0, 10.0, 200.0, 60.0);
+        let r = strip_outline(RectF::new(500.0, 0.0, 1000.0, 250.0), monitor, slot).unwrap();
+        assert_eq!(r, RectF::new(150.0, 10.0, 200.0, 35.0));
+    }
+
+    #[test]
+    fn strip_outline_clips_to_the_slot_and_drops_what_falls_outside() {
+        let monitor = RectF::new(0.0, 0.0, 1000.0, 500.0);
+        let slot = RectF::new(0.0, 0.0, 100.0, 50.0);
+        let r = strip_outline(RectF::new(-200.0, 400.0, 300.0, 900.0), monitor, slot).unwrap();
+        assert_eq!(r, RectF::new(0.0, 40.0, 30.0, 50.0));
+        assert!(strip_outline(RectF::new(1200.0, 0.0, 1500.0, 300.0), monitor, slot).is_none());
     }
 
     #[test]

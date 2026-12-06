@@ -642,6 +642,69 @@ pub(crate) fn strip_pages(monitor: &str) -> (usize, usize) {
     })
 }
 
+/// Every workspace's windows as the strip outlines them: per page, the
+/// visible frame of each window in overview-client coordinates, bottom
+/// window first so later outlines overlap earlier ones the way the
+/// windows do. Parked windows report where they will be once their
+/// workspace is current again; minimized ones are left out, as they are
+/// nowhere on the desktop the miniature stands for.
+pub(crate) fn strip_outlines(monitor: &str) -> Vec<Vec<RECT>> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+
+    let pages: Vec<Vec<isize>> = STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|st| st.workspaces.get(monitor))
+            .map(|t| t.workspace_ids().iter().map(|&id| t.windows_on(id)).collect())
+            .unwrap_or_default()
+    });
+    let origin = super::monitors::monitors_sorted_by_x()
+        .iter()
+        .find(|m| m.device_name == monitor)
+        .map(|m| m.rect)
+        .unwrap_or_default();
+    let stacking = z_order();
+
+    pages
+        .into_iter()
+        .map(|mut hwnds| {
+            hwnds.sort_by_key(|h| std::cmp::Reverse(stacking.iter().position(|s| s == h).unwrap_or(usize::MAX)));
+            hwnds
+                .into_iter()
+                .filter_map(|h| {
+                    let hwnd = HWND(h as *mut c_void);
+                    // SAFETY: plain queries; a stale handle fails rather
+                    // than misbehaves, and `r` is written only on success.
+                    unsafe {
+                        if IsIconic(hwnd).as_bool() {
+                            return None;
+                        }
+                        let mut r = RECT::default();
+                        let framed = DwmGetWindowAttribute(
+                            hwnd,
+                            DWMWA_EXTENDED_FRAME_BOUNDS,
+                            &mut r as *mut RECT as *mut c_void,
+                            core::mem::size_of::<RECT>() as u32,
+                        )
+                        .is_ok();
+                        if !framed && GetWindowRect(hwnd, &mut r).is_err() {
+                            return None;
+                        }
+                        let r = super::workspaces::unparked_rect(r);
+                        Some(RECT {
+                            left: r.left - origin.left,
+                            top: r.top - origin.top,
+                            right: r.right - origin.left,
+                            bottom: r.bottom - origin.top,
+                        })
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Which strip page `(x, y)` falls on, if any. Overview-client coords.
 fn strip_hit(monitor: &str, x: i32, y: i32) -> Option<usize> {
     let input = layout_input(monitor)?;

@@ -228,9 +228,10 @@ pub(crate) struct OverviewGpuState {
     /// The slot the ring is currently painted for, so it is only
     /// repainted when the hovered preview actually changes.
     pub(crate) glow_slot: Option<(isize, RectF)>,
-    /// `(page_count, current)` the strip was last painted for. A `Cell`
-    /// so the gate works from the shared borrows the paint paths hold.
-    pub(crate) strip_state: std::cell::Cell<Option<(usize, usize)>>,
+    /// `(page_count, current, outlines hash)` the strip was last painted
+    /// for. A `Cell` so the gate works from the shared borrows the paint
+    /// paths hold.
+    pub(crate) strip_state: std::cell::Cell<Option<(usize, usize, u64)>>,
     /// Whether the backdrop has been painted for this window yet.
     pub(crate) backdrop_painted: std::cell::Cell<bool>,
 }
@@ -755,18 +756,30 @@ pub(crate) fn paint_dash(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
 ///
 /// Each miniature scales its own wallpaper, so a full repaint costs
 /// ~52ms — and it used to run on every hover change, where neither the
-/// page count nor the current page can possibly have moved.
+/// page count nor the current page can possibly have moved. The window
+/// outlines are part of what it shows, so they are read (a few cheap
+/// queries per window) and hashed into the gate too.
 pub(crate) fn paint_strip_if_changed(
     gpu: &OverviewGpuState,
     monitor: &str,
     page_count: usize,
     current: usize,
 ) {
-    if gpu.strip_state.get() == Some((page_count, current)) {
+    use std::hash::{Hash, Hasher};
+    let outlines = super::overview::strip_outlines(monitor);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for page in &outlines {
+        page.len().hash(&mut hasher);
+        for r in page {
+            (r.left, r.top, r.right, r.bottom).hash(&mut hasher);
+        }
+    }
+    let key = (page_count, current, hasher.finish());
+    if gpu.strip_state.get() == Some(key) {
         return;
     }
-    gpu.strip_state.set(Some((page_count, current)));
-    paint_strip(gpu, monitor, page_count, current);
+    gpu.strip_state.set(Some(key));
+    paint_strip(gpu, monitor, page_count, current, &outlines);
 }
 
 /// Paints the backdrop once per overview window.
@@ -800,11 +813,19 @@ pub(crate) fn invalidate_cached_paints(gpu: &OverviewGpuState) {
 }
 
 /// Paints the workspace thumbnail strip: one wallpaper-filled miniature
-/// per workspace, with the current one outlined in the accent colour.
+/// per workspace, each with a plain grey box where every one of its
+/// windows sits (`outlines`, from `overview::strip_outlines`), and the
+/// current one outlined in the accent colour.
 ///
 /// Full-window surface for the same reason the dash has one — the slide
 /// stays a pure translation.
-pub(crate) fn paint_strip(gpu: &OverviewGpuState, monitor: &str, page_count: usize, current: usize) {
+pub(crate) fn paint_strip(
+    gpu: &OverviewGpuState,
+    monitor: &str,
+    page_count: usize,
+    current: usize,
+    outlines: &[Vec<RECT>],
+) {
     let Some(surface) = gpu.strip.as_ref() else { return };
     let Some(input) = super::overview::layout_input(monitor) else { return };
     let layout = super::overview_layout::layout_for_state(
@@ -814,6 +835,7 @@ pub(crate) fn paint_strip(gpu: &OverviewGpuState, monitor: &str, page_count: usi
     let slots = super::overview_layout::strip_slots(layout.strip, page_count, input.monitor_aspect);
     let dpi = reference_dpi();
     let radius = scaled(4, dpi) as f32;
+    let outline_radius = scaled(2, dpi) as f32;
 
     gpu::redraw(surface, |ctx: &ID2D1DeviceContext| {
         gpu::clear_transparent(ctx);
@@ -843,6 +865,28 @@ pub(crate) fn paint_strip(gpu: &OverviewGpuState, monitor: &str, page_count: usi
             }
             if !drew {
                 gpu::fill_rounded_rect(ctx, r, radius, super::design::color::surface_overlay());
+            }
+            // Bottom window first, so the boxes stack as the windows do.
+            // Near-opaque so a box hides the one beneath it rather than
+            // blending into a muddle where windows overlap.
+            for window in outlines.get(page).map(Vec::as_slice).unwrap_or(&[]) {
+                let window = RectF::new(
+                    window.left as f64,
+                    window.top as f64,
+                    window.right as f64,
+                    window.bottom as f64,
+                );
+                let Some(o) = super::overview_layout::strip_outline(window, input.monitor, *slot) else {
+                    continue;
+                };
+                let o = D2D_RECT_F {
+                    left: o.left as f32,
+                    top: o.top as f32,
+                    right: o.right as f32,
+                    bottom: o.bottom as f32,
+                };
+                gpu::fill_rounded_rect_alpha(ctx, o, outline_radius, 0x00C8C8C8, 0.9);
+                gpu::stroke_rounded_rect(ctx, o, outline_radius, 0x00000000, 0.35, 1.0);
             }
             if page == current {
                 gpu::stroke_rounded_rect(ctx, r, radius, super::design::color::accent(), 1.0, 2.0);
