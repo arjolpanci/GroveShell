@@ -1,11 +1,8 @@
-# Draws the installer's wizard pictures from media\logo.png and copies the
-# app icon the settings build generated, into target\installer-assets.
-# Run after `cargo build --release` (the icon comes out of that build) and
-# before iscc. Nothing it makes is committed: it all follows the logo.
+# Draws the installer's wizard pictures and its icon from media\logo.png
+# into target\installer-assets. Run before iscc. Nothing it makes is
+# committed: it all follows the logo.
 #
-#   powershell -File installer\make-assets.ps1 [-Profile release]
-
-param([string]$Profile = 'release')
+#   powershell -File installer\make-assets.ps1
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -66,13 +63,55 @@ foreach ($scale in 100, 125, 150, 175, 200) {
     $bmp.Save((Join-Path $out "wizard-small-$scale.bmp"), [System.Drawing.Imaging.ImageFormat]::Bmp)
     $bmp.Dispose()
 }
+# The setup program's icon, from the same logo. Made here rather than
+# taken from the settings build, whose output folder is cargo's business.
+# The usual .ico layout: 32-bit bitmaps for the small sizes, a PNG for
+# 256 (small PNG entries are not read everywhere).
+$sizes = 16, 24, 32, 48, 64, 256
+$pngs = foreach ($s in $sizes) {
+    $bmp = New-Object System.Drawing.Bitmap $s, $s, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.InterpolationMode = 'HighQualityBicubic'
+    $g.PixelOffsetMode = 'HighQuality'
+    $g.DrawImage($logo, 0, 0, $s, $s)
+    $g.Dispose()
+    $stream = New-Object System.IO.MemoryStream
+    if ($s -ge 256) {
+        $bmp.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+    } else {
+        # BITMAPINFOHEADER (height doubled: image plus mask), BGRA rows
+        # bottom-up, then an all-clear AND mask padded to 4-byte rows.
+        $bw = New-Object System.IO.BinaryWriter $stream
+        $bw.Write([uint32]40); $bw.Write([int32]$s); $bw.Write([int32]($s * 2))
+        $bw.Write([uint16]1); $bw.Write([uint16]32); $bw.Write([uint32]0)
+        $bw.Write([uint32]0); $bw.Write([int32]0); $bw.Write([int32]0); $bw.Write([uint32]0); $bw.Write([uint32]0)
+        for ($y = $s - 1; $y -ge 0; $y--) {
+            for ($x = 0; $x -lt $s; $x++) {
+                $c = $bmp.GetPixel($x, $y)
+                $bw.Write([byte]$c.B); $bw.Write([byte]$c.G); $bw.Write([byte]$c.R); $bw.Write([byte]$c.A)
+            }
+        }
+        $maskRow = [int]([math]::Ceiling($s / 32) * 4)
+        $bw.Write((New-Object byte[] ($maskRow * $s)))
+        $bw.Flush()
+    }
+    $bmp.Dispose()
+    , $stream.ToArray()
+}
+$ico = New-Object System.IO.MemoryStream
+$w = New-Object System.IO.BinaryWriter $ico
+$w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$sizes.Count)
+$offset = 6 + 16 * $sizes.Count
+for ($i = 0; $i -lt $sizes.Count; $i++) {
+    $s = $sizes[$i] % 256   # 256 is written as 0
+    $w.Write([byte]$s); $w.Write([byte]$s); $w.Write([byte]0); $w.Write([byte]0)
+    $w.Write([uint16]1); $w.Write([uint16]32)
+    $w.Write([uint32]$pngs[$i].Length); $w.Write([uint32]$offset)
+    $offset += $pngs[$i].Length
+}
+foreach ($png in $pngs) { $w.Write($png) }
+$w.Flush()
+[System.IO.File]::WriteAllBytes((Join-Path $out 'groveshell.ico'), $ico.ToArray())
 $logo.Dispose()
-
-# The icon groveshell-settings' build script made from the same logo.
-$icon = Get-ChildItem (Join-Path $repo "target\$Profile\build") -Filter icon.ico -Recurse |
-    Where-Object { $_.DirectoryName -like '*groveshell-settings-*' } |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $icon) { throw "No icon.ico under target\$Profile\build; run cargo build --$Profile first." }
-Copy-Item $icon.FullName (Join-Path $out 'groveshell.ico') -Force
 
 Write-Host "Installer assets written to $out"

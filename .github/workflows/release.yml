@@ -107,7 +107,7 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: |
-          $assets = powershell -NoProfile -File installer\make-assets.ps1 -Profile release 2>&1
+          $assets = powershell -NoProfile -File installer\make-assets.ps1 2>&1
           $assets | Write-Host
           if ($LASTEXITCODE -ne 0) {
             ($assets | Out-String).Trim() -split "`r?`n" | Select-Object -Last 5 | ForEach-Object { Write-Host "::error title=make-assets::$_" }
