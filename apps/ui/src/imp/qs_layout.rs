@@ -27,6 +27,9 @@ pub(crate) enum Page {
     Theme,
     Airplane,
     Sound,
+    /// Sleep, restart, shut down and sign out, opened from the footer's
+    /// power button.
+    Power,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,11 +258,11 @@ mod tests {
     use super::*;
 
     const DPIS: [u32; 5] = [96, 120, 144, 192, 240];
-    const PAGES: [Page; 6] = [Page::Home, Page::Wifi, Page::Bluetooth, Page::Theme, Page::Airplane, Page::Sound];
+    const PAGES: [Page; 7] = [Page::Home, Page::Wifi, Page::Bluetooth, Page::Theme, Page::Airplane, Page::Sound, Page::Power];
     const TOGGLES: [Toggle; 4] = [Toggle::Wifi, Toggle::Bluetooth, Toggle::Theme, Toggle::Airplane];
 
     fn full() -> Presence {
-        Presence { brightness: true, media: true, message: true, summary: true, link_count: 3, network_count: 12 }
+        Presence { brightness: true, media: true, message: true, summary: true, link_count: 4, network_count: 12 }
     }
 
     fn every_layout() -> Vec<(u32, Page, PanelLayout)> {

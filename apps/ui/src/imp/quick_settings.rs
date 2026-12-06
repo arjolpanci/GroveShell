@@ -16,10 +16,10 @@
 //! created at the tallest the panel can be; the window's height follows
 //! the current page's layout, so no page carries an empty band.
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DeleteObject, EndPaint, InvalidateRect, SelectObject, DT_END_ELLIPSIS, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
+    BeginPaint, DeleteObject, EndPaint, InvalidateRect, ScreenToClient, SelectObject, DT_END_ELLIPSIS,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
@@ -28,7 +28,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+    GetCursorPos, GetForegroundWindow, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
 };
 
 use super::calendar::hide_calendar;
@@ -38,6 +38,7 @@ use super::icons::{battery_icon, volume_icon, Icon};
 use super::overview::close_overview;
 pub(crate) use super::qs_layout::{QS_MAX_HEIGHT, QS_WIDTH};
 use super::qs_layout::{layout, rect_of, Page, PanelLayout, Presence, Target, Toggle, MAX_NETWORK_ROWS};
+use super::session_menu::{needs_confirm, SessionAction};
 use super::state::{scaled, STATE};
 use std::cell::RefCell;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -58,11 +59,18 @@ struct Interaction {
     tween: Option<HeightTween>,
     /// The slider the pointer is dragging, if any.
     drag: Option<Target>,
+    /// How lit each recently hovered target is, 0..1: easing up for the
+    /// one under the pointer, back down for the ones it left.
+    glows: Vec<(Target, f32)>,
+    /// The page sliding out while the current one slides in.
+    transition: Option<PageTransition>,
+    /// A Power page action waiting for the second click that confirms it.
+    armed: Option<SessionAction>,
 }
 thread_local! {
     static INTERACTION: RefCell<Interaction> = RefCell::new(Interaction {
         page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), network_offset: 0, tween: None,
-        drag: None,
+        drag: None, glows: Vec::new(), transition: None, armed: None,
     });
     static BRIGHTNESS: std::cell::Cell<BrightnessSend> = const { std::cell::Cell::new(BrightnessSend { in_flight: None, wanted: None, last_sent: None }) };
 }
@@ -128,6 +136,56 @@ fn shown_brightness(snapshot: &control_state::Snapshot) -> u8 {
         }
     }
     snapshot.brightness.unwrap_or(0)
+}
+
+/// One page giving way to another: the old one slides out and fades
+/// while the new one slides in from the other side, over the same time
+/// the window's height eases between them.
+#[derive(Clone, Copy)]
+struct PageTransition {
+    from: Page,
+    /// Deeper into a detail page (content moves left), rather than back
+    /// out to Home (content moves right).
+    forward: bool,
+    started: std::time::Instant,
+}
+
+/// How far along `tr` is, 0..1, on the height tween's clock.
+fn page_progress(tr: PageTransition) -> f32 {
+    let duration = super::design::motion::effective_ms(super::design::motion::FAST_MS);
+    if duration == 0 {
+        return 1.0;
+    }
+    (tr.started.elapsed().as_millis() as f32 / duration as f32).min(1.0)
+}
+
+/// How far pages slide during a transition (96 DPI).
+const PAGE_SLIDE: i32 = 36;
+/// How long a hover glow takes to come up or go down.
+const HOVER_MS: u32 = 120;
+
+/// Moves every glow one frame toward lit (`hover`) or out (everything
+/// else), dropping the ones that have gone out. Whether anything moved.
+fn step_glows(glows: &mut Vec<(Target, f32)>, hover: Option<Target>, step: f32) -> bool {
+    if let Some(h) = hover {
+        if !glows.iter().any(|(t, _)| *t == h) {
+            glows.push((h, 0.0));
+        }
+    }
+    let mut moved = false;
+    for (target, level) in glows.iter_mut() {
+        let next = if Some(*target) == hover { (*level + step).min(1.0) } else { (*level - step).max(0.0) };
+        moved |= next != *level;
+        *level = next;
+    }
+    glows.retain(|(t, level)| *level > 0.0 || Some(*t) == hover);
+    moved
+}
+
+/// How lit `target` is right now, eased, 0..1.
+fn glow(target: Target) -> f32 {
+    let level = INTERACTION.with(|i| i.borrow().glows.iter().find(|(t, _)| *t == target).map_or(0.0, |(_, v)| *v));
+    super::design::motion::ease_out_cubic(level)
 }
 
 #[derive(Clone, Copy)]
@@ -312,7 +370,7 @@ fn presence(page: Page, s: &control_state::Snapshot) -> Presence {
         // The Wi-Fi page shows messages in its own summary line.
         message: page != Page::Wifi && !s.message.is_empty(),
         summary: page == Page::Wifi && !wifi_summary(s).is_empty(),
-        link_count: detail_links(page).len(),
+        link_count: if page == Page::Power { POWER_ROWS.len() } else { detail_links(page).len() },
         network_count: s.networks.len(),
     }
 }
@@ -392,31 +450,105 @@ fn union(a: RECT, b: RECT) -> RECT {
 }
 
 fn render_panel(c: &mut dyn Canvas, dpi: u32) {
-    let page = INTERACTION.with(|i| i.borrow().page);
+    let (page, transition) = INTERACTION.with(|i| {
+        let i = i.borrow();
+        (i.page, i.transition)
+    });
     let snapshot = control_state::snapshot();
     let l = layout(dpi, page, presence(page, &snapshot));
+    // Without real alpha the two pages would land on each other as
+    // opaque blocks, so the GDI backend just shows the new one.
+    let leaving = transition
+        .filter(|_| c.supports_alpha())
+        .map(|tr| (tr, layout(dpi, tr.from, presence(tr.from, &snapshot))));
 
     // The window *is* the card; DWM draws its shadow and corners. Sheer on
     // the Direct2D backend so the Acrylic shows through; the GDI backend
-    // ignores the alpha and fills opaque.
+    // ignores the alpha and fills opaque. Mid-transition it covers both
+    // pages; the window, easing between their heights, clips the rest.
+    let card = leaving.as_ref().map_or(l.card, |(_, old)| union(l.card, old.card));
     c.fill_round_rect_alpha(
-        l.card,
+        card,
         scaled(QS_CARD_RADIUS, dpi),
         COLORREF(super::design::color::surface_raised()),
         QS_CARD_ALPHA,
     );
     c.set_font_size(super::design::typography::BODY_PX * 7 / 6);
 
+    match leaving {
+        Some((tr, old)) => {
+            let t = super::design::motion::ease_out_cubic(page_progress(tr));
+            let slide = scaled(PAGE_SLIDE, dpi) as f32;
+            let dir = if tr.forward { 1.0 } else { -1.0 };
+            c.push_layer(1.0 - t, (-dir * slide * t).round() as i32);
+            paint_page(c, dpi, &old, tr.from, &snapshot);
+            c.pop_layer();
+            c.push_layer(t, (dir * slide * (1.0 - t)).round() as i32);
+            paint_page(c, dpi, &l, page, &snapshot);
+            c.pop_layer();
+        }
+        None => paint_page(c, dpi, &l, page, &snapshot),
+    }
+    draw_focus(c, dpi, &l);
+}
+
+fn paint_page(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snapshot: &control_state::Snapshot) {
     if page == Page::Home {
-        paint_home(c, dpi, &l, &snapshot);
+        paint_home(c, dpi, l, snapshot);
     } else {
-        paint_details(c, dpi, &l, page, &snapshot);
+        paint_details(c, dpi, l, page, snapshot);
     }
     if let Some(r) = l.message {
         c.set_text_color(COLORREF(super::design::color::text_muted()));
         c.text(r, &snapshot.message, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
-    draw_focus(c, dpi, &l);
+}
+
+/// The tint hovering lays over whatever it lights up, and its strength
+/// when fully lit: a little white on the dark theme, a little black on
+/// the light one, so it reads on any fill, accent included.
+fn hover_wash() -> (COLORREF, f32) {
+    if groveshell_ui_kit::runtime::light_theme() {
+        (COLORREF(0x0000_0000), 0.06)
+    } else {
+        (COLORREF(0x00FF_FFFF), 0.10)
+    }
+}
+
+/// Lights `rect` up by `level` (0..1) of the hover tint. On GDI, which
+/// cannot tint, a lightened `base` stands in once the glow is mostly up.
+/// High contrast skips it: `draw_focus` rings the hovered target there.
+fn wash(c: &mut dyn Canvas, rect: RECT, radius: i32, base: u32, level: f32) {
+    if level <= 0.0 || groveshell_ui_kit::runtime::high_contrast() {
+        return;
+    }
+    if c.supports_alpha() {
+        let (color, strength) = hover_wash();
+        c.fill_round_rect_alpha(rect, radius, color, strength * level);
+    } else if level >= 0.5 {
+        c.fill_round_rect(rect, radius, super::util::blend_toward_white(base, 0.12));
+    }
+}
+
+/// A control standing on the card: its fill over a soft drop shadow,
+/// which deepens and spreads as `lift` (the hover glow, 0..1) rises.
+///
+/// The shadow is a few concentric translucent rings, so it fades out
+/// rather than ending in an edge. Skipped on GDI, where each ring would
+/// be an opaque black band.
+fn raised(c: &mut dyn Canvas, dpi: u32, rect: RECT, radius: i32, color: u32, lift: f32) {
+    if c.supports_alpha() && !groveshell_ui_kit::runtime::high_contrast() {
+        const RINGS: i32 = 4;
+        let px = scaled(1, dpi) as f32;
+        let drop = (px * (1.0 + 2.0 * lift)).round() as i32;
+        let alpha = 0.035 + 0.04 * lift;
+        for k in (1..=RINGS).rev() {
+            let grow = (k as f32 * px * (1.0 + 0.6 * lift)).round() as i32;
+            let ring = RECT { left: rect.left - grow, top: rect.top - grow + drop, right: rect.right + grow, bottom: rect.bottom + grow + drop };
+            c.fill_round_rect_alpha(ring, radius + grow, COLORREF(0), alpha);
+        }
+    }
+    c.fill_round_rect(rect, radius, COLORREF(color));
 }
 
 fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
@@ -432,11 +564,19 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
         let state = toggle_state(toggle, snapshot);
         let on = state == Some(true);
         let fg = chip_foreground(on, state.is_some());
-        c.fill_round_rect(
-            pill,
-            (pill.bottom - pill.top) / 2,
-            COLORREF(if on { super::design::color::accent() } else { super::design::color::surface_overlay() }),
-        );
+        let radius = (pill.bottom - pill.top) / 2;
+        let fill = if on { super::design::color::accent() } else { super::design::color::surface_overlay() };
+        // The whole pill rises; only the half under the pointer lights,
+        // so it is clear which of the two a click will hit.
+        let (body_glow, more_glow) = (glow(Target::Toggle(toggle)), glow(Target::ToggleMore(toggle)));
+        raised(c, dpi, pill, radius, fill, body_glow.max(more_glow));
+        for (half, level) in [(body, body_glow), (more, more_glow)] {
+            if level > 0.0 {
+                c.push_clip(half);
+                wash(c, pill, radius, fill, level);
+                c.pop_clip();
+            }
+        }
 
         let icon_size = s(QS_ICON_SIZE);
         let mid = (body.top + body.bottom) / 2;
@@ -484,17 +624,22 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
         let icon = RECT { left: l.card.left + s(16), right: l.card.left + s(16) + s(36), ..r };
         c.set_text_color(text);
         c.glyph(centered(icon, s(18)), BRIGHTNESS_GLYPH);
-        draw_slider(c, dpi, r, shown_brightness(snapshot) as u32);
+        draw_slider(c, dpi, r, shown_brightness(snapshot) as u32, glow(Target::Brightness));
     }
     if let Some(r) = rect_of(l, Target::Mute) {
         let muted_now = get_mute().unwrap_or(false);
+        let halo = centered(r, s(32));
+        wash(c, halo, s(16), super::design::color::surface_raised(), glow(Target::Mute));
         c.icon_colored(centered(r, s(QS_ICON_SIZE)), volume_icon(muted_now, get_volume_percent().unwrap_or(0)), text);
     }
     if let Some(r) = rect_of(l, Target::Volume) {
-        draw_slider(c, dpi, r, get_volume_percent().unwrap_or(0));
+        draw_slider(c, dpi, r, get_volume_percent().unwrap_or(0), glow(Target::Volume));
     }
     if let Some(r) = rect_of(l, Target::SoundMore) {
-        c.fill_round_rect(r, s(4), COLORREF(super::design::color::surface_overlay()));
+        let fill = super::design::color::surface_overlay();
+        let lift = glow(Target::SoundMore);
+        raised(c, dpi, r, s(6), fill, lift);
+        wash(c, r, s(6), fill, lift);
         c.set_text_color(text);
         c.glyph(centered(r, s(12)), super::glyph::CHEVRON_RIGHT);
     }
@@ -524,7 +669,9 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
     }
     for (target, glyph) in [(Target::Settings, SETTINGS_GLYPH), (Target::Lock, LOCK_GLYPH), (Target::Power, POWER_GLYPH)] {
         if let Some(r) = rect_of(l, target) {
-            c.fill_round_rect(r, (r.bottom - r.top) / 2, COLORREF(super::design::color::surface_overlay()));
+            let (radius, fill, lift) = ((r.bottom - r.top) / 2, super::design::color::surface_overlay(), glow(target));
+            raised(c, dpi, r, radius, fill, lift);
+            wash(c, r, radius, fill, lift);
             c.set_text_color(text);
             c.glyph(centered(r, s(16)), glyph);
         }
@@ -544,9 +691,17 @@ fn paint_media(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, card: RECT, info: 
     let s = |v: i32| scaled(v, dpi);
     let text = COLORREF(super::design::color::text());
     let muted = COLORREF(super::design::color::text_muted());
-    c.fill_round_rect(card, s(8), COLORREF(super::design::color::surface_overlay()));
+    let fill = super::design::color::surface_overlay();
+    let open_glow = glow(Target::MediaOpen);
+    raised(c, dpi, card, s(8), fill, open_glow);
 
     let Some(open) = rect_of(l, Target::MediaOpen) else { return };
+    // Opening the player is the card's left part; that part lights.
+    if open_glow > 0.0 {
+        c.push_clip(open);
+        wash(c, card, s(8), fill, open_glow);
+        c.pop_clip();
+    }
     let mid = (open.top + open.bottom) / 2;
     let art_size = s(44);
     let art = RECT { left: open.left + s(10), top: mid - art_size / 2, right: open.left + s(10) + art_size, bottom: mid - art_size / 2 + art_size };
@@ -583,6 +738,9 @@ fn paint_media(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, card: RECT, info: 
         (Target::MediaNext, NEXT_GLYPH, info.can_next, 14),
     ] {
         if let Some(r) = rect_of(l, target) {
+            if enabled {
+                wash(c, r, (r.bottom - r.top) / 2, fill, glow(target));
+            }
             c.set_text_color(if enabled { text } else { muted });
             c.glyph(centered(r, s(size)), glyph);
         }
@@ -597,7 +755,8 @@ fn slider_track(row: RECT, dpi: u32) -> (i32, i32) {
 
 /// Windows 11's slider: a thin track, the filled part in the accent, and
 /// an accent dot inside a ring of the card's colour.
-fn draw_slider(c: &mut dyn Canvas, dpi: u32, row: RECT, percent: u32) {
+/// The thumb swells a little as `lift` (the hover glow) rises.
+fn draw_slider(c: &mut dyn Canvas, dpi: u32, row: RECT, percent: u32, lift: f32) {
     let s = |v: i32| scaled(v, dpi);
     let (left, right) = slider_track(row, dpi);
     let mid = (row.top + row.bottom) / 2;
@@ -608,8 +767,9 @@ fn draw_slider(c: &mut dyn Canvas, dpi: u32, row: RECT, percent: u32) {
     if x > left {
         c.fill_round_rect(RECT { right: x.max(left + h), ..track }, h / 2, COLORREF(super::design::color::accent()));
     }
-    let ring = s(20);
-    let dot = s(12);
+    let swell = (s(2) as f32 * lift).round() as i32;
+    let ring = s(20) + swell;
+    let dot = s(12) + swell;
     c.fill_ellipse(
         RECT { left: x - ring / 2, top: mid - ring / 2, right: x - ring / 2 + ring, bottom: mid - ring / 2 + ring },
         COLORREF(super::design::color::surface_raised()),
@@ -665,7 +825,7 @@ fn chip_foreground(on: bool, available: bool) -> COLORREF {
 
 fn detail_links(page: Page) -> Vec<(&'static str, &'static str)> {
     match page {
-        Page::Wifi | Page::Home => vec![],
+        Page::Wifi | Page::Home | Page::Power => vec![],
         Page::Bluetooth => vec![
             ("Connect or pair a device…", "ms-settings:bluetooth"),
             ("Manage connected devices", "ms-settings:connecteddevices"),
@@ -694,7 +854,56 @@ fn page_title(page: Page) -> &'static str {
         Page::Theme => "Appearance",
         Page::Airplane => "Radios",
         Page::Sound => "Sound output",
+        Page::Power => "Power",
         Page::Home => "",
+    }
+}
+
+/// The Power page's rows: label, Segoe Fluent glyph, and what it runs.
+/// Lock is not here; it has its own button in Home's footer.
+const POWER_ROWS: [(&str, &str, SessionAction); 4] = [
+    ("Sleep", "\u{E708}", SessionAction::Sleep),
+    ("Restart", "\u{E777}", SessionAction::Restart),
+    ("Shut down", "\u{E7E8}", SessionAction::ShutDown),
+    ("Sign out", "\u{F3B1}", SessionAction::SignOut),
+];
+
+/// What an armed Power row says while it waits for its second click.
+fn armed_label(action: SessionAction) -> &'static str {
+    match action {
+        SessionAction::Restart => "Click again to restart",
+        SessionAction::ShutDown => "Click again to shut down",
+        SessionAction::SignOut => "Click again to sign out",
+        SessionAction::Sleep | SessionAction::Lock => "",
+    }
+}
+
+fn paint_power(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout) {
+    let s = |v: i32| scaled(v, dpi);
+    let armed = INTERACTION.with(|i| i.borrow().armed);
+    for (index, (label, glyph, action)) in POWER_ROWS.into_iter().enumerate() {
+        let Some(rect) = rect_of(l, Target::Link(index)) else { continue };
+        // An armed row turns accent, so the second click is a deliberate
+        // one onto something that plainly changed.
+        let fg = if armed == Some(action) {
+            c.fill_round_rect(rect, s(4), COLORREF(super::design::color::accent()));
+            COLORREF(super::design::color::accent_text())
+        } else {
+            row_background(c, dpi, Target::Link(index), rect);
+            COLORREF(super::design::color::text())
+        };
+        let mid = (rect.top + rect.bottom) / 2;
+        let glyph_box = s(16);
+        c.set_text_color(fg);
+        c.glyph(
+            RECT { left: rect.left + s(12), top: mid - glyph_box / 2, right: rect.left + s(12) + glyph_box, bottom: mid - glyph_box / 2 + glyph_box },
+            glyph,
+        );
+        c.text(
+            RECT { left: rect.left + s(12) + glyph_box + s(12), right: rect.right - s(12), ..rect },
+            if armed == Some(action) { armed_label(action) } else { label },
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
     }
 }
 
@@ -702,6 +911,7 @@ fn paint_details(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snap
     let s = |v: i32| scaled(v, dpi);
     let text = COLORREF(super::design::color::text());
     if let Some(back) = rect_of(l, Target::Back) {
+        wash(c, back, s(6), super::design::color::surface_raised(), glow(Target::Back));
         c.set_text_color(text);
         c.glyph(centered(back, s(16)), super::glyph::CHEVRON_LEFT);
         c.text(
@@ -712,6 +922,10 @@ fn paint_details(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snap
     }
     if page == Page::Wifi {
         paint_networks(c, dpi, l, snapshot);
+        return;
+    }
+    if page == Page::Power {
+        paint_power(c, dpi, l);
         return;
     }
     for (index, (label, _)) in detail_links(page).into_iter().enumerate() {
@@ -756,8 +970,13 @@ fn draw_focus(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout) {
         let i = i.borrow();
         (i.hover, i.focus)
     });
-    // List rows already show hover as a fill (`row_background`).
-    let hover = hover.filter(|t| !matches!(t, Target::Link(_) | Target::Network(_) | Target::WifiRefresh | Target::WifiAll | Target::WifiSaved));
+    // Hover lights things up (`raised`, `wash`, `row_background`); only
+    // high contrast, whose palette has no tints, rings it instead. Focus
+    // always gets the accent ring, so the keyboard's place is never lost.
+    let hover = hover.filter(|t| {
+        groveshell_ui_kit::runtime::high_contrast()
+            && !matches!(t, Target::Link(_) | Target::Network(_) | Target::WifiRefresh | Target::WifiAll | Target::WifiSaved)
+    });
     for (target, color) in [(hover, super::design::color::stroke()), (focus, super::design::color::accent())] {
         let Some(t) = target else { continue };
         if let Some(r) = rect_of(l, t) {
@@ -787,10 +1006,6 @@ fn open_windows(hwnd: HWND, uri: &str) {
     }
 }
 
-fn primary_bar_hwnd() -> Option<HWND> {
-    STATE.with(|s| s.borrow().as_ref().and_then(|st| st.bars.iter().find(|b| b.is_primary).map(|b| b.hwnd)))
-}
-
 fn activate(hwnd: HWND, page: Page, target: Target) {
     match target {
         Target::Back => change_page(hwnd, Page::Home),
@@ -817,11 +1032,18 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
             hide_quick_settings(false);
             super::session_menu::execute(super::session_menu::SessionAction::Lock);
         }
-        Target::Power => {
-            hide_quick_settings(false);
-            if let Some(bar) = primary_bar_hwnd() {
-                super::session_menu::show(bar);
+        Target::Power => change_page(hwnd, Page::Power),
+        Target::Link(index) if page == Page::Power => {
+            let Some(&(_, _, action)) = POWER_ROWS.get(index) else { return };
+            // Anything that closes the user's apps takes a second click on
+            // the same row, asked in place rather than in a dialog.
+            let armed = INTERACTION.with(|i| i.borrow().armed);
+            if needs_confirm(action) && armed != Some(action) {
+                INTERACTION.with(|i| i.borrow_mut().armed = Some(action));
+                return;
             }
+            hide_quick_settings(false);
+            super::session_menu::execute(action);
         }
         Target::Link(index) => {
             if let Some((_, uri)) = detail_links(page).get(index) {
@@ -867,8 +1089,14 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
 fn change_page(hwnd: HWND, page: Page) {
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
+        if i.page != page {
+            let from = i.page;
+            i.transition = Some(PageTransition { from, forward: page != Page::Home, started: std::time::Instant::now() });
+        }
         i.page = page;
         i.hover = None;
+        i.glows.clear();
+        i.armed = None;
         // Not seeded: an accent ring around every detail page's back
         // button, whether or not the keyboard was in use, tells the user
         // nothing. Tab sets it.
@@ -985,20 +1213,12 @@ fn wifi_summary(snapshot: &control_state::Snapshot) -> String {
     }
 }
 
-/// Whether the pointer or the keyboard is on `target`. List rows show it
-/// as a fill, the way Windows' own lists do, rather than a ring.
-fn is_lit(target: Target) -> bool {
-    INTERACTION.with(|i| {
-        let i = i.borrow();
-        i.hover == Some(target) || i.focus == Some(target)
-    })
-}
-
-/// A list row: no fill at rest, a soft fill when lit.
+/// A list row: no fill at rest, the hover tint easing in under the
+/// pointer, fully lit under the keyboard focus.
 fn row_background(c: &mut dyn Canvas, dpi: u32, target: Target, rect: RECT) {
-    if is_lit(target) {
-        c.fill_round_rect(rect, scaled(4, dpi), COLORREF(super::design::color::surface_overlay()));
-    }
+    let focused = INTERACTION.with(|i| i.borrow().focus == Some(target));
+    let level = if focused { 1.0 } else { glow(target) };
+    wash(c, rect, scaled(4, dpi), super::design::color::surface_raised(), level);
 }
 
 fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
@@ -1116,11 +1336,27 @@ pub(crate) fn tick(hwnd: HWND) {
         }
         Some(tween_height(tw.from, tw.to, t))
     });
+    // Hover glows and a page transition both ease frame by frame.
+    let animating = INTERACTION.with(|i| {
+        let mut i = i.borrow_mut();
+        let duration = super::design::motion::effective_ms(HOVER_MS);
+        let step = if duration == 0 { 1.0 } else { super::design::motion::FRAME_INTERVAL_MS as f32 / duration as f32 };
+        let hover = i.hover;
+        let glowing = step_glows(&mut i.glows, hover, step);
+        let sliding = i.transition.is_some();
+        if i.transition.is_some_and(|tr| page_progress(tr) >= 1.0) {
+            i.transition = None;
+        }
+        glowing || sliding
+    });
     unsafe {
         if let Some(p) = progress {
             apply_reveal(hwnd, p);
         } else if let Some(h) = tween {
             set_height(hwnd, h);
+        }
+        if animating {
+            let _ = InvalidateRect(hwnd, None, false);
         }
         if INTERACTION.with(|i| !i.borrow().motion.is_visible()) {
             let _ = KillTimer(hwnd, QS_TIMER_ID);
@@ -1252,6 +1488,22 @@ fn apply_slider_drag(slider: Target, row: RECT, dpi: u32, x: i32) {
     }
 }
 
+/// Whether the pointer is over something a click activates, for the hand
+/// cursor. Hit-tested here rather than read from `hover`, which only
+/// updates on the mouse move that follows the cursor query. Sliders keep
+/// the arrow, as Windows' own do.
+pub(crate) fn wants_hand(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: plain queries against our own window.
+    let ok = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() };
+    if !ok {
+        return false;
+    }
+    // SAFETY: plain query on a live window.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    super::qs_layout::hit(&current_layout(dpi), pt.x, pt.y).is_some_and(|t| !matches!(t, Target::Volume | Target::Brightness))
+}
+
 /// Mirrors [`hide_calendar`] for the Quick Settings flyout.
 pub(crate) fn hide_quick_settings(restore_focus: bool) {
     let result = STATE.with(|s| {
@@ -1322,6 +1574,9 @@ pub(crate) fn toggle_quick_settings() {
         i.focus = None;
         i.hover = None;
         i.tween = None;
+        i.glows.clear();
+        i.transition = None;
+        i.armed = None;
         i.motion.open();
     });
     // SAFETY: `hwnd` is a valid, process-lifetime window.
@@ -1526,6 +1781,38 @@ mod tests {
     }
 
     #[test]
+    fn a_glow_rises_under_the_pointer_and_fades_after_it_leaves() {
+        let mut glows = Vec::new();
+        assert!(step_glows(&mut glows, Some(Target::Settings), 0.5));
+        assert_eq!(glows, vec![(Target::Settings, 0.5)]);
+        step_glows(&mut glows, Some(Target::Settings), 0.5);
+        assert!(!step_glows(&mut glows, Some(Target::Settings), 0.5), "fully lit stays put");
+        // The pointer moves on: the old glow fades while the new one rises.
+        step_glows(&mut glows, Some(Target::Lock), 0.5);
+        assert_eq!(glows, vec![(Target::Settings, 0.5), (Target::Lock, 0.5)]);
+        step_glows(&mut glows, None, 0.5);
+        step_glows(&mut glows, None, 0.5);
+        assert!(glows.is_empty(), "gone-out glows are dropped: {glows:?}");
+    }
+
+    #[test]
+    fn power_rows_fill_the_power_page() {
+        let snap = example_snapshot();
+        let l = layout(96, Page::Power, presence(Page::Power, &snap));
+        for index in 0..POWER_ROWS.len() {
+            assert!(rect_of(&l, Target::Link(index)).is_some());
+        }
+        assert!(rect_of(&l, Target::Link(POWER_ROWS.len())).is_none());
+    }
+
+    #[test]
+    fn only_destructive_power_rows_ask_twice() {
+        for (_, _, action) in POWER_ROWS {
+            assert_eq!(needs_confirm(action), !armed_label(action).is_empty(), "{action:?}");
+        }
+    }
+
+    #[test]
     fn each_signal_bucket_has_its_own_glyph() {
         // One sample per bucket: all four must look different, or the
         // bars stop carrying information.
@@ -1571,6 +1858,7 @@ mod tests {
                 ("appearance", Page::Theme),
                 ("radios", Page::Airplane),
                 ("sound", Page::Sound),
+                ("power", Page::Power),
             ] {
                 INTERACTION.with(|i| i.borrow_mut().page = page);
                 for dpi in [96, 144, 192] {

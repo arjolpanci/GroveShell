@@ -1,19 +1,12 @@
-//! The bar's session / power menu (spec §7). A native `TrackPopupMenu`
-//! rather than a custom-painted flyout: power actions are exactly the kind
-//! of small, rarely-used list a native menu handles reliably, and it keeps
-//! this to correct-by-inspection code instead of a bespoke window. The
-//! destructive actions (sign out, restart, shut down) route through a
-//! `MessageBox` confirm first.
-//!
-//! Settings is deliberately absent — the bar's gear already opens it.
+//! Session and power actions (spec §7): lock, sleep, sign out, restart,
+//! shut down. The control center's Power page and search's commands both
+//! run them from here. The destructive ones (sign out, restart, shut down)
+//! need a confirm first; search asks with a `MessageBox`, the control
+//! center asks inside its own panel.
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, SetForegroundWindow, TrackPopupMenu,
-    IDYES, MB_ICONWARNING, MB_YESNO, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON,
-};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SessionAction {
@@ -33,65 +26,12 @@ pub(crate) fn needs_confirm(action: SessionAction) -> bool {
     )
 }
 
-fn action_from_id(id: u32) -> Option<SessionAction> {
-    match id {
-        1 => Some(SessionAction::Lock),
-        2 => Some(SessionAction::Sleep),
-        3 => Some(SessionAction::SignOut),
-        4 => Some(SessionAction::Restart),
-        5 => Some(SessionAction::ShutDown),
-        _ => None,
-    }
-}
-
 fn confirm_label(action: SessionAction) -> PCWSTR {
     match action {
         SessionAction::SignOut => w!("Sign out now? Unsaved work in open apps may be lost."),
         SessionAction::Restart => w!("Restart now? Unsaved work in open apps may be lost."),
         SessionAction::ShutDown => w!("Shut down now? Unsaved work in open apps may be lost."),
         _ => w!(""),
-    }
-}
-
-/// Pops the session menu at the cursor, anchored to `owner`, and runs the
-/// chosen action (with a confirm for destructive ones).
-pub(crate) fn show(owner: HWND) {
-    // SAFETY: standard menu construction + teardown; `owner` is a live
-    // shell window. `TrackPopupMenu` with `TPM_RETURNCMD` runs its own
-    // modal loop and returns the selected command id (0 if dismissed).
-    unsafe {
-        let mut pt = POINT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-
-        let menu = match CreatePopupMenu() {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Lock"));
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Sleep"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Sign out"));
-        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Restart"));
-        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Shut down"));
-
-        // The menu needs the foreground so it dismisses correctly on an
-        // outside click (documented TrackPopupMenu requirement).
-        let _ = SetForegroundWindow(owner);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-
-        let Some(action) = action_from_id(chosen.0 as u32) else {
-            return;
-        };
-        confirm_and_execute(owner, action);
     }
 }
 
@@ -206,16 +146,5 @@ mod tests {
     fn safe_actions_do_not_need_confirm() {
         assert!(!needs_confirm(SessionAction::Lock));
         assert!(!needs_confirm(SessionAction::Sleep));
-    }
-
-    #[test]
-    fn menu_ids_map_back_to_their_actions() {
-        assert_eq!(action_from_id(1), Some(SessionAction::Lock));
-        assert_eq!(action_from_id(2), Some(SessionAction::Sleep));
-        assert_eq!(action_from_id(3), Some(SessionAction::SignOut));
-        assert_eq!(action_from_id(4), Some(SessionAction::Restart));
-        assert_eq!(action_from_id(5), Some(SessionAction::ShutDown));
-        assert_eq!(action_from_id(0), None);
-        assert_eq!(action_from_id(99), None);
     }
 }

@@ -1254,6 +1254,19 @@ unsafe extern "system" fn wndproc(
                     return LRESULT(1);
                 }
             }
+            // The control center: a hand over anything clickable.
+            // SAFETY: as above.
+            if role == Role::QuickSettings
+                && (lparam.0 & 0xFFFF) as u32 == HTCLIENT
+                && quick_settings::wants_hand(hwnd)
+            {
+                unsafe {
+                    if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(cursor);
+                    }
+                }
+                return LRESULT(1);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCHITTEST if matches!(role, Role::Dock) => {

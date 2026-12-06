@@ -84,6 +84,20 @@ pub trait Canvas {
 
     /// Undoes the most recent [`Canvas::push_clip`].
     fn pop_clip(&mut self);
+
+    /// Draws what follows, until [`Canvas::pop_layer`], shifted `dx`
+    /// pixels to the right and at `opacity` as a whole: a page sliding
+    /// and fading during a transition. The GDI backend shifts but cannot
+    /// fade. Calls pair strictly.
+    fn push_layer(&mut self, opacity: f32, dx: i32);
+
+    /// Undoes the most recent [`Canvas::push_layer`].
+    fn pop_layer(&mut self);
+
+    /// Whether translucent fills and layers really blend. Effects that
+    /// only read as soft shadows or crossfades are skipped where they
+    /// would land as opaque blocks.
+    fn supports_alpha(&self) -> bool;
 }
 
 // ---------------------------------------------------------------------
@@ -295,6 +309,23 @@ impl Canvas for GdiCanvas {
             let _ = RestoreDC(self.hdc, state);
         }
     }
+
+    fn push_layer(&mut self, _opacity: f32, dx: i32) {
+        use windows::Win32::Graphics::Gdi::{OffsetViewportOrgEx, SaveDC};
+        // SAFETY: as `push_clip`; the saved state restores the origin.
+        unsafe {
+            self.saved_states.push(SaveDC(self.hdc));
+            let _ = OffsetViewportOrgEx(self.hdc, dx, 0, None);
+        }
+    }
+
+    fn pop_layer(&mut self) {
+        self.pop_clip();
+    }
+
+    fn supports_alpha(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -309,6 +340,8 @@ pub struct D2DCanvas<'a> {
     dpi: u32,
     color: u32,
     font_px: i32,
+    /// The transform in force before each unmatched `push_layer`.
+    saved_transforms: Vec<windows::Foundation::Numerics::Matrix3x2>,
 }
 
 impl<'a> D2DCanvas<'a> {
@@ -316,7 +349,7 @@ impl<'a> D2DCanvas<'a> {
         ctx: &'a windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
         dpi: u32,
     ) -> Self {
-        Self { ctx, dpi, color: 0, font_px: crate::design::typography::BODY_PX }
+        Self { ctx, dpi, color: 0, font_px: crate::design::typography::BODY_PX, saved_transforms: Vec::new() }
     }
 
     fn rect(r: RECT) -> windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
@@ -348,6 +381,47 @@ impl Canvas for D2DCanvas<'_> {
         unsafe {
             self.ctx.PopAxisAlignedClip();
         }
+    }
+
+    fn push_layer(&mut self, opacity: f32, dx: i32) {
+        use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+        };
+        // SAFETY: inside `gpu::redraw`'s draw bracket, as `push_clip`. The
+        // transform is composed onto the current one (which already
+        // carries the surface's update offset) and restored in
+        // `pop_layer`; the parameters hold no COM references to release.
+        unsafe {
+            let mut current = windows::Foundation::Numerics::Matrix3x2::default();
+            self.ctx.GetTransform(&mut current);
+            self.saved_transforms.push(current);
+            let shifted = windows::Foundation::Numerics::Matrix3x2 { M31: current.M31 + dx as f32, ..current };
+            self.ctx.SetTransform(&shifted);
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX },
+                geometricMask: core::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows::Foundation::Numerics::Matrix3x2 { M11: 1.0, M22: 1.0, ..Default::default() },
+                opacity: opacity.clamp(0.0, 1.0),
+                opacityBrush: core::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.ctx.PushLayer(&params, None);
+        }
+    }
+
+    fn pop_layer(&mut self) {
+        let Some(previous) = self.saved_transforms.pop() else { return };
+        // SAFETY: pairs with `push_layer` above, inside the same bracket.
+        unsafe {
+            self.ctx.PopLayer();
+            self.ctx.SetTransform(&previous);
+        }
+    }
+
+    fn supports_alpha(&self) -> bool {
+        true
     }
 
     fn set_text_color(&mut self, color: COLORREF) {
