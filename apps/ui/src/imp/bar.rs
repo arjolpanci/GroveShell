@@ -41,20 +41,6 @@ use super::calendar::toggle_calendar;
 /// every constant by `bar_content_scale()` first (the ratio between the
 /// configured height and the tuned baseline) before the usual DPI scale
 /// makes the bar's contents actually grow with it.
-/// A `size`-square centered inside `rect`.
-///
-/// The settings and session *buttons* are bar-height tall so they have a
-/// comfortable hit target, but their glyphs must match the status pill's
-/// icons rather than fill the button — `draw_fluent_glyph` sizes the
-/// glyph to the rect it is handed, so it gets this inset rect, not the
-/// button.
-pub(super) fn centered_square(rect: RECT, size: i32) -> RECT {
-    let cx = (rect.left + rect.right) / 2;
-    let cy = (rect.top + rect.bottom) / 2;
-    let half = size / 2;
-    RECT { left: cx - half, top: cy - half, right: cx - half + size, bottom: cy - half + size }
-}
-
 pub(super) fn scaled(v: i32, dpi: u32) -> i32 {
     super::state::scaled((v as f64 * super::state::bar_content_scale()).round() as i32, dpi)
 }
@@ -93,48 +79,19 @@ const QS_PILL_RIGHT_MARGIN: i32 = 10;
 /// translucent plate reads as a highlight rather than a patch.
 pub(super) const BAR_HOVER_ALPHA: f32 = 0.9;
 
-/// The settings-gear glyph that opens `groveshell-settings`'s settings
-/// window — the only way to reach it once this bar has hidden the real
-/// Windows taskbar (and, with it, the system tray `groveshell-settings`
-/// would otherwise show its own icon in). Sits just left of the status
-/// pill, same row.
-/// Segoe Fluent Icons "Settings"; the `_FALLBACK` is the plain Unicode
-/// gear used when that font is missing (pre-Windows 11).
-pub(super) const SETTINGS_GLYPH: &str = "\u{E713}";
-const SETTINGS_GLYPH_FALLBACK: &str = "\u{2699}";
-const SETTINGS_BUTTON_WIDTH: i32 = 20;
-const SETTINGS_BUTTON_GAP: i32 = 6;
-
-/// The tray-overflow chevron, sitting just left of the settings gear. Only
-/// painted/hit-tested when a real overflow window exists to host (see
-/// `tray::overflow_available`).
+/// The tray-overflow chevron, sitting just left of the status pill. The
+/// settings and power buttons that used to sit between them live in the
+/// control center's footer now, as GNOME keeps them.
 pub(super) const TRAY_CHEVRON_GLYPH: &str = "\u{25BE}"; // U+25BE BLACK DOWN-POINTING SMALL TRIANGLE
 const TRAY_CHEVRON_WIDTH: i32 = 18;
 const TRAY_CHEVRON_GAP: i32 = 4;
 
-/// The session/power button, just left of the settings gear. Opens the
-/// session menu (lock, sleep, sign out, restart, shut down).
-/// Segoe Fluent Icons "PowerButton"; the `_FALLBACK` is the plain
-/// Unicode power symbol.
-pub(super) const SESSION_GLYPH: &str = "\u{E7E8}";
-const SESSION_GLYPH_FALLBACK: &str = "\u{23FB}";
-const SESSION_BUTTON_WIDTH: i32 = 20;
-const SESSION_BUTTON_GAP: i32 = 6;
-
-/// The session button's rect, just left of the settings button — a pure
-/// function of the settings rect so paint and hit-test agree.
-pub(super) fn session_button_rect(settings_rect: RECT, dpi: u32, bar_h: i32) -> RECT {
-    let w = scaled(SESSION_BUTTON_WIDTH, dpi);
-    let gap = scaled(SESSION_BUTTON_GAP, dpi);
-    RECT { left: settings_rect.left - gap - w, top: 0, right: settings_rect.left - gap, bottom: bar_h }
-}
-
-/// The tray chevron's rect, just left of the session button — a pure
-/// function of the session rect so paint and hit-test agree.
-pub(super) fn tray_chevron_rect(session_rect: RECT, dpi: u32, bar_h: i32) -> RECT {
+/// The tray chevron's rect, just left of the status pill — a pure
+/// function of the pill's rect so paint and hit-test agree.
+pub(super) fn tray_chevron_rect(pill: RECT, dpi: u32, bar_h: i32) -> RECT {
     let w = scaled(TRAY_CHEVRON_WIDTH, dpi);
     let gap = scaled(TRAY_CHEVRON_GAP, dpi);
-    RECT { left: session_rect.left - gap - w, top: 0, right: session_rect.left - gap, bottom: bar_h }
+    RECT { left: pill.left - gap - w, top: 0, right: pill.left - gap, bottom: bar_h }
 }
 
 /// Sixteen units square: the size applications draw their notification
@@ -180,20 +137,6 @@ pub(super) fn qs_pill_layout(bar_width: i32, dpi: u32, bar_h: i32) -> (RECT, [RE
     (pill, slots)
 }
 
-/// The settings button's rect, just left of the status pill — a pure
-/// function of the pill's own rect so painting and hit-testing can
-/// never disagree, same pattern as `qs_pill_layout`.
-pub(super) fn settings_button_rect(pill: RECT, dpi: u32, bar_h: i32) -> RECT {
-    let w = scaled(SETTINGS_BUTTON_WIDTH, dpi);
-    let gap = scaled(SETTINGS_BUTTON_GAP, dpi);
-    RECT {
-        left: pill.left - gap - w,
-        top: 0,
-        right: pill.left - gap,
-        bottom: bar_h,
-    }
-}
-
 /// Hit-test region for the painted (not native controls — there isn't
 /// enough vertical room in the bar for real button chrome) bar labels.
 pub(crate) const ACTIVITIES_LABEL_X: i32 = 8;
@@ -218,8 +161,6 @@ pub(crate) enum BarRegion {
     Dots,
     Clock,
     QsPill,
-    SettingsGear,
-    SessionButton,
     TrayChevron,
     TrayIcon(usize),
 }
@@ -250,16 +191,8 @@ fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, is_primary: bool, wor
     if (pill.left..pill.right).contains(&x) {
         return Some(BarRegion::QsPill);
     }
-    let settings_rect = settings_button_rect(pill, dpi, bar_h);
-    if (settings_rect.left..settings_rect.right).contains(&x) {
-        return Some(BarRegion::SettingsGear);
-    }
-    let session_rect = session_button_rect(settings_rect, dpi, bar_h);
-    if (session_rect.left..session_rect.right).contains(&x) {
-        return Some(BarRegion::SessionButton);
-    }
     {
-        let chevron = tray_chevron_rect(session_rect, dpi, bar_h);
+        let chevron = tray_chevron_rect(pill, dpi, bar_h);
         if (chevron.left..chevron.right).contains(&x) {
             return Some(BarRegion::TrayChevron);
         }
@@ -572,34 +505,8 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
                 draw_text_in(hdc, slots[2], "AC", format);
             }
 
-            let settings_rect = settings_button_rect(pill, dpi, bar_h);
-            if hovered_region == Some(BarRegion::SettingsGear) {
-                draw_hover_highlight(hdc, settings_rect, scaled(6, dpi));
-            }
-            if !super::icons::draw_fluent_glyph(
-                hdc,
-                centered_square(settings_rect, scaled(QS_ICON_SIZE, dpi)),
-                SETTINGS_GLYPH,
-                COLORREF(super::design::color::text()),
-            ) {
-                draw_text_in(hdc, settings_rect, SETTINGS_GLYPH_FALLBACK, format);
-            }
-
-            let session_rect = session_button_rect(settings_rect, dpi, bar_h);
-            if hovered_region == Some(BarRegion::SessionButton) {
-                draw_hover_highlight(hdc, session_rect, scaled(6, dpi));
-            }
-            if !super::icons::draw_fluent_glyph(
-                hdc,
-                centered_square(session_rect, scaled(QS_ICON_SIZE, dpi)),
-                SESSION_GLYPH,
-                COLORREF(super::design::color::text()),
-            ) {
-                draw_text_in(hdc, session_rect, SESSION_GLYPH_FALLBACK, format);
-            }
-
             {
-                let chevron = tray_chevron_rect(session_rect, dpi, bar_h);
+                let chevron = tray_chevron_rect(pill, dpi, bar_h);
                 if hovered_region == Some(BarRegion::TrayChevron) {
                     draw_hover_highlight(hdc, chevron, scaled(6, dpi));
                 }
@@ -683,17 +590,13 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
         }
         Some(BarRegion::Clock) => toggle_calendar(),
         Some(BarRegion::QsPill) => toggle_quick_settings(),
-        Some(BarRegion::SettingsGear) => open_settings_app(),
-        Some(BarRegion::SessionButton) => super::session_menu::show(hwnd),
         Some(BarRegion::TrayIcon(index)) => super::tray_icons::invoke(index, false),
         Some(BarRegion::TrayChevron) => {
             // The hidden-icons panel hangs from the chevron. It needs the
             // chevron's screen rect and this bar's monitor span, which
             // the bar's own rect provides.
             let (pill, _) = qs_pill_layout(bar_width, dpi, bar_h);
-            let settings_rect = settings_button_rect(pill, dpi, bar_h);
-            let session_rect = session_button_rect(settings_rect, dpi, bar_h);
-            let chevron = tray_chevron_rect(session_rect, dpi, bar_h);
+            let chevron = tray_chevron_rect(pill, dpi, bar_h);
             if let Some((bar_left, bar_top, bar_right, bar_bottom)) = STATE.with(|s| {
                 s.borrow().as_ref().and_then(|st| {
                     st.bars.iter().find(|b| b.hwnd == hwnd).map(|b| (b.rect.left, b.rect.top, b.rect.right, b.rect.bottom))
@@ -718,13 +621,8 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
 /// `apps/settings/src/imp/process.rs`'s `groveshell_already_running`) and
 /// skips spawning a duplicate watchdog/host/ui trio — so this is safe to
 /// call regardless of whether GroveShell was originally started via
-/// `groveshell-settings.exe` or `scripts/dev-start.ps1`.
-fn open_settings_app() {
-    open_settings_page(None);
-}
-
-/// [`open_settings_app`], opened at `page` (a page id such as `"search"`)
-/// when given.
+/// `groveshell-settings.exe` or `scripts/dev-start.ps1`. Opened at `page`
+/// (a page id such as `"search"`) when given.
 pub(crate) fn open_settings_page(page: Option<&str>) {
     // The settings process is about to raise a window in answer to a
     // click it did not receive. Windows only lets it take the foreground
@@ -798,8 +696,6 @@ pub(crate) fn on_bar_hover(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
         Some(BarRegion::Dots) => "Workspaces (Ctrl + Alt + Left / Right)".into(),
         Some(BarRegion::Clock) => "Open calendar".into(),
         Some(BarRegion::QsPill) => format!("Control center\nVolume: {}%{}", get_volume_percent().unwrap_or(0), if get_mute() == Some(true) { " (muted)" } else { "" }),
-        Some(BarRegion::SettingsGear) => "GroveShell settings".into(),
-        Some(BarRegion::SessionButton) => "Power and session".into(),
         Some(BarRegion::TrayChevron) => "Show hidden notification icons".into(),
         Some(BarRegion::TrayIcon(index)) => super::tray_icons::name(index),
         None => String::new(),
@@ -952,6 +848,23 @@ mod tests {
 
     #[test]
     fn a_plain_click_with_nothing_dismissed_opens_the_popup() {
-        assert!(!dismissal_swallows(None, BarRegion::SessionButton, Instant::now()));
+        assert!(!dismissal_swallows(None, BarRegion::QsPill, Instant::now()));
+    }
+
+    #[test]
+    fn the_tray_chevron_sits_just_left_of_the_pill() {
+        for dpi in [96, 144] {
+            let h = scaled(super::super::state::BAR_HEIGHT, dpi);
+            let (pill, _) = qs_pill_layout(1920, dpi, h);
+            let chevron = tray_chevron_rect(pill, dpi, h);
+            assert_eq!(chevron.right, pill.left - scaled(TRAY_CHEVRON_GAP, dpi));
+            let centre = (chevron.left + chevron.right) / 2;
+            assert!(
+                region_at(centre, dpi, 1920, h, true, 0) == Some(BarRegion::TrayChevron),
+                "the chevron's spot is taken by something else at {dpi} dpi"
+            );
+            let between = (chevron.right + pill.left) / 2;
+            assert!(region_at(between, dpi, 1920, h, true, 0).is_none(), "the gap hits something at {dpi} dpi");
+        }
     }
 }

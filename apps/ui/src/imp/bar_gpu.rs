@@ -23,9 +23,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 // painter has to agree with them or its items drift off-centre in a bar
 // taller than the default.
 use super::bar::{
-    centered_square, qs_pill_layout, scaled, session_button_rect, settings_button_rect, tray_chevron_rect,
+    qs_pill_layout, scaled, tray_chevron_rect,
     tray_icon_rect, BarRegion, ACTIVITIES_LABEL_WIDTH, ACTIVITIES_LABEL_X, BAR_HOVER_ALPHA,
-    CLOCK_LABEL_WIDTH, QS_ICON_SIZE, QS_PILL_RADIUS, SESSION_GLYPH, SETTINGS_GLYPH,
+    CLOCK_LABEL_WIDTH, QS_PILL_RADIUS,
     TRAY_CHEVRON_GLYPH, WS_DOTS_X, WS_DOT_RADIUS, WS_DOT_SLOT_WIDTH,
 };
 use super::calendar::clock_text;
@@ -229,19 +229,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             }
         }
 
-        let settings_rect = settings_button_rect(pill, dpi, bar_h);
-        if snapshot.hovered == Some(BarRegion::SettingsGear) {
-            hover(ctx, settings_rect, scaled(6, dpi));
-        }
-        glyph(ctx, centered_square(settings_rect, scaled(QS_ICON_SIZE, dpi)), SETTINGS_GLYPH);
-
-        let session_rect = session_button_rect(settings_rect, dpi, bar_h);
-        if snapshot.hovered == Some(BarRegion::SessionButton) {
-            hover(ctx, session_rect, scaled(6, dpi));
-        }
-        glyph(ctx, centered_square(session_rect, scaled(QS_ICON_SIZE, dpi)), SESSION_GLYPH);
-
-        let chevron = tray_chevron_rect(session_rect, dpi, bar_h);
+        let chevron = tray_chevron_rect(pill, dpi, bar_h);
         if snapshot.hovered == Some(BarRegion::TrayChevron) {
             hover(ctx, chevron, scaled(6, dpi));
         }
