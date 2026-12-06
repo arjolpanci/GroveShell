@@ -86,6 +86,10 @@ impl Page for HomePage {
         let running = snapshot.running;
 
         let status = match (&snapshot.summary, running) {
+            _ if crate::imp::tray::is_stopping() => Row::new(ROW_STATUS, "Quitting GroveShell…")
+                .with_description("Giving the taskbar back and stopping its processes")
+                .with_glyph(glyph::HOME)
+                .with_control(Control::Status { severity: Severity::Warning }),
             (Ok(()), _) => Row::new(ROW_STATUS, "GroveShell is running")
                 .with_description(format!("version {}", env!("CARGO_PKG_VERSION")))
                 .with_glyph(glyph::HOME)

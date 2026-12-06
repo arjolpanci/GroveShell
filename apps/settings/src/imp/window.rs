@@ -49,6 +49,7 @@ use super::pages::home::HomePage;
 use super::pages::search::SearchPage;
 use super::pages::input::InputPage;
 use super::pages::overview::OverviewPage;
+use super::pages::recovery::RecoveryPage;
 use super::pages::top_bar::TopBarPage;
 use super::pages::Page;
 use super::surface;
@@ -90,6 +91,7 @@ thread_local! {
     static INPUT_PAGE: RefCell<InputPage> = RefCell::new(InputPage::new());
     static ACCESSIBILITY_PAGE: RefCell<AccessibilityPage> = RefCell::new(AccessibilityPage::new());
     static SEARCH_PAGE: RefCell<SearchPage> = RefCell::new(SearchPage::new());
+    static RECOVERY_PAGE: RefCell<RecoveryPage> = RefCell::new(RecoveryPage::new());
     static ABOUT_PAGE: RefCell<AboutPage> = RefCell::new(AboutPage::new());
 }
 
@@ -114,7 +116,8 @@ fn cards_for(index: usize) -> Vec<Card> {
         4 => INPUT_PAGE.with(|p| p.borrow().cards()),
         5 => ACCESSIBILITY_PAGE.with(|p| p.borrow().cards()),
         6 => SEARCH_PAGE.with(|p| p.borrow().cards()),
-        7 => ABOUT_PAGE.with(|p| p.borrow().cards()),
+        7 => RECOVERY_PAGE.with(|p| p.borrow().cards()),
+        8 => ABOUT_PAGE.with(|p| p.borrow().cards()),
         _ => Vec::new(),
     }
 }
@@ -128,7 +131,8 @@ fn activate(index: usize, id: u32) {
         4 => INPUT_PAGE.with(|p| p.borrow_mut().on_activate(id)),
         5 => ACCESSIBILITY_PAGE.with(|p| p.borrow_mut().on_activate(id)),
         6 => SEARCH_PAGE.with(|p| p.borrow_mut().on_activate(id)),
-        7 => ABOUT_PAGE.with(|p| p.borrow_mut().on_activate(id)),
+        7 => RECOVERY_PAGE.with(|p| p.borrow_mut().on_activate(id)),
+        8 => ABOUT_PAGE.with(|p| p.borrow_mut().on_activate(id)),
         _ => {}
     }
 }
@@ -142,7 +146,8 @@ fn set_value(index: usize, id: u32, value: f32) {
         4 => INPUT_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
         5 => ACCESSIBILITY_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
         6 => SEARCH_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
-        7 => ABOUT_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
+        7 => RECOVERY_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
+        8 => ABOUT_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
         _ => {}
     }
 }
@@ -190,6 +195,16 @@ pub(crate) fn invalidate() {
         // SAFETY: a live window owned by this thread.
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+/// Hides the settings window, if open, ahead of Settings closing.
+pub(crate) fn hide() {
+    if let Some(hwnd) = STATE.with(|s| s.borrow().as_ref().map(|st| st.hwnd)) {
+        // SAFETY: a live window owned by this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
         }
     }
 }

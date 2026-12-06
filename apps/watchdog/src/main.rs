@@ -227,6 +227,7 @@ mod imp {
         }
         if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
             tracing::info!(?settings, "touchpad gestures restored");
+            groveshell_common::explorer::restart_if_touchpad_pending();
         }
     }
 

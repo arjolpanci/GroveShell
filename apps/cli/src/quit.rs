@@ -139,6 +139,9 @@ pub fn quit() {
     if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
         tracing::warn!(?settings, "quit: touchpad gestures restored from their record");
     }
+    // The UI asks for this itself on a clean exit; after a kill, or if
+    // that request never ran, it happens here.
+    groveshell_common::explorer::restart_if_touchpad_pending();
 }
 
 #[cfg(test)]

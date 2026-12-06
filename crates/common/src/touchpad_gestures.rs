@@ -105,6 +105,35 @@ pub fn is_recorded() -> bool {
     path().ok().as_deref().and_then(read).is_some()
 }
 
+/// `<data_dir>/touchpad-reload-pending`: the swipes were switched back
+/// on, and Explorer has not restarted since, so Windows is still not
+/// acting on them. The mirror image of [`needs_explorer_restart`]:
+/// Windows reads these settings when Explorer starts, in both directions.
+fn pending_path() -> crate::Result<PathBuf> {
+    Ok(crate::paths::data_dir()?.join("touchpad-reload-pending"))
+}
+
+/// Whether restored swipes are still waiting for an Explorer restart.
+pub fn reload_pending() -> bool {
+    pending_path().is_ok_and(|p| p.exists())
+}
+
+/// Explorer has restarted; whatever was pending is now applied.
+pub fn clear_reload_pending() {
+    if let Ok(p) = pending_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn mark_reload_pending() {
+    if let Ok(p) = pending_path() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, b"");
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -259,6 +288,18 @@ mod imp {
         Suppressed { off: ok, changed: ok && changed }
     }
 
+    /// Turns both swipes back to Windows' defaults (deletes the values),
+    /// for when they are off with no record of what they were. Explorer
+    /// still has to restart for Windows to act on them.
+    pub fn set_windows_default() -> bool {
+        let defaults: Vec<Setting> = VALUES.iter().map(|n| (n.to_string(), None)).collect();
+        let ok = apply(&defaults);
+        if ok {
+            mark_reload_pending();
+        }
+        ok
+    }
+
     /// Puts the settings back as recorded. `None` if there was nothing
     /// recorded to put back.
     pub fn restore() -> Option<Vec<Setting>> {
@@ -266,6 +307,11 @@ mod imp {
         let saved = read(&path)?;
         if apply(&saved) {
             clear(&path);
+            // Swipes that were on before are on again in the settings,
+            // but Windows keeps ignoring them until Explorer restarts.
+            if needs_explorer_restart(&saved) {
+                mark_reload_pending();
+            }
         }
         tracing::info!(restored = ?saved, "touchpad gestures: Windows' swipes given back");
         Some(saved)
@@ -273,7 +319,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{current, restore, suppress};
+pub use imp::{current, restore, set_windows_default, suppress};
 
 #[cfg(test)]
 mod tests {

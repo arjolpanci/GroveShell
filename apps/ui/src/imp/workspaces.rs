@@ -48,7 +48,7 @@ const SYNC_DEBOUNCE_MS: u32 = 250;
 /// parking. That's why `park_window` also captures a static snapshot
 /// first (see `overview::WINDOW_SNAPSHOTS`); the overview paints that
 /// instead of a live thumbnail for parked windows.
-const WORKSPACE_PARK_DY: i32 = 20000;
+const WORKSPACE_PARK_DY: i32 = groveshell_common::recovery::WINDOW_PARK_DY;
 
 /// Where a window will sit once its workspace is current again: `rect`
 /// moved back up if `park_window` pushed it down, else unchanged. Uses

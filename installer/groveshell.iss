@@ -102,6 +102,7 @@ Source: "..\LICENSE-APACHE"; DestDir: "{app}"; DestName: "LICENSE-APACHE.txt"
 [Icons]
 Name: "{autoprograms}\GroveShell"; Filename: "{app}\groveshell-settings.exe"; Comment: "Start GroveShell"
 Name: "{autoprograms}\GroveShell Settings"; Filename: "{app}\groveshell-settings.exe"; Parameters: "--show"; Comment: "Change how GroveShell looks and behaves"
+Name: "{autoprograms}\GroveShell Recovery"; Filename: "{app}\groveshell-cli.exe"; Parameters: "doctor"; Comment: "Check and restore the Windows settings GroveShell changes"
 Name: "{autodesktop}\GroveShell"; Filename: "{app}\groveshell-settings.exe"; Tasks: desktopicon
 
 [Run]

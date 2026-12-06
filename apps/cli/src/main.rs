@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod doctor;
+#[cfg(windows)]
 mod install;
 #[cfg(windows)]
 mod quit;
@@ -64,6 +66,16 @@ mod imp {
         /// Stops every GroveShell process, the way Settings' Quit does,
         /// and gives the taskbar back.
         Quit,
+        /// Restarts Explorer, so Windows picks up touchpad swipes that
+        /// were switched back on (the shell runs this when it quits).
+        RestartExplorer,
+        /// The recovery tool: checks the settings GroveShell changes and
+        /// puts back any it left behind, all or one at a time.
+        Doctor {
+            /// Restore everything that was left behind without asking.
+            #[arg(long)]
+            restore_all: bool,
+        },
         /// For the installer, before it replaces the files: quits
         /// GroveShell and stops the file search service (run elevated).
         PrepareUpdate,
@@ -102,6 +114,18 @@ mod imp {
             Command::Uninstall => elevated("uninstall", crate::install::uninstall),
             Command::Quit => {
                 crate::quit::quit();
+                Ok(())
+            }
+            Command::Doctor { restore_all } => {
+                crate::doctor::run(restore_all);
+                Ok(())
+            }
+            Command::RestartExplorer => {
+                if groveshell_common::explorer::restart() {
+                    println!("Explorer restarted");
+                } else {
+                    println!("Explorer did not come back in time; start it from Task Manager (File > Run new task > explorer)");
+                }
                 Ok(())
             }
             Command::PrepareUpdate => elevated("prepare-update", crate::install::prepare_update),

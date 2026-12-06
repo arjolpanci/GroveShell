@@ -40,6 +40,13 @@ fn taskbar_pid() -> Option<u32> {
     }
 }
 
+/// Restarts Explorer if touchpad swipes were switched back on since it
+/// last started (see `touchpad_gestures::reload_pending`), so they work
+/// again. Whether it restarted.
+pub fn restart_if_touchpad_pending() -> bool {
+    crate::touchpad_gestures::reload_pending() && taskbar_pid().is_some() && restart()
+}
+
 /// Restarts Explorer and waits for its taskbar. Returns whether a new
 /// taskbar came up.
 pub fn restart() -> bool {
@@ -56,6 +63,8 @@ pub fn restart() -> bool {
     while started.elapsed() < WAIT {
         if taskbar_pid().is_some_and(|pid| pid != old) {
             tracing::info!(graceful, waited_ms = started.elapsed().as_millis() as u64, "explorer: restarted");
+            // A fresh Explorer reads the touchpad settings as they are now.
+            crate::touchpad_gestures::clear_reload_pending();
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));

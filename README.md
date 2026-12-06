@@ -145,10 +145,20 @@ If the shell stops responding, run:
 It stops GroveShell's processes and makes sure Explorer is running, without
 needing a working GroveShell binary.
 
-While GroveShell runs, the taskbar is set to auto-hide and Windows' touchpad
-swipes are off. Quitting restores both. If the UI crashes or is killed, the
-watchdog restores them within a few seconds. If the watchdog is gone too,
-start and quit GroveShell, or run `groveshell-cli restore-taskbar`.
+While GroveShell runs, the taskbar is hidden and set to auto-hide, the top
+of each screen is kept free for the bar, windows on other workspaces are
+parked off screen, and Windows' three- and four-finger swipes are off.
+Quitting restores all of it; if your swipes were on, Explorer restarts once
+so Windows uses them again. If the UI crashes or is killed, the watchdog
+restores them within a few seconds.
+
+If something still looks wrong, open **GroveShell Recovery** from the Start
+menu (or run `groveshell-cli doctor`), or Settings > Recovery. It checks each
+of those settings, marks what GroveShell left behind, and restores everything
+or one item at a time. Settings that might be your own choice, such as
+auto-hide with no record of GroveShell turning it on, are only restored when
+you pick them. Starting GroveShell again re-applies what it needs, so
+restoring is always safe.
 
 The host and watchdog monitor process health. Rotating logs go to
 `%LOCALAPPDATA%\GroveShell\logs\`. The CLI has `ping`, `shutdown`,

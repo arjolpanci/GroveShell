@@ -821,6 +821,24 @@ pub(crate) const WM_APP_GESTURE_SCROLL: u32 = WM_APP + 2;
 /// taking those gestures from Windows, go together. Windows keeps its
 /// own swipes unless the pad can actually be read, or the user would
 /// lose them and get nothing back.
+/// Starts `groveshell-cli restart-explorer` from beside this exe, with no
+/// console and outside the shell's job, so it outlives the shell.
+fn restart_explorer_detached() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(cli) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("groveshell-cli.exe"))) else {
+        return;
+    };
+    match std::process::Command::new(&cli)
+        .arg("restart-explorer")
+        .creation_flags(groveshell_common::jobobject::CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(_) => tracing::info!("shutdown: asked for an Explorer restart so the touchpad swipes apply"),
+        Err(e) => tracing::warn!(error = ?e, "shutdown: could not start the Explorer restart"),
+    }
+}
+
 fn apply_touchpad_gestures(target: HWND, enabled: bool) {
     if enabled && touchpad::register(target) {
         groveshell_common::touchpad_gestures::suppress();
@@ -1698,6 +1716,13 @@ unsafe extern "system" fn wndproc(
                     let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_PREV);
                     let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_NEXT);
                     apply_touchpad_gestures(hwnd, false);
+                    // Swipes switched back on only work once Explorer
+                    // restarts. That takes a few seconds and must not be
+                    // cut short by whoever is waiting for this process to
+                    // exit, so a separate, detached cli does it.
+                    if groveshell_common::touchpad_gestures::reload_pending() {
+                        restart_explorer_detached();
+                    }
                     PostQuitMessage(0);
                 }
             }

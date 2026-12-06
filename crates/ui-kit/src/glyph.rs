@@ -26,6 +26,7 @@ pub const CODE: &str = "\u{E943}";
 pub const BUG: &str = "\u{EBE8}";
 pub const FOLDER: &str = "\u{E838}";
 pub const DOCUMENT: &str = "\u{E8A5}";
+pub const REPAIR: &str = "\u{E90F}";
 
 /// Every constant above, for the test that validates them.
 #[cfg(test)]
@@ -54,6 +55,7 @@ const ALL: &[(&str, &str)] = &[
     ("BUG", BUG),
     ("FOLDER", FOLDER),
     ("DOCUMENT", DOCUMENT),
+    ("REPAIR", REPAIR),
 ];
 
 #[cfg(test)]

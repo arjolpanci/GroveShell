@@ -270,6 +270,7 @@ fn give_desktop_back() {
     if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
         tracing::warn!(?settings, "the UI did not exit in time; touchpad gestures restored from their record");
     }
+    groveshell_common::explorer::restart_if_touchpad_pending();
 }
 
 /// Sends the shutdown message over `pipe_name` regardless of whether this

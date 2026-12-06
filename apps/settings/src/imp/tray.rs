@@ -1,7 +1,7 @@
 //! The system tray icon and its right-click context menu.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -59,30 +59,129 @@ pub(crate) fn post_switch_to_installed() {
     }
 }
 
+fn installed_settings_exe() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("ProgramFiles").map(|pf| std::path::PathBuf::from(pf).join("GroveShell"))?;
+    Some(dir.join("groveshell-settings.exe"))
+}
+
 /// Stops the shell, starts the installed Settings (which starts the rest)
 /// at the Search page, and quits this one. The startup entry follows.
 fn switch_to_installed() {
-    let Some(dir) = std::env::var_os("ProgramFiles").map(|pf| std::path::PathBuf::from(pf).join("GroveShell")) else {
-        return;
-    };
-    let exe = dir.join("groveshell-settings.exe");
+    let Some(exe) = installed_settings_exe() else { return };
     if std::env::current_exe().is_ok_and(|own| own.eq(&exe)) {
         return; // already the installed copy
     }
-    PROCESSES.with(|p| {
-        if let Some(proc) = p.borrow_mut().as_mut() {
-            proc.stop_all();
-        }
-    });
+    stop_in_background(AfterStop::SwitchToInstalled);
+}
+
+/// The second half of [`switch_to_installed`], once the shell is down.
+fn start_installed(tray: HWND) {
+    let Some(exe) = installed_settings_exe() else { return };
     if super::autostart::is_enabled() {
         super::autostart::set_path(&exe);
     }
     match std::process::Command::new(&exe).args(["--show", "--page", "search"]).spawn() {
-        Ok(_) => {
-            // SAFETY: ends this thread's message loop.
-            unsafe { PostQuitMessage(0) };
-        }
+        // SAFETY: our own tray window; its WM_DESTROY ends the loop.
+        Ok(_) => unsafe {
+            let _ = DestroyWindow(tray);
+        },
         Err(e) => tracing::error!(error = ?e, "could not start the installed GroveShell"),
+    }
+}
+
+/// What to do once a background stop has finished.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AfterStop {
+    /// Keep Settings open (Home's Quit button, the tray's Quit GroveShell).
+    Stay = 0,
+    /// Close Settings too.
+    Exit = 1,
+    SwitchToInstalled = 2,
+}
+
+impl AfterStop {
+    fn from_wparam(value: usize) -> Self {
+        match value {
+            1 => Self::Exit,
+            2 => Self::SwitchToInstalled,
+            _ => Self::Stay,
+        }
+    }
+}
+
+/// Posted when a background stop is done. `lparam` is the
+/// `Box<ManagedProcesses>` it ran on, handed back; `wparam` the
+/// [`AfterStop`].
+const WM_SHELL_STOPPED: u32 = WM_APP + 5;
+/// Posted from a worker thread whose result a page shows: repaint.
+const WM_REPAINT_SETTINGS: u32 = WM_APP + 6;
+
+/// Asks the UI thread to repaint the settings window. Safe from any
+/// thread: the window itself is only touched on the UI thread.
+pub(crate) fn post_repaint() {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        // SAFETY: posting to the process-lifetime tray window.
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut std::ffi::c_void), WM_REPAINT_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+/// A stop is running; starting or stopping again waits for it.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Exit was asked for while a stop that keeps Settings open was running.
+static EXIT_AFTER_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Stops the shell on a worker thread, then does `after`.
+///
+/// Stopping waits on each process in turn, up to ten seconds for the UI
+/// alone (it gives the taskbar back, then restores the touchpad
+/// settings). Done on this thread, that wait froze the window long
+/// enough for Windows to mark Settings "Not responding".
+fn stop_in_background(after: AfterStop) {
+    if after == AfterStop::Exit {
+        super::window::hide();
+    }
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        if after == AfterStop::Exit {
+            EXIT_AFTER_STOP.store(true, Ordering::SeqCst);
+        }
+        return;
+    }
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    let processes = PROCESSES.with(|p| p.borrow_mut().take()).unwrap_or_else(ManagedProcesses::new);
+    std::thread::spawn(move || {
+        let mut processes = processes;
+        processes.stop_all();
+        let handed_back = Box::into_raw(Box::new(processes));
+        // SAFETY: posting to the process-lifetime tray window; the box is
+        // reclaimed by the WM_SHELL_STOPPED handler.
+        unsafe {
+            if PostMessageW(HWND(tray as *mut _), WM_SHELL_STOPPED, WPARAM(after as usize), LPARAM(handed_back as isize))
+                .is_err()
+            {
+                drop(Box::from_raw(handed_back));
+            }
+        }
+    });
+}
+
+fn on_shell_stopped(tray: HWND, after: AfterStop, handed_back: *mut ManagedProcesses) {
+    // SAFETY: the pointer `stop_in_background` boxed and posted.
+    let processes = unsafe { Box::from_raw(handed_back) };
+    PROCESSES.with(|p| *p.borrow_mut() = Some(*processes));
+    STOPPING.store(false, Ordering::SeqCst);
+    super::pages::home::invalidate_health();
+    super::window::invalidate();
+    let after = if EXIT_AFTER_STOP.swap(false, Ordering::SeqCst) { AfterStop::Exit } else { after };
+    match after {
+        AfterStop::Stay => {}
+        // SAFETY: our own tray window; WM_DESTROY removes the icon and
+        // ends the message loop.
+        AfterStop::Exit => unsafe {
+            let _ = DestroyWindow(tray);
+        },
+        AfterStop::SwitchToInstalled => start_installed(tray),
     }
 }
 /// Drives the background update check. The first tick comes a minute
@@ -313,16 +412,23 @@ pub(crate) fn pid_for(name: &str) -> Option<u32> {
 /// button, both of which call this same function rather than duplicating
 /// the stop/start logic or reposting a synthetic menu command.
 pub(crate) fn toggle_groveshell() {
-    let running = is_ui_running();
+    if STOPPING.load(Ordering::SeqCst) {
+        return; // a stop is still running; it decides what comes next
+    }
+    if is_ui_running() {
+        stop_in_background(AfterStop::Stay);
+        return;
+    }
     PROCESSES.with(|p| {
         if let Some(proc) = p.borrow_mut().as_mut() {
-            if running {
-                proc.stop_all();
-            } else {
-                proc.start_all();
-            }
+            proc.start_all();
         }
     });
+}
+
+/// Whether a stop is under way, for Home's status line.
+pub(crate) fn is_stopping() -> bool {
+    STOPPING.load(Ordering::SeqCst)
 }
 
 fn show_context_menu(hwnd: HWND) {
@@ -352,19 +458,12 @@ fn show_context_menu(hwnd: HWND) {
         match cmd.0 as u32 {
             MENU_ID_OPEN => super::window::open_settings_window(),
             MENU_ID_TOGGLE => toggle_groveshell(),
-            MENU_ID_EXIT => {
-                // Always stop, never start: `stop_all` is a safe no-op when
-                // nothing is running (its callees early-return on a `None`
-                // tracked child), unlike `toggle_groveshell`, which would
-                // spawn fresh, now-unsupervised processes if GroveShell were
-                // already stopped.
-                PROCESSES.with(|p| {
-                    if let Some(proc) = p.borrow_mut().as_mut() {
-                        proc.stop_all();
-                    }
-                });
-                PostQuitMessage(0);
-            }
+            // Always stop, never start: `stop_all` is a safe no-op when
+            // nothing is running (its callees early-return on a `None`
+            // tracked child), unlike `toggle_groveshell`, which would
+            // spawn fresh, now-unsupervised processes if GroveShell were
+            // already stopped.
+            MENU_ID_EXIT => stop_in_background(AfterStop::Exit),
             _ => {}
         }
     }
@@ -399,12 +498,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // GroveShell and close Settings" does. Closing without
             // stopping first would let the job object kill the shell,
             // which leaves the taskbar auto-hiding.
-            PROCESSES.with(|p| {
-                if let Some(proc) = p.borrow_mut().as_mut() {
-                    proc.stop_all();
-                }
-            });
-            let _ = DestroyWindow(hwnd);
+            stop_in_background(AfterStop::Exit);
+            LRESULT(0)
+        }
+        WM_REPAINT_SETTINGS => {
+            super::window::invalidate();
+            LRESULT(0)
+        }
+        WM_SHELL_STOPPED => {
+            on_shell_stopped(hwnd, AfterStop::from_wparam(wparam.0), lparam.0 as *mut ManagedProcesses);
             LRESULT(0)
         }
         WM_SETTINGS_SHOW => {
