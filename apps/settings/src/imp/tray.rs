@@ -8,17 +8,19 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE,
-    MF_STRING, MSG, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_DESTROY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE,
+    MF_STRING, MSG, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::process::ManagedProcesses;
+use super::update;
 
 pub(crate) const WM_TRAYICON: u32 = WM_APP + 1;
 /// Posted (from `settings_pipe_listener`'s spawned thread, via
@@ -83,6 +85,13 @@ fn switch_to_installed() {
         Err(e) => tracing::error!(error = ?e, "could not start the installed GroveShell"),
     }
 }
+/// Drives the background update check. The first tick comes a minute
+/// after start, so a check never competes with starting the shell; after
+/// that it ticks hourly and `update::check_if_due` decides.
+const UPDATE_TIMER: usize = 1;
+const UPDATE_FIRST_TICK_MS: u32 = 60 * 1000;
+const UPDATE_TICK_MS: u32 = 60 * 60 * 1000;
+
 const MENU_ID_OPEN: u32 = 1;
 const MENU_ID_TOGGLE: u32 = 2;
 const MENU_ID_EXIT: u32 = 3;
@@ -161,6 +170,8 @@ pub fn run_message_loop(processes: ManagedProcesses) -> groveshell_common::Resul
 
         add_tray_icon(hwnd);
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        update::set_notify_window(hwnd);
+        SetTimer(hwnd, UPDATE_TIMER, UPDATE_FIRST_TICK_MS, None);
         std::thread::spawn(settings_pipe_listener);
 
         // Started to show the window, not just to sit in the tray: the
@@ -236,6 +247,43 @@ fn handle_settings_show_connection(mut conn: std::fs::File) {
     // window's owning thread.
     unsafe {
         let _ = PostMessageW(hwnd, WM_SETTINGS_SHOW, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Copies `text` into a fixed-size, nul-terminated UTF-16 field,
+/// truncating if it does not fit.
+fn fill(field: &mut [u16], text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().take(field.len() - 1).collect();
+    field[..wide.len()].copy_from_slice(&wide);
+    field[wide.len()] = 0;
+}
+
+/// Follows `update::status()` in the tray: the tooltip says when an
+/// update is waiting, and a release found by the background check gets
+/// one notification, which opens About when clicked.
+fn on_update_changed(hwnd: HWND, newly_found: bool) {
+    super::window::invalidate();
+    let available = match update::status() {
+        update::Status::Available(release) => Some(release.version.to_string()),
+        _ => None,
+    };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    fill(&mut data.szTip, if available.is_some() { "GroveShell - update available" } else { "GroveShell" });
+    if let (true, Some(version)) = (newly_found, &available) {
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        fill(&mut data.szInfoTitle, &format!("GroveShell {version} is available"));
+        fill(&mut data.szInfo, "Click to see what's new and install it.");
+    }
+    // SAFETY: a fully initialized NOTIFYICONDATAW for our own icon.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
@@ -330,7 +378,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 super::window::open_settings_window();
             } else if event == WM_RBUTTONUP {
                 show_context_menu(hwnd);
+            } else if event == NIN_BALLOONUSERCLICK {
+                super::window::open_settings_window_at(super::nav::nav_index_for("about"));
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == UPDATE_TIMER => {
+            // Re-armed at the hourly interval after the first tick.
+            SetTimer(hwnd, UPDATE_TIMER, UPDATE_TICK_MS, None);
+            update::check_if_due();
+            LRESULT(0)
+        }
+        m if m == update::WM_UPDATE_CHANGED => {
+            on_update_changed(hwnd, wparam.0 == 1);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Asked to close from outside (the installer, before it
+            // replaces the files): quit the way the tray menu's "Quit
+            // GroveShell and close Settings" does. Closing without
+            // stopping first would let the job object kill the shell,
+            // which leaves the taskbar auto-hiding.
+            PROCESSES.with(|p| {
+                if let Some(proc) = p.borrow_mut().as_mut() {
+                    proc.stop_all();
+                }
+            });
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_SETTINGS_SHOW => {

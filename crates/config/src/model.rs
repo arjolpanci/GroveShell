@@ -43,6 +43,10 @@ impl Default for Config {
 pub struct GeneralConfig {
     pub start_with_windows: bool,
     pub workspace_backend: String,
+    /// Settings looks for a newer GitHub release about once a day and
+    /// says so on its About page and in the tray. Installing always waits
+    /// for the user.
+    pub check_for_updates: bool,
 }
 
 impl Default for GeneralConfig {
@@ -50,6 +54,7 @@ impl Default for GeneralConfig {
         Self {
             start_with_windows: false,
             workspace_backend: "managed".to_string(),
+            check_for_updates: true,
         }
     }
 }

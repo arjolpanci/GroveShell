@@ -19,6 +19,7 @@ pub(crate) const NAV_ITEMS: &[NavItem] = &[
     NavItem { label: "Input", glyph: glyph::INPUT },
     NavItem { label: "Accessibility", glyph: glyph::ACCESSIBILITY },
     NavItem { label: "Search", glyph: glyph::SEARCH },
+    NavItem { label: "About", glyph: glyph::ABOUT },
 ];
 
 /// The nav index of the page called `page` (`"search"`), as named by

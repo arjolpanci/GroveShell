@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER};
 
 use super::dropdown;
-use super::layout::{PageLayout, RowRects, ROW_PAD_X};
-use super::{Card, Control, Row, Severity};
+use super::layout::{PageLayout, RowRects, HERO_IMAGE, HERO_IMAGE_GAP, ROW_PAD_X};
+use super::{Card, Control, Hero, Row, Severity};
 use crate::canvas::Canvas;
 use crate::design::{color, metrics, typography};
 use crate::glyph;
@@ -68,6 +68,9 @@ pub fn paint_page(
             scaled(CARD_RADIUS, dpi),
             COLORREF(color::surface_raised()),
         );
+        if let (Some(hero), Some(Some(rect))) = (&card.hero, layout.heroes.get(card_index)) {
+            paint_hero(canvas, hero, shift(*rect, scroll), !card.rows.is_empty(), dpi);
+        }
 
         for (row_index, rects) in row_rects.iter().enumerate() {
             let Some(row) = card.rows.get(row_index) else { continue };
@@ -85,6 +88,41 @@ pub fn paint_page(
         }
     }
     canvas.pop_clip();
+}
+
+/// The picture on the left, the title, subtitle and detail stacked
+/// beside it, and a hairline under the block when rows follow.
+fn paint_hero(canvas: &mut dyn Canvas, hero: &Hero, rect: RECT, rows_follow: bool, dpi: u32) {
+    let pad = scaled(ROW_PAD_X + 8, dpi);
+    let size = scaled(HERO_IMAGE, dpi);
+    let middle = (rect.top + rect.bottom) / 2;
+    let picture = RECT { left: rect.left + pad, top: middle - size / 2, right: rect.left + pad + size, bottom: middle - size / 2 + size };
+    if let Some(image) = hero.image {
+        canvas.bitmap_bgra(picture, 0, image.pixels, image.width, image.height);
+    }
+
+    let left = if hero.image.is_some() { picture.right + scaled(HERO_IMAGE_GAP, dpi) } else { rect.left + pad };
+    let text = |top: i32, height: i32| RECT { left, top, right: rect.right - pad, bottom: top + height };
+    let (title_h, line_h) = (scaled(30, dpi), scaled(20, dpi));
+    let lines = 1 + hero.detail.is_some() as i32;
+    let mut y = middle - (title_h + line_h * lines) / 2;
+
+    canvas.set_text_color(COLORREF(color::text()));
+    canvas.set_font_size(typography::SUBTITLE_PX);
+    canvas.text(text(y, title_h), &hero.title, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    y += title_h;
+    canvas.set_font_size(typography::BODY_PX);
+    canvas.text(text(y, line_h), &hero.subtitle, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    y += line_h;
+    if let Some(detail) = &hero.detail {
+        canvas.set_text_color(COLORREF(color::text_muted()));
+        canvas.set_font_size(typography::CAPTION_PX);
+        canvas.text(text(y, line_h), detail, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    if rows_follow {
+        canvas.fill_rect(RECT { top: rect.bottom - 1, ..rect }, COLORREF(color::stroke()));
+    }
 }
 
 fn shift(rect: RECT, scroll: i32) -> RECT {

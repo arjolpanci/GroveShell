@@ -7,6 +7,7 @@
 
 use groveshell_ui_kit::rows::Card;
 
+pub(crate) mod about;
 pub(crate) mod accessibility;
 pub(crate) mod dock;
 pub(crate) mod home;

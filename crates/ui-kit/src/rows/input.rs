@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn a_click_inside_a_row_hits_that_row() {
-        let cards = vec![Card { caption: None, rows: vec![row(7, None)] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(7, None)] }];
         let layout = layout_page(&cards, content(), 96);
         let r = layout.cards[0].1[0].row;
         assert!(matches!(
@@ -125,8 +125,8 @@ mod tests {
     #[test]
     fn a_click_between_cards_hits_nothing() {
         let cards = vec![
-            Card { caption: None, rows: vec![row(1, None)] },
-            Card { caption: Some("Second".into()), rows: vec![row(2, None)] },
+            Card { caption: None, hero: None, rows: vec![row(1, None)] },
+            Card { caption: Some("Second".into()), hero: None, rows: vec![row(2, None)] },
         ];
         let layout = layout_page(&cards, content(), 96);
         let gap_y = layout.cards[0].0.bottom + 1;
@@ -136,7 +136,7 @@ mod tests {
     // Review Focus 4: hit-testing must account for the scroll offset.
     #[test]
     fn hit_testing_follows_the_scroll_offset() {
-        let cards = vec![Card { caption: None, rows: vec![row(1, None), row(2, None)] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, None), row(2, None)] }];
         let layout = layout_page(&cards, content(), 96);
         let second = layout.cards[0].1[1].row;
         let scroll = 40;
@@ -148,7 +148,7 @@ mod tests {
     fn a_disabled_row_is_not_hit() {
         let mut r = row(5, None);
         r.enabled = false;
-        let cards = vec![Card { caption: None, rows: vec![r] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![r] }];
         let layout = layout_page(&cards, content(), 96);
         let rect = layout.cards[0].1[0].row;
         assert!(matches!(
@@ -161,7 +161,7 @@ mod tests {
     fn a_click_on_a_slider_reports_the_value_under_the_cursor() {
         let slider = Row::new(9, "Height")
             .with_control(Control::Slider { value: 24.0, min: 24.0, max: 48.0, unit: "px" });
-        let cards = vec![Card { caption: None, rows: vec![slider] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![slider] }];
         let layout = layout_page(&cards, content(), 96);
         let c = layout.cards[0].1[0].control;
         let middle = (c.left + c.right) / 2;
@@ -189,8 +189,8 @@ mod tests {
     #[test]
     fn tab_order_matches_visual_order_and_wraps() {
         let cards = vec![
-            Card { caption: None, rows: vec![row(1, None), row(2, None)] },
-            Card { caption: None, rows: vec![row(3, None)] },
+            Card { caption: None, hero: None, rows: vec![row(1, None), row(2, None)] },
+            Card { caption: None, hero: None, rows: vec![row(3, None)] },
         ];
         assert_eq!(next_focus(&cards, None, true), Some(1));
         assert_eq!(next_focus(&cards, Some(1), true), Some(2));
@@ -202,7 +202,7 @@ mod tests {
     fn focus_skips_a_disabled_row() {
         let mut middle = row(2, None);
         middle.enabled = false;
-        let cards = vec![Card { caption: None, rows: vec![row(1, None), middle, row(3, None)] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, None), middle, row(3, None)] }];
         assert_eq!(next_focus(&cards, Some(1), true), Some(3));
     }
 }

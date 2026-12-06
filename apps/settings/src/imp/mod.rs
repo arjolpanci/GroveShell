@@ -3,11 +3,13 @@
 mod autostart;
 mod config_store;
 mod health;
+mod http;
 mod nav;
 mod pages;
 mod process;
 mod surface;
 mod tray;
+mod update;
 mod window;
 
 use groveshell_common::Result;
@@ -29,6 +31,19 @@ pub fn run() -> Result<()> {
     };
 
     let _log_guard = groveshell_common::logging::init("settings")?;
+
+    // The installer's "Start GroveShell when I sign in" option. It runs
+    // this as the signed-in user rather than doing it itself, because the
+    // elevated installer may be running as a different (admin) account,
+    // whose startup entries would not be this user's.
+    if std::env::args().any(|arg| arg == "--enable-autostart") {
+        config_store::init();
+        autostart::set_enabled(true);
+        config_store::update(|config| config.general.start_with_windows = true);
+        tracing::info!("startup entry enabled for the installer");
+        return Ok(());
+    }
+
     tracing::info!("groveshell-settings starting");
 
     let _single_instance = acquire_single_instance_lock()?;

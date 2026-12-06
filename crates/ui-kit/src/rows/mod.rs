@@ -86,19 +86,45 @@ impl Row {
 }
 
 /// A group of rows drawn on one rounded surface, under an optional
-/// caption.
+/// caption, optionally headed by a [`Hero`].
 #[derive(Clone, Debug)]
 pub struct Card {
     pub caption: Option<String>,
+    pub hero: Option<Hero>,
     pub rows: Vec<Row>,
 }
 
 impl Card {
     pub fn new(rows: Vec<Row>) -> Self {
-        Self { caption: None, rows }
+        Self { caption: None, hero: None, rows }
     }
 
     pub fn with_caption(caption: impl Into<String>, rows: Vec<Row>) -> Self {
-        Self { caption: Some(caption.into()), rows }
+        Self { caption: Some(caption.into()), hero: None, rows }
     }
+
+    /// A card that opens with `hero`, then `rows` below it.
+    pub fn with_hero(hero: Hero, rows: Vec<Row>) -> Self {
+        Self { caption: None, hero: Some(hero), rows }
+    }
+}
+
+/// A card's header block: a large picture beside a title and a line or
+/// two under it, the way an app's About page introduces itself. Not
+/// clickable; it carries no id.
+#[derive(Clone, Debug)]
+pub struct Hero {
+    pub image: Option<HeroImage>,
+    pub title: String,
+    pub subtitle: String,
+    pub detail: Option<String>,
+}
+
+/// Premultiplied 32-bit BGRA pixels, `width` x `height`, drawn scaled
+/// into the hero's picture square.
+#[derive(Clone, Copy, Debug)]
+pub struct HeroImage {
+    pub pixels: &'static [u8],
+    pub width: u32,
+    pub height: u32,
 }

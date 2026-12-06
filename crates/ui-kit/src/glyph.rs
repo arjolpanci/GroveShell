@@ -20,6 +20,12 @@ pub const WARNING: &str = "\u{E7BA}";
 pub const ERROR: &str = "\u{EA39}";
 pub const SETTINGS: &str = "\u{E713}";
 pub const SEARCH: &str = "\u{E721}";
+pub const SYNC: &str = "\u{E895}";
+pub const DOWNLOAD: &str = "\u{E896}";
+pub const CODE: &str = "\u{E943}";
+pub const BUG: &str = "\u{EBE8}";
+pub const FOLDER: &str = "\u{E838}";
+pub const DOCUMENT: &str = "\u{E8A5}";
 
 /// Every constant above, for the test that validates them.
 #[cfg(test)]
@@ -42,6 +48,12 @@ const ALL: &[(&str, &str)] = &[
     ("ERROR", ERROR),
     ("SETTINGS", SETTINGS),
     ("SEARCH", SEARCH),
+    ("SYNC", SYNC),
+    ("DOWNLOAD", DOWNLOAD),
+    ("CODE", CODE),
+    ("BUG", BUG),
+    ("FOLDER", FOLDER),
+    ("DOCUMENT", DOCUMENT),
 ];
 
 #[cfg(test)]

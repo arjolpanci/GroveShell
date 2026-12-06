@@ -30,6 +30,11 @@ const ROW_HEIGHT_SINGLE: i32 = 52;
 const ROW_HEIGHT_DOUBLE: i32 = 60;
 /// The caption line above a card.
 const CAPTION_HEIGHT: i32 = 32;
+/// A card's hero block: a 64px picture with 24px of air above and below.
+const HERO_HEIGHT: i32 = 112;
+/// The hero's picture square, and the gap between it and the text.
+pub(crate) const HERO_IMAGE: i32 = 64;
+pub(crate) const HERO_IMAGE_GAP: i32 = 20;
 /// Gap between one card and the next inside a page.
 const CARD_GAP: i32 = 4;
 /// Extra gap before a card that introduces a new captioned group.
@@ -77,6 +82,9 @@ pub struct RowRects {
 #[derive(Clone, Debug)]
 pub struct PageLayout {
     pub cards: Vec<(RECT, Vec<RowRects>)>,
+    /// Each card's hero block, parallel to `cards`; `None` for a card
+    /// without one.
+    pub heroes: Vec<Option<RECT>>,
     /// Height of everything laid out, measured from `content.top`. The
     /// scroll range is this minus the viewport height.
     pub content_height: i32,
@@ -116,6 +124,7 @@ pub fn layout_page(cards: &[Card], content: RECT, dpi: u32) -> PageLayout {
 
     let mut y = content.top + scaled(PAGE_PAD_Y, dpi);
     let mut laid_out = Vec::with_capacity(cards.len());
+    let mut heroes = Vec::with_capacity(cards.len());
 
     for (index, card) in cards.iter().enumerate() {
         if index > 0 {
@@ -126,6 +135,11 @@ pub fn layout_page(cards: &[Card], content: RECT, dpi: u32) -> PageLayout {
         }
 
         let card_top = y;
+        heroes.push(card.hero.as_ref().map(|_| {
+            let hero = RECT { left, top: y, right, bottom: y + scaled(HERO_HEIGHT, dpi) };
+            y = hero.bottom;
+            hero
+        }));
         let mut row_rects = Vec::with_capacity(card.rows.len());
         for row in &card.rows {
             let height = row_height(row, dpi);
@@ -171,7 +185,7 @@ pub fn layout_page(cards: &[Card], content: RECT, dpi: u32) -> PageLayout {
     }
 
     let content_height = (y + scaled(PAGE_PAD_Y, dpi)) - content.top;
-    PageLayout { cards: laid_out, content_height }
+    PageLayout { cards: laid_out, heroes, content_height }
 }
 
 /// How a slider's value is written next to its track.
@@ -231,7 +245,7 @@ mod tests {
 
     #[test]
     fn rows_stack_in_order_without_overlapping() {
-        let cards = vec![Card { caption: None, rows: vec![row(1, None), row(2, None), row(3, None)] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, None), row(2, None), row(3, None)] }];
         let layout = layout_page(&cards, content(), 96);
         let rects = &layout.cards[0].1;
         for pair in rects.windows(2) {
@@ -246,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_two_line_row_is_taller_than_a_one_line_row() {
-        let cards = vec![Card { caption: None, rows: vec![row(1, None), row(2, Some("A description"))] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, None), row(2, Some("A description"))] }];
         let layout = layout_page(&cards, content(), 96);
         let rects = &layout.cards[0].1;
         let one_line = rects[0].row.bottom - rects[0].row.top;
@@ -256,7 +270,7 @@ mod tests {
 
     #[test]
     fn every_part_of_a_row_stays_inside_it() {
-        let cards = vec![Card { caption: None, rows: vec![row(1, Some("desc"))] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, Some("desc"))] }];
         let layout = layout_page(&cards, content(), 96);
         let r = &layout.cards[0].1[0];
         for part in [r.glyph, r.text, r.control] {
@@ -269,6 +283,7 @@ mod tests {
     fn text_never_runs_under_the_control() {
         let cards = vec![Card {
             caption: None,
+            hero: None,
             rows: vec![row(
                 1,
                 Some("a very long description that would happily run the whole width of the row if nothing stopped it"),
@@ -283,7 +298,7 @@ mod tests {
     #[test]
     fn a_narrow_content_area_still_produces_a_sane_row() {
         let narrow = RECT { left: 0, top: 0, right: MIN_CONTENT_WIDTH, bottom: 600 };
-        let cards = vec![Card { caption: None, rows: vec![row(1, Some("desc"))] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, Some("desc"))] }];
         let layout = layout_page(&cards, narrow, 96);
         let r = &layout.cards[0].1[0];
         assert!(r.text.right <= r.control.left, "text and control collided at the minimum width");
@@ -295,7 +310,7 @@ mod tests {
     fn the_column_never_touches_the_edges_of_the_content_area() {
         // Windows 11 Settings always leaves air between the card and the
         // window edge; a card flush against the frame reads as broken.
-        let cards = vec![Card { caption: None, rows: vec![row(1, None)] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, None)] }];
         for width in [MIN_CONTENT_WIDTH, 700, 900, 1200] {
             let area = RECT { left: 0, top: 0, right: width, bottom: 600 };
             let card = layout_page(&cards, area, 96).cards[0].0;
@@ -307,7 +322,7 @@ mod tests {
     #[test]
     fn the_content_column_stops_growing_on_a_very_wide_window() {
         let wide = RECT { left: 0, top: 0, right: 4000, bottom: 600 };
-        let cards = vec![Card { caption: None, rows: vec![row(1, None)] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, None)] }];
         let layout = layout_page(&cards, wide, 96);
         let card = layout.cards[0].0;
         assert!(card.right - card.left <= MAX_CONTENT_WIDTH);
@@ -321,7 +336,7 @@ mod tests {
         // alone, with the value label reserved beyond its right edge.
         let slider = Row::new(1, "Height")
             .with_control(Control::Slider { value: 24.0, min: 24.0, max: 48.0, unit: "px" });
-        let cards = vec![Card { caption: None, rows: vec![slider] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![slider] }];
         let layout = layout_page(&cards, content(), 96);
         let r = &layout.cards[0].1[0];
         let label_room = r.row.right - r.control.right;
@@ -333,7 +348,7 @@ mod tests {
 
     #[test]
     fn layout_scales_with_dpi() {
-        let cards = vec![Card { caption: None, rows: vec![row(1, None)] }];
+        let cards = vec![Card { caption: None, hero: None, rows: vec![row(1, None)] }];
         let at96 = layout_page(&cards, content(), 96);
         let at192 = layout_page(&cards, content(), 192);
         let h96 = at96.cards[0].1[0].row.bottom - at96.cards[0].1[0].row.top;
@@ -342,10 +357,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hero_sits_above_its_cards_rows() {
+        let hero = super::super::Hero { image: None, title: "App".into(), subtitle: "Version 1".into(), detail: None };
+        let cards = vec![Card::with_hero(hero, vec![row(1, None)]), Card::new(vec![row(2, None)])];
+        let layout = layout_page(&cards, content(), 96);
+        let h = layout.heroes[0].expect("the first card has a hero");
+        assert_eq!(h.top, layout.cards[0].0.top, "the hero opens the card");
+        assert!(h.bottom <= layout.cards[0].1[0].row.top, "and the rows start below it");
+        assert!(layout.heroes[1].is_none());
+    }
+
+    #[test]
     fn content_height_covers_every_card() {
         let cards = vec![
-            Card { caption: Some("One".into()), rows: vec![row(1, None), row(2, None)] },
-            Card { caption: Some("Two".into()), rows: vec![row(3, None)] },
+            Card { caption: Some("One".into()), hero: None, rows: vec![row(1, None), row(2, None)] },
+            Card { caption: Some("Two".into()), hero: None, rows: vec![row(3, None)] },
         ];
         let layout = layout_page(&cards, content(), 96);
         let last = layout.cards.last().unwrap().0;

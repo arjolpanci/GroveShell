@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::nav::{nav_hit_test, nav_layout, next_nav, NAV_ITEMS, NAV_WIDTH};
+use super::pages::about::AboutPage;
 use super::pages::accessibility::AccessibilityPage;
 use super::pages::dock::DockPage;
 use super::pages::home::HomePage;
@@ -89,6 +90,7 @@ thread_local! {
     static INPUT_PAGE: RefCell<InputPage> = RefCell::new(InputPage::new());
     static ACCESSIBILITY_PAGE: RefCell<AccessibilityPage> = RefCell::new(AccessibilityPage::new());
     static SEARCH_PAGE: RefCell<SearchPage> = RefCell::new(SearchPage::new());
+    static ABOUT_PAGE: RefCell<AboutPage> = RefCell::new(AboutPage::new());
 }
 
 /// Default size, in logical pixels: wide enough for the rail plus a full
@@ -112,6 +114,7 @@ fn cards_for(index: usize) -> Vec<Card> {
         4 => INPUT_PAGE.with(|p| p.borrow().cards()),
         5 => ACCESSIBILITY_PAGE.with(|p| p.borrow().cards()),
         6 => SEARCH_PAGE.with(|p| p.borrow().cards()),
+        7 => ABOUT_PAGE.with(|p| p.borrow().cards()),
         _ => Vec::new(),
     }
 }
@@ -125,6 +128,7 @@ fn activate(index: usize, id: u32) {
         4 => INPUT_PAGE.with(|p| p.borrow_mut().on_activate(id)),
         5 => ACCESSIBILITY_PAGE.with(|p| p.borrow_mut().on_activate(id)),
         6 => SEARCH_PAGE.with(|p| p.borrow_mut().on_activate(id)),
+        7 => ABOUT_PAGE.with(|p| p.borrow_mut().on_activate(id)),
         _ => {}
     }
 }
@@ -138,6 +142,7 @@ fn set_value(index: usize, id: u32, value: f32) {
         4 => INPUT_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
         5 => ACCESSIBILITY_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
         6 => SEARCH_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
+        7 => ABOUT_PAGE.with(|p| p.borrow_mut().on_value(id, value)),
         _ => {}
     }
 }
@@ -174,6 +179,17 @@ pub(crate) fn open_settings_window_at(page: Option<usize>) {
         // SAFETY: a live window owned by this thread.
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+/// Repaints the settings window, if it is open: something a page shows
+/// changed outside of any input to it (an update check finishing).
+pub(crate) fn invalidate() {
+    if let Some(hwnd) = STATE.with(|s| s.borrow().as_ref().map(|st| st.hwnd)) {
+        // SAFETY: a live window owned by this thread.
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
         }
     }
 }
