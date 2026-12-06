@@ -92,8 +92,7 @@ use overview::{
 };
 use quick_settings::{
     hide_quick_settings, on_quick_settings_mouse_down, on_quick_settings_mouse_move,
-    on_quick_settings_mouse_up, paint_quick_settings, QS_HEIGHT, QS_SHADOW_MARGIN,
-    QS_WIDTH,
+    on_quick_settings_mouse_up, paint_quick_settings, QS_MAX_HEIGHT, QS_WIDTH,
 };
 use state::{
     role_of, scaled, AppState, BarWindow, Role, ANIM_TIMER_ID, BAR_CORNER_RADIUS, BAR_HEIGHT,
@@ -495,22 +494,16 @@ pub fn main() -> Result<()> {
         // backend the paint path picks already encodes it.
 
         // Quick Settings flyout, right-aligned under the primary bar's
-        // right label. Unlike the bar itself, `QS_WIDTH`/`QS_HEIGHT` are
-        // 96-DPI values that `quick_settings.rs`'s own paint/hit-test
-        // code (`qs_layout`) already scales internally — the window
-        // itself has to be created at that same scaled size, or the
-        // content it lays out overflows a window physically too small
-        // to hold it on any monitor above 100% scaling. The window is
-        // also bigger than the visible card by `QS_SHADOW_MARGIN` on
-        // every side (room for the drop shadow) and layered with a
-        // color-key so that margin — and the card's rounded corners —
-        // are actually transparent; see the module docs on `paint_quick_settings`.
-        let qs_margin = scaled(QS_SHADOW_MARGIN, primary_dpi);
-        let qs_width = scaled(QS_WIDTH, primary_dpi) + qs_margin * 2;
-        let qs_height = scaled(QS_HEIGHT, primary_dpi) + qs_margin * 2;
+        // right label. `QS_WIDTH`/`QS_MAX_HEIGHT` are 96-DPI values that
+        // `qs_layout` scales internally, so the window is created at that
+        // same scaled size. It is created at the tallest any page can be,
+        // and so is its surface; `quick_settings` then sizes the window
+        // to the current page, and the window bounds clip the rest.
+        let qs_width = scaled(QS_WIDTH, primary_dpi);
+        let qs_height = scaled(QS_MAX_HEIGHT, primary_dpi);
         let qs_card_target_right = primary_bar_rect.right - scaled(QS_LABEL_MARGIN, primary_dpi);
-        let qs_x = (qs_card_target_right + qs_margin - qs_width)
-            .clamp(primary_bar_rect.left - qs_margin, (primary_bar_rect.right - qs_width).max(primary_bar_rect.left - qs_margin));
+        let qs_x = (qs_card_target_right - qs_width)
+            .clamp(primary_bar_rect.left, (primary_bar_rect.right - qs_width).max(primary_bar_rect.left));
         // Deliberately NOT layered: `WS_EX_LAYERED` blocks the Windows 11
         // backdrop material. The color-key shaping and alpha fade it used
         // to carry are replaced by DWM-drawn round corners and the

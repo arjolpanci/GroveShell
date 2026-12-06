@@ -11,7 +11,7 @@ use windows::Win32::Foundation::RECT;
 use super::state::scaled;
 
 /// Panel width at 96 DPI.
-pub(crate) const QS_WIDTH: i32 = 380;
+pub(crate) const QS_WIDTH: i32 = 420;
 /// The tallest the panel can ever be at 96 DPI: the Wi-Fi page with a
 /// full network list. The window and its surface are created this tall;
 /// the window's visible height follows the current page.
