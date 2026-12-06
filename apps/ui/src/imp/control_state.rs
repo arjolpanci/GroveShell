@@ -1,5 +1,5 @@
 //! Slow radio operations run on one worker; painting only reads snapshots.
-use super::{radios, theme, wifi};
+use super::{brightness, radios, theme, wifi};
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -13,6 +13,7 @@ pub(crate) enum Action {
     Scan,
     Connect(String),
     Disconnect,
+    Brightness(u8),
 }
 
 #[derive(Clone, Default)]
@@ -24,6 +25,8 @@ pub(crate) struct Snapshot {
     pub message: String,
     pub networks: Vec<wifi::Network>,
     pub network_error: Option<u32>,
+    /// The panel's brightness; `None` when no display can be dimmed.
+    pub brightness: Option<u8>,
 }
 
 struct Worker {
@@ -56,6 +59,7 @@ impl Worker {
                     Action::Scan => wifi::scan(),
                     Action::Connect(profile) => network_result = Some(wifi::connect_saved(profile)),
                     Action::Disconnect => network_result = Some(wifi::disconnect()),
+                    Action::Brightness(percent) => brightness::set(*percent),
                 }
                 let networks = wifi::available_networks();
                 let mut snapshot = Snapshot {
@@ -66,6 +70,7 @@ impl Worker {
                     message: String::new(),
                     network_error: networks.as_ref().err().copied(),
                     networks: networks.unwrap_or_default(),
+                    brightness: brightness::current(),
                 };
                 let failed = match action {
                     Action::Wifi(on) => snapshot.wifi != Some(on),
@@ -141,20 +146,27 @@ pub(crate) fn set_test_snapshot(snapshot: Snapshot) {
     WORKER.with(|w| w.borrow_mut().snapshot = snapshot);
 }
 
-pub(crate) fn request(action: Action) {
+/// Queues `action` on the worker; `false` when it was dropped because
+/// the worker is already busy enough.
+pub(crate) fn request(action: Action) -> bool {
     WORKER.with(|w| {
         let mut w = w.borrow_mut();
         let refresh = matches!(action, Action::Refresh);
+        // A slider drag sends a stream of these; announcing each one would
+        // flash a message row in and out under the pointer.
+        let quiet = refresh || matches!(action, Action::Brightness(_));
         if (refresh && w.pending > 0) || w.pending >= 3 {
-            return;
+            return false;
         }
         if w.tx.send(action).is_ok() {
             w.pending += 1;
-            if !refresh {
+            if !quiet {
                 w.snapshot.message = "Applying change…".into();
             }
+            return true;
         }
-    });
+        false
+    })
 }
 
 pub(crate) fn poll() -> bool {

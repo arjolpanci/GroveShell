@@ -56,11 +56,78 @@ struct Interaction {
     /// The window's height easing between two pages (or as a page grows
     /// or shrinks), once the open animation has finished.
     tween: Option<HeightTween>,
+    /// The slider the pointer is dragging, if any.
+    drag: Option<Target>,
 }
 thread_local! {
     static INTERACTION: RefCell<Interaction> = RefCell::new(Interaction {
         page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), network_offset: 0, tween: None,
+        drag: None,
     });
+    static BRIGHTNESS: std::cell::Cell<BrightnessSend> = const { std::cell::Cell::new(BrightnessSend { in_flight: None, wanted: None, last_sent: None }) };
+}
+
+/// Brightness changes are slow (a WMI call each) and a drag produces
+/// dozens a second, so at most one is in flight; whatever the pointer
+/// wanted most recently goes next.
+#[derive(Clone, Copy)]
+struct BrightnessSend {
+    in_flight: Option<u8>,
+    wanted: Option<u8>,
+    last_sent: Option<u8>,
+}
+
+/// The value to send now, if any: the latest wanted one, once nothing is
+/// in flight and it differs from what was last sent.
+fn next_send(in_flight: Option<u8>, wanted: Option<u8>, last_sent: Option<u8>) -> Option<u8> {
+    if in_flight.is_some() || wanted == last_sent {
+        return None;
+    }
+    wanted
+}
+
+fn pump_brightness() {
+    let mut b = BRIGHTNESS.with(|c| c.get());
+    if let Some(value) = next_send(b.in_flight, b.wanted, b.last_sent) {
+        if control_state::request(Action::Brightness(value)) {
+            b.in_flight = Some(value);
+            b.last_sent = Some(value);
+        }
+    }
+    BRIGHTNESS.with(|c| c.set(b));
+}
+
+fn want_brightness(percent: u8) {
+    BRIGHTNESS.with(|c| {
+        let mut b = c.get();
+        b.wanted = Some(percent.min(100));
+        c.set(b);
+    });
+    pump_brightness();
+}
+
+/// The worker answered; whatever was in flight has landed (or failed,
+/// in which case the next snapshot shows the real value).
+fn brightness_landed() {
+    BRIGHTNESS.with(|c| {
+        let mut b = c.get();
+        b.in_flight = None;
+        c.set(b);
+    });
+    pump_brightness();
+}
+
+/// What the brightness slider shows: the value under the pointer while a
+/// drag is still being applied, otherwise what Windows reports.
+fn shown_brightness(snapshot: &control_state::Snapshot) -> u8 {
+    let b = BRIGHTNESS.with(|c| c.get());
+    let dragging = INTERACTION.with(|i| i.borrow().drag == Some(Target::Brightness));
+    if dragging || b.in_flight.is_some() {
+        if let Some(w) = b.wanted {
+            return w;
+        }
+    }
+    snapshot.brightness.unwrap_or(0)
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +194,7 @@ const QS_LOCK_GLYPH: &str = "\u{E72E}";
 const SETTINGS_GLYPH: &str = "\u{E713}";
 const LOCK_GLYPH: &str = "\u{E72E}";
 const POWER_GLYPH: &str = "\u{E7E8}";
+const BRIGHTNESS_GLYPH: &str = "\u{E706}";
 
 /// `None` when there's no battery to report (desktop on AC). `bool` is
 /// "charging," from `SYSTEM_POWER_STATUS::BatteryFlag`'s charging bit.
@@ -234,7 +302,7 @@ fn page_for(toggle: Toggle) -> Page {
 /// What `page` has to make room for right now.
 fn presence(page: Page, s: &control_state::Snapshot) -> Presence {
     Presence {
-        brightness: false,
+        brightness: s.brightness.is_some(),
         media: false,
         // The Wi-Fi page shows messages in its own summary line.
         message: page != Page::Wifi && !s.message.is_empty(),
@@ -406,6 +474,13 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
         c.glyph(centered(more, s(12)), super::glyph::CHEVRON_RIGHT);
     }
 
+    if let Some(r) = rect_of(l, Target::Brightness) {
+        // The sun sits where the speaker sits on the row below.
+        let icon = RECT { left: l.card.left + s(16), right: l.card.left + s(16) + s(36), ..r };
+        c.set_text_color(text);
+        c.glyph(centered(icon, s(18)), BRIGHTNESS_GLYPH);
+        draw_slider(c, dpi, r, shown_brightness(snapshot) as u32);
+    }
     if let Some(r) = rect_of(l, Target::Mute) {
         let muted_now = get_mute().unwrap_or(false);
         c.icon_colored(centered(r, s(QS_ICON_SIZE)), volume_icon(muted_now, get_volume_percent().unwrap_or(0)), text);
@@ -643,7 +718,7 @@ fn open_windows(hwnd: HWND, uri: &str) {
 fn is_wired(target: Target) -> bool {
     !matches!(
         target,
-        Target::Brightness | Target::MediaOpen | Target::MediaPrev | Target::MediaPlayPause | Target::MediaNext
+        Target::MediaOpen | Target::MediaPrev | Target::MediaPlayPause | Target::MediaNext
     )
 }
 
@@ -656,13 +731,14 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
         Target::Back => change_page(hwnd, Page::Home),
         Target::Toggle(toggle) => {
             let s = control_state::snapshot();
-            match (toggle, toggle_state(toggle, &s)) {
-                (_, None) => {}
-                (Toggle::Wifi, Some(on)) => control_state::request(Action::Wifi(!on)),
-                (Toggle::Bluetooth, Some(on)) => control_state::request(Action::Bluetooth(!on)),
-                (Toggle::Theme, Some(_)) => control_state::request(Action::Theme),
-                (Toggle::Airplane, Some(on)) => control_state::request(Action::Airplane(!on)),
-            }
+            let action = match (toggle, toggle_state(toggle, &s)) {
+                (_, None) => return,
+                (Toggle::Wifi, Some(on)) => Action::Wifi(!on),
+                (Toggle::Bluetooth, Some(on)) => Action::Bluetooth(!on),
+                (Toggle::Theme, Some(_)) => Action::Theme,
+                (Toggle::Airplane, Some(on)) => Action::Airplane(!on),
+            };
+            control_state::request(action);
         }
         Target::ToggleMore(toggle) => change_page(hwnd, page_for(toggle)),
         Target::Mute => toggle_mute(),
@@ -698,7 +774,9 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
                 }
             }
         }
-        Target::WifiRefresh => control_state::request(Action::Scan),
+        Target::WifiRefresh => {
+            control_state::request(Action::Scan);
+        }
         Target::WifiAll => open_windows(hwnd, "ms-availablenetworks:"),
         Target::WifiSaved => open_windows(hwnd, "ms-settings:network-wifisettings"),
         Target::Brightness | Target::MediaOpen | Target::MediaPrev | Target::MediaPlayPause | Target::MediaNext => {}
@@ -752,14 +830,20 @@ pub(crate) fn on_key(hwnd: HWND, key: u32) -> bool {
                 activate(hwnd, page, target);
             }
         }
-        37 | 39 | 36 | 35 if focus == Some(Target::Volume) => {
-            let value = get_volume_percent().unwrap_or(0) as i32;
-            set_volume_percent(match key {
-                36 => 0,
-                35 => 100,
-                37 => (value - 2).max(0) as u32,
-                _ => (value + 2).min(100) as u32,
-            });
+        37 | 39 | 36 | 35 if matches!(focus, Some(Target::Volume | Target::Brightness)) => {
+            let step = |value: i32| -> u32 {
+                match key {
+                    36 => 0,
+                    35 => 100,
+                    37 => (value - 2).max(0) as u32,
+                    _ => (value + 2).min(100) as u32,
+                }
+            };
+            if focus == Some(Target::Volume) {
+                set_volume_percent(step(get_volume_percent().unwrap_or(0) as i32));
+            } else {
+                want_brightness(step(shown_brightness(&control_state::snapshot()) as i32) as u8);
+            }
         }
         27 | 8 if page != Page::Home => change_page(hwnd, Page::Home),
         _ => return false,
@@ -929,6 +1013,9 @@ pub(crate) fn mouse_leave(hwnd: HWND) {
 
 pub(crate) fn tick(hwnd: HWND) {
     let changed = control_state::poll();
+    if changed {
+        brightness_landed();
+    }
     let progress = INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         if !i.motion.is_animating() {
@@ -1006,17 +1093,13 @@ pub(crate) fn on_quick_settings_mouse_down(hwnd: HWND, x: i32, y: i32) {
         return;
     };
     INTERACTION.with(|i| i.borrow_mut().focus = Some(target));
-    if target == Target::Volume {
-        STATE.with(|s| {
-            if let Some(state) = s.borrow_mut().as_mut() {
-                state.qs_volume_dragging = true;
-            }
-        });
+    if matches!(target, Target::Volume | Target::Brightness) {
+        INTERACTION.with(|i| i.borrow_mut().drag = Some(target));
         unsafe {
             SetCapture(hwnd);
         }
-        if let Some(row) = rect_of(&l, Target::Volume) {
-            apply_volume_drag(row, dpi, x);
+        if let Some(row) = rect_of(&l, target) {
+            apply_slider_drag(target, row, dpi, x);
         }
     } else {
         activate(hwnd, page, target);
@@ -1050,12 +1133,11 @@ pub(crate) fn on_quick_settings_mouse_move(hwnd: HWND, x: i32, y: i32) {
         };
         let _ = TrackMouseEvent(&mut tracking);
     }
-    let dragging = STATE.with(|s| s.borrow().as_ref().map(|st| st.qs_volume_dragging)).unwrap_or(false);
-    if !dragging {
+    let Some(slider) = INTERACTION.with(|i| i.borrow().drag) else {
         return;
-    }
-    if let Some(row) = rect_of(&l, Target::Volume) {
-        apply_volume_drag(row, dpi, x);
+    };
+    if let Some(row) = rect_of(&l, slider) {
+        apply_slider_drag(slider, row, dpi, x);
     }
     // SAFETY: `hwnd` is a valid, process-lifetime window.
     unsafe {
@@ -1064,11 +1146,7 @@ pub(crate) fn on_quick_settings_mouse_move(hwnd: HWND, x: i32, y: i32) {
 }
 
 pub(crate) fn on_quick_settings_mouse_up() {
-    STATE.with(|s| {
-        if let Some(state) = s.borrow_mut().as_mut() {
-            state.qs_volume_dragging = false;
-        }
-    });
+    INTERACTION.with(|i| i.borrow_mut().drag = None);
     unsafe {
         let _ = ReleaseCapture();
     }
@@ -1082,8 +1160,13 @@ fn slider_percent(row: RECT, dpi: u32, x: i32) -> u32 {
     ((x - left) as f64 / width as f64 * 100.0).round().clamp(0.0, 100.0) as u32
 }
 
-fn apply_volume_drag(row: RECT, dpi: u32, x: i32) {
-    set_volume_percent(slider_percent(row, dpi, x));
+fn apply_slider_drag(slider: Target, row: RECT, dpi: u32, x: i32) {
+    let percent = slider_percent(row, dpi, x);
+    if slider == Target::Brightness {
+        want_brightness(percent as u8);
+    } else {
+        set_volume_percent(percent);
+    }
 }
 
 /// Mirrors [`hide_calendar`] for the Quick Settings flyout.
@@ -1095,7 +1178,6 @@ pub(crate) fn hide_quick_settings(restore_focus: bool) {
             return None;
         }
         state.quick_settings_open = false;
-        state.qs_volume_dragging = false;
         Some((state.quick_settings_hwnd, state.previous_foreground))
     });
     let Some((hwnd, previous)) = result else {
@@ -1106,6 +1188,7 @@ pub(crate) fn hide_quick_settings(restore_focus: bool) {
         let _ = ReleaseCapture();
         let animating = INTERACTION.with(|i| {
             let mut i = i.borrow_mut();
+            i.drag = None;
             i.motion.close();
             i.motion.is_animating()
         });
@@ -1181,6 +1264,7 @@ mod tests {
             bluetooth: Some(false),
             airplane: Some(false),
             light: Some(false),
+            brightness: Some(80),
             networks: (0..7)
                 .map(|index| super::super::wifi::Network {
                     name: ["Home network", "Cafe & bakery", "Guest Wi-Fi", "Office", "Studio", "Workshop", "Other network"][index]
@@ -1284,6 +1368,29 @@ mod tests {
             assert_ne!(wifi, scaled(QS_MAX_HEIGHT, dpi));
             assert_ne!(wifi, next_target_height(dpi, Page::Home, &snap));
         }
+    }
+
+    #[test]
+    fn a_fast_drag_ends_on_the_last_value() {
+        // Nothing in flight: the first value goes straight out.
+        assert_eq!(next_send(None, Some(10), None), Some(10));
+        // 20, 30, 40 arrive while 10 is still being applied: hold them.
+        assert_eq!(next_send(Some(10), Some(40), Some(10)), None);
+        // 10 lands: only the latest wanted value is sent, not 20 or 30.
+        assert_eq!(next_send(None, Some(40), Some(10)), Some(40));
+        // 40 lands and nothing newer is wanted: done.
+        assert_eq!(next_send(None, Some(40), Some(40)), None);
+        assert_eq!(next_send(None, None, None), None);
+    }
+
+    #[test]
+    fn brightness_row_appears_only_when_supported() {
+        let mut snap = example_snapshot();
+        snap.brightness = None;
+        assert!(!presence(Page::Home, &snap).brightness);
+        snap.brightness = Some(50);
+        assert!(presence(Page::Home, &snap).brightness);
+        assert!(rect_of(&layout(96, Page::Home, presence(Page::Home, &snap)), Target::Brightness).is_some());
     }
 
     #[test]

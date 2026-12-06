@@ -6,6 +6,7 @@ mod app_icons;
 mod app_identity;
 mod bar;
 mod bar_gpu;
+mod brightness;
 mod calendar;
 mod close_button;
 /// The design tokens live in the shared kit now (`apps/settings` draws
@@ -609,7 +610,6 @@ pub fn main() -> Result<()> {
                 window_registry: WindowRegistry::new(),
                 window_rects: std::collections::HashMap::new(),
                 hovered_bar_region: None,
-                qs_volume_dragging: false,
                 docks: Vec::new(),
             });
         });

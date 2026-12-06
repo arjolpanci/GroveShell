@@ -95,7 +95,6 @@ pub(crate) struct AppState {
     /// and the hand cursor (`WM_SETCURSOR` in `mod.rs`), so a user can
     /// actually tell something's clickable before clicking it.
     pub(crate) hovered_bar_region: Option<(HWND, super::bar::BarRegion)>,
-    pub(crate) qs_volume_dragging: bool,
     /// The persistent floating desktop docks — one per monitor, present
     /// only when `dock_mode` is `"always"` or `"autohide"` (see
     /// `desktop_dock`). Empty in the default `"overview"` mode.
