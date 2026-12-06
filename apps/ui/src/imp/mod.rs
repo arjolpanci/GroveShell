@@ -32,6 +32,7 @@ mod overview_layout;
 mod overview_gpu;
 mod pending_launch;
 mod quick_settings;
+mod qs_layout;
 mod control_state;
 mod radios;
 mod search;
