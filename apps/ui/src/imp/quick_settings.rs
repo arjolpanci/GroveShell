@@ -195,6 +195,11 @@ const SETTINGS_GLYPH: &str = "\u{E713}";
 const LOCK_GLYPH: &str = "\u{E72E}";
 const POWER_GLYPH: &str = "\u{E7E8}";
 const BRIGHTNESS_GLYPH: &str = "\u{E706}";
+const MUSIC_GLYPH: &str = "\u{E8D6}";
+const PREV_GLYPH: &str = "\u{E892}";
+const PLAY_GLYPH: &str = "\u{E768}";
+const PAUSE_GLYPH: &str = "\u{E769}";
+const NEXT_GLYPH: &str = "\u{E893}";
 
 /// `None` when there's no battery to report (desktop on AC). `bool` is
 /// "charging," from `SYSTEM_POWER_STATUS::BatteryFlag`'s charging bit.
@@ -303,7 +308,7 @@ fn page_for(toggle: Toggle) -> Page {
 fn presence(page: Page, s: &control_state::Snapshot) -> Presence {
     Presence {
         brightness: s.brightness.is_some(),
-        media: false,
+        media: super::media::snapshot().is_some(),
         // The Wi-Fi page shows messages in its own summary line.
         message: page != Page::Wifi && !s.message.is_empty(),
         summary: page == Page::Wifi && !wifi_summary(s).is_empty(),
@@ -494,6 +499,10 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
         c.glyph(centered(r, s(12)), super::glyph::CHEVRON_RIGHT);
     }
 
+    if let (Some(card), Some(info)) = (l.media, super::media::snapshot()) {
+        paint_media(c, dpi, l, card, &info);
+    }
+
     if let Some(d) = l.divider {
         c.fill_rect(d, COLORREF(super::design::color::stroke()));
     }
@@ -518,6 +527,59 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
             c.fill_round_rect(r, (r.bottom - r.top) / 2, COLORREF(super::design::color::surface_overlay()));
             c.set_text_color(text);
             c.glyph(centered(r, s(16)), glyph);
+        }
+    }
+}
+
+/// "Artist · App", or just the app when the track has no artist.
+fn media_subtitle(info: &super::media::MediaInfo) -> String {
+    if info.artist.is_empty() {
+        info.app.clone()
+    } else {
+        format!("{} · {}", info.artist, info.app)
+    }
+}
+
+fn paint_media(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, card: RECT, info: &super::media::MediaInfo) {
+    let s = |v: i32| scaled(v, dpi);
+    let text = COLORREF(super::design::color::text());
+    let muted = COLORREF(super::design::color::text_muted());
+    c.fill_round_rect(card, s(8), COLORREF(super::design::color::surface_overlay()));
+
+    let Some(open) = rect_of(l, Target::MediaOpen) else { return };
+    let mid = (open.top + open.bottom) / 2;
+    let art_size = s(44);
+    let art = RECT { left: open.left + s(10), top: mid - art_size / 2, right: open.left + s(10) + art_size, bottom: mid - art_size / 2 + art_size };
+    c.fill_round_rect(art, s(6), COLORREF(super::design::color::accent()));
+    c.set_text_color(COLORREF(super::design::color::accent_text()));
+    c.glyph(centered(art, s(20)), MUSIC_GLYPH);
+
+    let text_left = art.right + s(12);
+    let text_right = open.right - s(4);
+    c.set_text_color(text);
+    c.text(
+        RECT { left: text_left, top: mid - s(20), right: text_right, bottom: mid },
+        if info.title.is_empty() { "Playing" } else { &info.title },
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    c.set_font_size(super::design::typography::BODY_PX - 2);
+    c.set_text_color(muted);
+    c.text(
+        RECT { left: text_left, top: mid, right: text_right, bottom: mid + s(20) },
+        &media_subtitle(info),
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    c.set_font_size(super::design::typography::BODY_PX * 7 / 6);
+
+    let play = if info.playing { PAUSE_GLYPH } else { PLAY_GLYPH };
+    for (target, glyph, enabled, size) in [
+        (Target::MediaPrev, PREV_GLYPH, info.can_prev, 14),
+        (Target::MediaPlayPause, play, true, 18),
+        (Target::MediaNext, NEXT_GLYPH, info.can_next, 14),
+    ] {
+        if let Some(r) = rect_of(l, target) {
+            c.set_text_color(if enabled { text } else { muted });
+            c.glyph(centered(r, s(size)), glyph);
         }
     }
 }
@@ -671,7 +733,15 @@ fn paint_details(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snap
 fn target_radius(target: Target, r: RECT, dpi: u32) -> i32 {
     let short = (r.bottom - r.top).min(r.right - r.left);
     match target {
-        Target::Toggle(_) | Target::ToggleMore(_) | Target::Settings | Target::Lock | Target::Power | Target::Mute => short / 2,
+        Target::Toggle(_)
+        | Target::ToggleMore(_)
+        | Target::Settings
+        | Target::Lock
+        | Target::Power
+        | Target::Mute
+        | Target::MediaPrev
+        | Target::MediaPlayPause
+        | Target::MediaNext => short / 2,
         _ => scaled(4, dpi),
     }
 }
@@ -710,16 +780,6 @@ fn open_windows(hwnd: HWND, uri: &str) {
             }
         }
     }
-}
-
-/// Whether `target` does something when activated. Mirrors [`activate`];
-/// the volume slider acts through its drag instead.
-#[cfg(test)]
-fn is_wired(target: Target) -> bool {
-    !matches!(
-        target,
-        Target::MediaOpen | Target::MediaPrev | Target::MediaPlayPause | Target::MediaNext
-    )
 }
 
 fn primary_bar_hwnd() -> Option<HWND> {
@@ -779,7 +839,23 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
         }
         Target::WifiAll => open_windows(hwnd, "ms-availablenetworks:"),
         Target::WifiSaved => open_windows(hwnd, "ms-settings:network-wifisettings"),
-        Target::Brightness | Target::MediaOpen | Target::MediaPrev | Target::MediaPlayPause | Target::MediaNext => {}
+        Target::Brightness => {}
+        Target::MediaPrev | Target::MediaPlayPause | Target::MediaNext => {
+            let info = super::media::snapshot().unwrap_or_default();
+            let command = match target {
+                Target::MediaPrev if info.can_prev => super::media::MediaCommand::Prev,
+                Target::MediaNext if info.can_next => super::media::MediaCommand::Next,
+                Target::MediaPlayPause => super::media::MediaCommand::PlayPause,
+                _ => return,
+            };
+            super::media::request(command);
+        }
+        Target::MediaOpen => {
+            let Some(info) = super::media::snapshot() else { return };
+            if !info.aumid.is_empty() {
+                open_windows(hwnd, &format!("shell:AppsFolder\\{}", info.aumid));
+            }
+        }
     }
 }
 
@@ -1016,6 +1092,8 @@ pub(crate) fn tick(hwnd: HWND) {
     if changed {
         brightness_landed();
     }
+    // A track starting or a player closing adds or removes the media card.
+    let changed = super::media::poll() | changed;
     let progress = INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         if !i.motion.is_animating() {
@@ -1190,6 +1268,7 @@ pub(crate) fn hide_quick_settings(restore_focus: bool) {
             let mut i = i.borrow_mut();
             i.drag = None;
             i.motion.close();
+            super::media::set_active(false);
             i.motion.is_animating()
         });
         if animating {
@@ -1230,6 +1309,7 @@ pub(crate) fn toggle_quick_settings() {
     });
 
     control_state::request(Action::Refresh);
+    super::media::set_active(true);
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         i.page = Page::Home;
@@ -1311,16 +1391,6 @@ mod tests {
     }
 
     #[test]
-    fn every_home_target_has_an_action() {
-        let snap = example_snapshot();
-        for dpi in [96, 144, 192] {
-            for (t, _) in layout(dpi, Page::Home, presence(Page::Home, &snap)).targets {
-                assert!(is_wired(t), "{t:?} does nothing");
-            }
-        }
-    }
-
-    #[test]
     fn a_slider_drag_lands_where_the_thumb_is_drawn() {
         for dpi in [96, 144, 192] {
             let row = RECT { left: 100, top: 0, right: 300, bottom: 36 };
@@ -1393,6 +1463,48 @@ mod tests {
         assert!(rect_of(&layout(96, Page::Home, presence(Page::Home, &snap)), Target::Brightness).is_some());
     }
 
+    fn track() -> super::super::media::MediaInfo {
+        super::super::media::MediaInfo {
+            title: "A song with a really quite remarkably long title".into(),
+            artist: "Artist".into(),
+            app: "Spotify".into(),
+            playing: true,
+            can_prev: true,
+            can_next: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn media_card_follows_the_session() {
+        let snap = example_snapshot();
+        for dpi in [96, 144] {
+            super::super::media::set_test_snapshot(Some(track()));
+            let with = layout(dpi, Page::Home, presence(Page::Home, &snap));
+            assert!(rect_of(&with, Target::MediaOpen).is_some());
+            super::super::media::set_test_snapshot(None);
+            let without = layout(dpi, Page::Home, presence(Page::Home, &snap));
+            assert!(rect_of(&without, Target::MediaOpen).is_none());
+            assert_eq!(without.height + scaled(12, dpi) + scaled(64, dpi), with.height);
+        }
+    }
+
+    #[test]
+    fn media_subtitle_skips_a_missing_artist() {
+        let mut info = track();
+        assert_eq!(media_subtitle(&info), "Artist · Spotify");
+        info.artist.clear();
+        assert_eq!(media_subtitle(&info), "Spotify");
+    }
+
+    #[test]
+    fn long_titles_stay_inside_the_card() {
+        super::super::media::set_test_snapshot(Some(track()));
+        let l = layout(96, Page::Home, presence(Page::Home, &example_snapshot()));
+        assert!(rect_of(&l, Target::MediaOpen).unwrap().right <= rect_of(&l, Target::MediaPrev).unwrap().left);
+        super::super::media::set_test_snapshot(None);
+    }
+
     #[test]
     fn scrolling_stops_at_the_last_window() {
         assert_eq!(scrolled_offset(0, 100, 12), 12 - MAX_NETWORK_ROWS);
@@ -1440,6 +1552,7 @@ mod tests {
     fn render_control_center_previews() {
         use windows::Win32::Graphics::{Gdi::*, GdiPlus::*};
         control_state::set_test_snapshot(example_snapshot());
+        super::super::media::set_test_snapshot(Some(track()));
         // SAFETY: this fixture owns its memory DC and bitmap, keeps the
         // selected bitmap alive through rendering/copying, then deselects it.
         unsafe {
