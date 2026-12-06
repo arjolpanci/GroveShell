@@ -10,9 +10,9 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, ScreenToClient,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, EndPaint, InvalidateRect,
     FillRect, GetDC, GetStockObject, HBITMAP, HDC, ReleaseDC, RoundRect,
     SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
@@ -26,7 +26,7 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, FindWindowW, GetClassLongPtrW, GetClientRect, GetForegroundWindow,
+    DrawIconEx, FindWindowW, GetClassLongPtrW, GetClientRect, GetCursorPos, GetForegroundWindow,
     KillTimer, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     ShowWindow, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL, LWA_ALPHA,
     SPI_GETDESKWALLPAPER,
@@ -1930,6 +1930,23 @@ pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
         let OverviewMode::Live { thumbs, .. } = &ov.mode else {
             return None;
         };
+        // Previews only hover once the overview has settled open. While it
+        // eases in or out (or a gesture holds it part-way) the previews are
+        // in flight, but the ring and close button are placed at their
+        // resting rects, so they landed in the wrong place. Worse, a hover
+        // picked up during the close animation outlived the overview: the
+        // overview stays `Live` until it reaches 0.0, nothing cleared the
+        // hover after that, and hiding the overview leaves its owned close
+        // button showing, clickable over the desktop.
+        let settled = !ov.adjustment.is_transitioning()
+            && !ov.adjustment.gesture_in_progress()
+            && (1.0 - ov.adjustment.value()).abs() <= f64::EPSILON;
+        if !settled {
+            if ov.hover_thumb.is_some() {
+                ov.clear_thumb_hover();
+            }
+            return None;
+        }
 
         // The wave follows the pointer anywhere over the dash, risen
         // icons included, and lies flat while an icon is being dragged so
@@ -3598,6 +3615,9 @@ pub(crate) fn on_animation_tick(monitor: &str) {
         let completion = if live && !fade_running && !gesture && !waiting_to_reveal {
             if progress <= f64::EPSILON {
                 ov.mode = OverviewMode::Closed;
+                // Hiding the overview does not hide the close button it
+                // owns, so the hover goes explicitly, ring and button both.
+                ov.clear_thumb_hover();
                 Some(Completion::Closed { focus_after: ov.close_after.take() })
             } else if (1.0 - progress).abs() <= f64::EPSILON {
                 Some(Completion::Opened)
@@ -3789,6 +3809,17 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                     unsafe {
                         let _ = SetFocus(overview_hwnd);
                     }
+                }
+                // Hover is ignored until the overview settles, so a pointer
+                // already resting on a preview gets its ring and close
+                // button now rather than on its next move.
+                let mut cursor = POINT::default();
+                // SAFETY: plain queries against our own window.
+                let at_cursor = unsafe {
+                    GetCursorPos(&mut cursor).is_ok() && ScreenToClient(overview_hwnd, &mut cursor).as_bool()
+                };
+                if at_cursor {
+                    on_overview_hover(monitor, cursor.x, cursor.y);
                 }
             }
             Completion::Closed { focus_after } => {
