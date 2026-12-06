@@ -251,6 +251,35 @@ pub fn remove_indexer() -> Result<()> {
     service.delete().map_err(|e| format!("could not remove the service: {e}"))
 }
 
+/// Before the installer replaces the files: GroveShell stopped, and the
+/// file search service (if installed) stopped so its exe is not locked.
+pub fn prepare_update() -> Result<()> {
+    crate::quit::quit();
+    let manager = manager()?;
+    match manager.open_service(SERVICE_NAME, service_access()) {
+        Ok(service) => stop_service(&service),
+        Err(_) => Ok(()),
+    }
+}
+
+/// After the installer has replaced the files: the file search service,
+/// if installed, started again on the new exe.
+pub fn finish_update() -> Result<()> {
+    let manager = manager()?;
+    let Ok(service) = manager.open_service(SERVICE_NAME, service_access()) else { return Ok(()) };
+    service.start::<&str>(&[]).map_err(|e| format!("could not start the service: {e}"))
+}
+
+/// Before the installer removes the files: GroveShell stopped, the file
+/// search service removed, and the startup entry dropped if it starts
+/// this copy. The uninstaller deletes the folder itself.
+pub fn pre_uninstall() -> Result<()> {
+    crate::quit::quit();
+    remove_indexer()?;
+    remove_run_entry_into(&install_dir()?);
+    Ok(())
+}
+
 /// Stops and removes the service and the install folder. Files still in
 /// use are deleted at the next restart.
 pub fn uninstall() -> Result<()> {

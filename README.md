@@ -13,6 +13,19 @@ build.
 
 ![The Activities overview](media/activities-overview.png)
 
+## Install
+
+Download `GroveShell-Setup-<version>.exe` from the
+[latest release](https://github.com/arjolpanci/GroveShell/releases/latest)
+and run it. It installs GroveShell into Program Files, adds it to the Start
+menu, and can start it when you sign in. You need Windows 11 x64 and
+administrator rights. The installer isn't code-signed yet, so SmartScreen may
+stop it the first time: choose More info, then Run anyway.
+
+GroveShell checks for a new release about once a day and offers it under
+Settings > About, where you can also check by hand. Installing an update
+restarts GroveShell. Uninstall it from Settings > Apps like any other app.
+
 ## Activities and workspaces
 
 Tap the Windows key to open Activities. It shows a live preview of each
@@ -83,7 +96,7 @@ dock, the overview, input, and accessibility. The dock can appear only in the
 overview, stay on the desktop, or auto-hide. Changes apply while GroveShell
 runs. The Home page shows whether the shell's processes are running and has a
 Quit button that stops the shell and restores the Windows taskbar and Start
-menu.
+menu. About shows the version, checks for updates, and links to the project.
 
 GroveShell follows the Windows accent color and supports high contrast,
 reduced motion, and per-monitor DPI scaling. Compatibility rules can exclude

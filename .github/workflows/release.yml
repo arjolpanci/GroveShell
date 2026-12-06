@@ -1,0 +1,146 @@
+# Publishes a GitHub release from a release branch.
+#
+# Push a branch named release/MAJOR.MINOR.PATCH (or with a pre-release
+# suffix, release/1.2.0-beta.1) and this builds GroveShell at that version,
+# makes the installer, and publishes it as release vMAJOR.MINOR.PATCH with
+# the installer and its SHA-256 attached. Settings' update check reads the
+# latest release, so publishing is also what offers the update to users.
+# A pre-release suffix publishes a GitHub pre-release, which the update
+# check skips.
+#
+# A version is released once: pushing again to a branch whose tag exists
+# fails, so the installer users already downloaded never changes under the
+# same version. Fixes go out from the next branch (release/1.2.1).
+#
+# Code signing switches on by itself once these repository secrets exist:
+#   WINDOWS_CERTIFICATE           the .pfx, base64-encoded
+#   WINDOWS_CERTIFICATE_PASSWORD  its password
+
+name: Release
+
+on:
+  push:
+    branches: ['release/**']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      BRANCH: ${{ github.ref_name }}
+      CERT: ${{ secrets.WINDOWS_CERTIFICATE }}
+      CERT_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version from the branch name
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:BRANCH -notmatch '^release/(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+            throw "Branch '$env:BRANCH' is not named release/MAJOR.MINOR.PATCH[-prerelease]."
+          }
+          $version = $env:BRANCH.Substring('release/'.Length)
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "numeric=$($Matches[1]).$($Matches[2]).$($Matches[3])" >> $env:GITHUB_OUTPUT
+          "prerelease=$(if ($Matches[4]) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing GroveShell $version"
+
+      - name: Refuse a version that is already released
+        shell: pwsh
+        run: |
+          $tag = "v${{ steps.version.outputs.version }}"
+          if (git ls-remote --tags origin "refs/tags/$tag") {
+            throw "$tag is already released. Put further changes on a new branch, such as release/<next version>."
+          }
+
+      - name: Stamp the version into the workspace
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $toml = Get-Content Cargo.toml -Raw
+          $stamped = $toml -replace '(?ms)(^\[workspace\.package\].*?^version\s*=\s*)"[^"]*"', "`${1}`"$version`""
+          if ($stamped -eq $toml -and $toml -notmatch "version = `"$version`"") { throw 'Could not find [workspace.package] version in Cargo.toml.' }
+          Set-Content Cargo.toml $stamped -NoNewline
+          Select-String -Path Cargo.toml -Pattern '^version'
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Build
+        run: cargo build --workspace --release
+
+      - name: Sign the executables
+        if: env.CERT != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\cert.pfx", [Convert]::FromBase64String($env:CERT))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /f "$env:RUNNER_TEMP\cert.pfx" /p $env:CERT_PASSWORD target\release\groveshell-*.exe
+          if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          powershell -NoProfile -File installer\make-assets.ps1 -Profile release
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+            "/DAppVersion=${{ steps.version.outputs.version }}" `
+            "/DAppVersionNumeric=${{ steps.version.outputs.numeric }}" `
+            installer\groveshell.iss
+          if ($LASTEXITCODE -ne 0) { throw 'the installer did not build' }
+
+      - name: Sign the installer
+        if: env.CERT != ''
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /f "$env:RUNNER_TEMP\cert.pfx" /p $env:CERT_PASSWORD target\installer\*.exe
+          if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $setup = Get-Item "target\installer\GroveShell-Setup-${{ steps.version.outputs.version }}.exe"
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          Set-Content "$($setup.FullName).sha256" "$hash  $($setup.Name)" -NoNewline -Encoding ascii
+          Write-Host "$hash  $($setup.Name)"
+
+      - name: Publish the release
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $setup = "target\installer\GroveShell-Setup-$version.exe"
+          $notes = @"
+          Download **GroveShell-Setup-$version.exe** below and run it. GroveShell already installed? It offers this update under Settings > About.
+
+          $(if (-not $env:CERT) { "The installer isn't code-signed yet, so Windows SmartScreen may stop it the first time: choose **More info**, then **Run anyway**." })
+          "@
+          $flags = @()
+          if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { $flags += '--prerelease' }
+          gh release create "v$version" $setup "$setup.sha256" `
+            --target $env:GITHUB_SHA `
+            --title "GroveShell $version" `
+            --notes $notes `
+            --generate-notes @flags

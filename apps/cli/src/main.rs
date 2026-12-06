@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod install;
+#[cfg(windows)]
+mod quit;
 
 #[cfg(windows)]
 mod imp {
@@ -36,8 +38,6 @@ mod imp {
         /// Prints a JSON snapshot of windows + monitors to stdout, honoring
         /// the configured privacy redaction of window titles.
         DumpState,
-        /// Collects config, logs, and a state dump into a timestamped
-        /// diagnostics bundle for attaching to a bug report.
         /// Installs GroveShell into Program Files with its file search
         /// service (run elevated).
         Install {
@@ -61,6 +61,20 @@ mod imp {
         RemoveIndexer,
         /// Removes the file search service and the install folder (run elevated).
         Uninstall,
+        /// Stops every GroveShell process, the way Settings' Quit does,
+        /// and gives the taskbar back.
+        Quit,
+        /// For the installer, before it replaces the files: quits
+        /// GroveShell and stops the file search service (run elevated).
+        PrepareUpdate,
+        /// For the installer, after it replaced the files: starts the
+        /// file search service again if it is installed (run elevated).
+        FinishUpdate,
+        /// For the uninstaller: quits GroveShell, removes the file search
+        /// service and the startup entry (run elevated).
+        PreUninstall,
+        /// Collects config, logs, and a state dump into a timestamped
+        /// diagnostics bundle for attaching to a bug report.
         Diagnostics {
             /// Directory to write the bundle into (a timestamped subfolder
             /// is created inside it). Defaults to `<data_dir>/diagnostics`.
@@ -86,6 +100,13 @@ mod imp {
             Command::RestartIndexer => elevated("restart-indexer", crate::install::restart_indexer),
             Command::RemoveIndexer => elevated("remove-indexer", crate::install::remove_indexer),
             Command::Uninstall => elevated("uninstall", crate::install::uninstall),
+            Command::Quit => {
+                crate::quit::quit();
+                Ok(())
+            }
+            Command::PrepareUpdate => elevated("prepare-update", crate::install::prepare_update),
+            Command::FinishUpdate => elevated("finish-update", crate::install::finish_update),
+            Command::PreUninstall => elevated("pre-uninstall", crate::install::pre_uninstall),
         }
     }
 
