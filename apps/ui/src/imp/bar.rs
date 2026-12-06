@@ -55,8 +55,26 @@ pub(super) fn centered_square(rect: RECT, size: i32) -> RECT {
     RECT { left: cx - half, top: cy - half, right: cx - half + size, bottom: cy - half + size }
 }
 
-fn scaled(v: i32, dpi: u32) -> i32 {
+pub(super) fn scaled(v: i32, dpi: u32) -> i32 {
     super::state::scaled((v as f64 * super::state::bar_content_scale()).round() as i32, dpi)
+}
+
+/// The bar's height in physical pixels, read off the window itself.
+///
+/// Everything in the bar is centred on half of this, so it has to be the
+/// height the window really is, not one computed again from the config:
+/// a computed one drifts from the real window whenever the two are
+/// derived differently (the GPU painter once used plain DPI scaling and
+/// laid a 32px bar out as 24px, leaving every item high).
+pub(super) fn bar_height(hwnd: HWND, dpi: u32) -> i32 {
+    let mut client = RECT::default();
+    // SAFETY: plain query; `client` is written only on success.
+    let ok = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client) }.is_ok();
+    if ok && client.bottom > 0 {
+        client.bottom
+    } else {
+        scaled(super::state::BAR_HEIGHT, dpi)
+    }
 }
 
 /// 96-DPI layout of the status pill (Wi-Fi/volume/battery glyphs) that
@@ -132,7 +150,7 @@ pub(crate) fn on_tray_context(hwnd: HWND, x: i32) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let mut client = RECT::default();
     unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client); }
-    let h = scaled(super::state::BAR_HEIGHT, dpi);
+    let h = bar_height(hwnd, dpi);
     if let Some(BarRegion::TrayIcon(index)) = region_at(x, dpi, client.right, h, true, 0) { super::tray_icons::invoke(index, true); }
 }
 
@@ -340,7 +358,7 @@ fn region_under_cursor() -> Option<BarRegion> {
     })?;
     // SAFETY: `hwnd` came from the live bar list a moment ago.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let bar_h = scaled(super::state::BAR_HEIGHT, dpi);
+    let bar_h = bar_height(hwnd, dpi);
     let workspace_count = STATE
         .with(|s| {
             s.borrow()
@@ -433,7 +451,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
         let hdc = buffer;
 
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let bar_h = scaled(super::state::BAR_HEIGHT, dpi);
+        let bar_h = bar_height(hwnd, dpi);
         let bar_width = STATE
             .with(|s| {
                 s.borrow().as_ref().and_then(|st| {
@@ -632,7 +650,7 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
     let Some(bar_width) = bar_width else {
         return;
     };
-    let bar_h = scaled(super::state::BAR_HEIGHT, dpi);
+    let bar_h = bar_height(hwnd, dpi);
     let workspace_count = STATE
         .with(|s| s.borrow().as_ref().and_then(|st| st.workspaces.get(monitor)).map(|t| t.workspace_ids().len()))
         .unwrap_or(0);
@@ -769,7 +787,7 @@ pub(crate) fn on_bar_hover(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
     let Some(bar_width) = bar_width else {
         return;
     };
-    let bar_h = scaled(super::state::BAR_HEIGHT, dpi);
+    let bar_h = bar_height(hwnd, dpi);
     let workspace_count = STATE
         .with(|s| s.borrow().as_ref().and_then(|st| st.workspaces.get(monitor)).map(|t| t.workspace_ids().len()))
         .unwrap_or(0);

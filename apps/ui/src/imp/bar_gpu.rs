@@ -18,8 +18,12 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
+// The bar's own `scaled`, not `state::scaled`: the layout helpers below
+// size everything by DPI *and* the configured bar height, and this
+// painter has to agree with them or its items drift off-centre in a bar
+// taller than the default.
 use super::bar::{
-    centered_square, qs_pill_layout, session_button_rect, settings_button_rect, tray_chevron_rect,
+    centered_square, qs_pill_layout, scaled, session_button_rect, settings_button_rect, tray_chevron_rect,
     tray_icon_rect, BarRegion, ACTIVITIES_LABEL_WIDTH, ACTIVITIES_LABEL_X, BAR_HOVER_ALPHA,
     CLOCK_LABEL_WIDTH, QS_ICON_SIZE, QS_PILL_RADIUS, SESSION_GLYPH, SETTINGS_GLYPH,
     TRAY_CHEVRON_GLYPH, WS_DOTS_X, WS_DOT_RADIUS, WS_DOT_SLOT_WIDTH,
@@ -27,7 +31,7 @@ use super::bar::{
 use super::calendar::clock_text;
 use super::icons::{battery_icon, fluent_glyph, volume_icon, Icon};
 use super::quick_settings::{battery_status, get_mute, get_volume_percent};
-use super::state::{scaled, STATE};
+use super::state::STATE;
 use super::util::blend_toward_white;
 
 fn to_d2d(r: RECT) -> D2D_RECT_F {
@@ -67,7 +71,7 @@ struct BarSnapshot {
 pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
     // SAFETY: plain query on a live, process-lifetime window.
     let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-    let bar_h = scaled(super::state::BAR_HEIGHT, dpi);
+    let bar_h = super::bar::bar_height(hwnd, dpi);
 
     let snapshot = STATE.with(|s| {
         let state = s.borrow();
@@ -124,7 +128,9 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
         super::gpu::clear_transparent(ctx);
 
         let text = super::design::color::text();
-        let body = scaled(super::design::typography::BODY_PX, dpi) as f32;
+        // Text stays at the shell's body size whatever the bar height, as
+        // the GDI painter's `bar_font` does; only layout grows with it.
+        let body = super::state::scaled(super::design::typography::BODY_PX, dpi) as f32;
         let face = super::design::typography::resolved_ui_face();
         let icon_face = super::design::typography::ICON_FACE;
 
