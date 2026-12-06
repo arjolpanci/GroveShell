@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, ShowWindow, SW_HIDE, SW_SHOW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
-    SystemParametersInfoW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 use super::monitors::MonitorInfo;
@@ -122,16 +122,27 @@ pub(crate) fn set_taskbar_windows_visible(visible: bool) {
 
 /// Sets one monitor's work area (the rect maximized windows fill).
 /// `SPI_SETWORKAREA` applies to whichever monitor contains the rect.
-pub(crate) fn set_work_area(rect: RECT) {
+/// `announce` broadcasts the change to every window, which takes the
+/// better part of a second, so a batch announces only its last one.
+fn set_work_area(rect: RECT, announce: bool) {
     let mut rect = rect;
+    let flags = if announce { SPIF_SENDCHANGE } else { SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0) };
     // SAFETY: `rect` is a live local for the duration of the call.
     unsafe {
         let _ = SystemParametersInfoW(
             SPI_SETWORKAREA,
             0,
             Some(&mut rect as *mut RECT as *mut c_void),
-            SPIF_SENDCHANGE,
+            flags,
         );
+    }
+}
+
+/// Sets every rect in `areas`, announcing the change once at the end.
+fn set_work_areas(areas: impl ExactSizeIterator<Item = RECT>) {
+    let last = areas.len().saturating_sub(1);
+    for (index, rect) in areas.enumerate() {
+        set_work_area(rect, index == last);
     }
 }
 
@@ -143,19 +154,15 @@ pub(crate) fn claim_work_areas(monitors: &[MonitorInfo]) {
     // stale constant here reserved the wrong amount of space the moment
     // the user changed the Top Bar settings page's height slider.
     let bar_height = super::state::bar_height_config();
-    for monitor in monitors {
-        set_work_area(RECT {
-            left: monitor.rect.left,
-            top: monitor.rect.top + scaled(bar_height, monitor.dpi),
-            right: monitor.rect.right,
-            bottom: monitor.rect.bottom,
-        });
-    }
+    set_work_areas(monitors.iter().map(|monitor| RECT {
+        left: monitor.rect.left,
+        top: monitor.rect.top + scaled(bar_height, monitor.dpi),
+        right: monitor.rect.right,
+        bottom: monitor.rect.bottom,
+    }));
 }
 
 pub(crate) fn restore_work_areas() {
     let areas = ORIGINAL_WORK_AREAS.with(|w| w.borrow().clone());
-    for rect in areas {
-        set_work_area(rect);
-    }
+    set_work_areas(areas.into_iter());
 }

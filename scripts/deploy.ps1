@@ -38,7 +38,9 @@ function Stop-GroveShell {
         return $true
     }
     [GroveDeploy]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-    $deadline = (Get-Date).AddSeconds(3)
+    # The UI gives the taskbar back within about a second, then restores
+    # the touchpad gestures, which has taken over two seconds on its own.
+    $deadline = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $deadline -and (Get-Process -Name 'groveshell-ui' -ErrorAction SilentlyContinue)) {
         Start-Sleep -Milliseconds 100
     }
@@ -47,6 +49,13 @@ function Stop-GroveShell {
     if ($remaining) {
         $remaining | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
+        # A killed UI leaves the taskbar auto-hiding; the cli replays what
+        # it recorded. Whichever copy exists will do.
+        if ($remaining.Name -contains 'groveshell-ui') {
+            $restorer = @((Join-Path $installDir 'groveshell-cli.exe'), (Join-Path $release 'groveshell-cli.exe')) |
+                Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($restorer) { & $restorer restore-taskbar | Out-Null }
+        }
     }
 }
 

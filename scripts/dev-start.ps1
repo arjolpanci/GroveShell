@@ -39,6 +39,19 @@ public class GroveNative {
 }
 "@
 
+# How long groveshell-ui gets to exit after WM_CLOSE before it is killed.
+# It gives the taskbar back within about a second, then restores the
+# touchpad gestures, which has taken over two seconds on its own; a 3s
+# limit used to kill it before the taskbar step and left auto-hide on.
+$uiExitGraceSeconds = 10
+
+# A killed groveshell-ui leaves the taskbar auto-hiding and the touchpad
+# swipes off; the cli replays the records it saved before changing them.
+# A no-op when nothing is recorded.
+function Restore-Desktop {
+    if (Test-Path $cliExe) { & $cliExe restore-taskbar | Out-Null }
+}
+
 # Stop any groveshell-* processes left over from a previous run before
 # building. groveshell-ui is closed via WM_CLOSE first so it restores the
 # Windows taskbar/work areas (a force kill would leave the taskbar hidden);
@@ -64,7 +77,7 @@ function Stop-ExistingGroveShell {
         [GroveNative]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
     }
     if ($ui) {
-        $deadline = (Get-Date).AddSeconds(3)
+        $deadline = (Get-Date).AddSeconds($uiExitGraceSeconds)
         while ((Get-Date) -lt $deadline -and (Get-Process -Name 'groveshell-ui' -ErrorAction SilentlyContinue)) {
             Start-Sleep -Milliseconds 100
         }
@@ -74,6 +87,7 @@ function Stop-ExistingGroveShell {
         Write-Host "Stopping $($remaining.Count) leftover GroveShell process(es) before build..."
         $remaining | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
+        if ($remaining.Name -contains 'groveshell-ui') { Restore-Desktop }
     }
 }
 
@@ -119,13 +133,15 @@ function Stop-UiGracefully {
     [GroveNative]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
     if ($script:uiBarFound) {
         # give it a moment to unpark windows and restore the taskbar
-        $deadline = (Get-Date).AddSeconds(3)
+        $deadline = (Get-Date).AddSeconds($uiExitGraceSeconds)
         while ((Get-Date) -lt $deadline -and (Test-Alive $script:uiProc)) {
             Start-Sleep -Milliseconds 100
         }
     }
     if (Test-Alive $script:uiProc) {
         Stop-Process -Id $script:uiProc.Id -Force -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+        Restore-Desktop
         return $false
     }
     return $true

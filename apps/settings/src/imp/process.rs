@@ -199,10 +199,19 @@ fn spawn_hidden(exe_name: &str) -> Option<Child> {
     }
 }
 
+/// How long the UI gets to exit on its own. It gives the desktop back
+/// first (about a second, measured) and then restores the touchpad
+/// gestures, which broadcasts to every window and has taken over two
+/// seconds; the old three-second limit killed it partway through and
+/// left the taskbar auto-hiding.
+const UI_EXIT_GRACE: Duration = Duration::from_secs(10);
+
 /// Posts `WM_CLOSE` to the `GroveShellBar`-classed window (triggering
 /// `ui`'s own taskbar-restore `WM_DESTROY` logic), then, if this process
-/// tracks `ui` as a `Child`, waits up to 3 seconds for graceful exit before
-/// force-killing it.
+/// tracks `ui` as a `Child`, waits up to `UI_EXIT_GRACE` for graceful exit
+/// before force-killing it. A UI that had to be killed, or is still going,
+/// has its records replayed here, as the watchdog would (it is stopped
+/// first).
 ///
 /// The window is found by class name alone rather than by `ui_child`'s pid:
 /// `ui_child` is `None` whenever this `ManagedProcesses` instance adopted an
@@ -225,7 +234,7 @@ fn stop_ui_gracefully(ui_child: Option<Child>) {
         }
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + UI_EXIT_GRACE;
     let Some(mut child) = ui_child else {
         // Not ours to wait on by handle, but the host must not be told
         // to go until the UI has finished putting the taskbar back.
@@ -233,6 +242,9 @@ fn stop_ui_gracefully(ui_child: Option<Child>) {
             && groveshell_common::processes::find("groveshell-ui.exe").is_some()
         {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if groveshell_common::processes::find("groveshell-ui.exe").is_some() {
+            give_desktop_back();
         }
         return;
     };
@@ -245,6 +257,19 @@ fn stop_ui_gracefully(ui_child: Option<Child>) {
     }
     let _ = child.kill();
     let _ = child.wait();
+    give_desktop_back();
+}
+
+/// Replays what the UI recorded before changing the user's settings: the
+/// taskbar's auto-hide and hidden windows, and Windows' touchpad swipes.
+/// Each is a no-op when the UI already put it back.
+fn give_desktop_back() {
+    if let Some(state) = groveshell_common::taskbar_state::restore() {
+        tracing::warn!(state, "the UI did not exit in time; taskbar restored from its record");
+    }
+    if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
+        tracing::warn!(?settings, "the UI did not exit in time; touchpad gestures restored from their record");
+    }
 }
 
 /// Sends the shutdown message over `pipe_name` regardless of whether this

@@ -1660,14 +1660,20 @@ unsafe extern "system" fn wndproc(
                 tooltips::destroy(hwnd);
                 unregister_appbar(hwnd);
                 if is_primary {
+                    // Whatever stops the shell gives it a few seconds to
+                    // exit and then kills it, so what the user would be
+                    // stuck with goes first: the taskbar (auto-hide off
+                    // again), their windows, and the work areas. The
+                    // touchpad restore below broadcasts a settings change
+                    // to every window and has measured past two seconds
+                    // on its own; ahead of the taskbar, it pushed the
+                    // taskbar past the kill and left auto-hide on.
+                    // The hooks come off first (they cost nothing), so
+                    // unparking below isn't followed as window moves.
+                    let started = std::time::Instant::now();
                     uninstall_win_event_hooks();
                     uninstall_move_size_hooks();
-                    apply_touchpad_gestures(hwnd, false);
-                    tray_icons::shutdown();
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_WS_PREV);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_WS_NEXT);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_PREV);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_NEXT);
+                    set_windows_taskbar_visible(true);
                     // Without a workspace manager running, "parked
                     // off-screen" just means "stranded off-screen" —
                     // bring every tracked window back before going
@@ -1683,8 +1689,15 @@ unsafe extern "system" fn wndproc(
                     for tracked_hwnd in tracked {
                         unpark_window(HWND(tracked_hwnd as *mut c_void));
                     }
-                    set_windows_taskbar_visible(true);
                     restore_work_areas();
+                    tracing::info!(ms = started.elapsed().as_millis() as u64, "shutdown: desktop given back");
+
+                    tray_icons::shutdown();
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_WS_PREV);
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_WS_NEXT);
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_PREV);
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_NEXT);
+                    apply_touchpad_gestures(hwnd, false);
                     PostQuitMessage(0);
                 }
             }
