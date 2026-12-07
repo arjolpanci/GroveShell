@@ -64,6 +64,33 @@ pub(crate) fn unparked_rect(rect: windows::Win32::Foundation::RECT) -> windows::
     }
 }
 
+thread_local! {
+    /// Minimized windows `park_window` hid. Every other tracked window
+    /// that is hidden was hidden by its own app; see [`keeps_assignment`].
+    static HIDDEN_BY_PARK: RefCell<std::collections::HashSet<isize>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// Whether a tracked window stays on its workspace. A window its app
+/// hid is gone as far as the user is concerned, even though it still
+/// exists: Discord, Steam and most chat apps "close" to the tray this
+/// way. Kept, it sat in the overview as a grey preview that clicking
+/// could not bring up and its close button could not remove, and its
+/// dash icon focused that hidden window instead of launching the app.
+/// If the app shows it again it comes back as a new window.
+pub(crate) fn keeps_assignment(alive: bool, visible: bool, hidden_by_park: bool) -> bool {
+    alive && (visible || hidden_by_park)
+}
+
+fn still_on_a_workspace(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let alive = groveshell_window_model::is_alive(hwnd);
+    // SAFETY: a plain query; a stale handle reports false.
+    let visible = alive && unsafe { IsWindowVisible(HWND(hwnd as *mut c_void)).as_bool() };
+    let hidden_by_park = HIDDEN_BY_PARK.with(|h| h.borrow().contains(&hwnd));
+    keeps_assignment(alive, visible, hidden_by_park)
+}
+
 /// Moves `hwnd` to its parked (off-screen) position. Skips minimized
 /// windows — their on-screen rect is a `-32000` placeholder whose
 /// restore position Windows manages separately, and they have no live
@@ -76,6 +103,7 @@ pub(crate) fn park_window(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            HIDDEN_BY_PARK.with(|h| h.borrow_mut().insert(hwnd.0 as isize));
             return;
         }
         let mut rect = windows::Win32::Foundation::RECT::default();
@@ -112,17 +140,24 @@ pub(crate) fn park_window(hwnd: HWND) {
 /// material again.
 pub(crate) fn unpark_window(hwnd: HWND) {
     drop_window_snapshot(hwnd.0 as isize);
+    // Only what parking hid is shown again. A window its app hid stays
+    // hidden: showing it would bring back a window the user closed.
+    let hidden_by_park = HIDDEN_BY_PARK.with(|h| h.borrow_mut().remove(&(hwnd.0 as isize)));
     // SAFETY: same as `park_window`.
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            if hidden_by_park {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+            }
             return;
         }
         let mut rect = windows::Win32::Foundation::RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() || rect.top < WORKSPACE_PARK_DY / 2 {
-            // Not parked — e.g. it was minimized (and hidden) at park
-            // time; make sure it's shown either way.
-            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            // Not parked: it was minimized and hidden at park time, and
+            // has been restored since.
+            if hidden_by_park {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+            }
             return;
         }
         let _ = SetWindowPos(
@@ -557,12 +592,13 @@ pub(crate) fn sync_workspaces() -> Vec<groveshell_window_model::WindowRecord> {
             }
             for name in state.workspaces.device_names().map(str::to_string).collect::<Vec<_>>() {
                 if let Some(tracker) = state.workspaces.get_mut(&name) {
-                    tracker.prune(groveshell_window_model::is_alive);
+                    tracker.prune(still_on_a_workspace);
                 }
             }
             state.window_registry.prune(groveshell_window_model::is_alive);
             state.window_rects.retain(|&hwnd, _| groveshell_window_model::is_alive(hwnd));
             let tracked = state.workspaces.all_tracked_windows();
+            HIDDEN_BY_PARK.with(|h| h.borrow_mut().retain(|hwnd| tracked.contains(hwnd)));
             retain_window_snapshots(&tracked);
         }
     });
@@ -585,6 +621,18 @@ fn shift_rect(rect: groveshell_window_model::Rect, dx: i32, dy: i32) -> groveshe
 mod tests {
     use super::shift_rect;
     use groveshell_window_model::Rect;
+
+    #[test]
+    fn a_window_its_app_hid_leaves_its_workspace() {
+        assert!(!super::keeps_assignment(true, false, false));
+    }
+
+    #[test]
+    fn a_minimized_window_parked_out_of_sight_keeps_its_workspace() {
+        assert!(super::keeps_assignment(true, false, true));
+        assert!(super::keeps_assignment(true, true, false));
+        assert!(!super::keeps_assignment(false, false, true));
+    }
 
     #[test]
     fn shift_rect_moves_every_corner_by_the_same_delta() {
