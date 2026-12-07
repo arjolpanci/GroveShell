@@ -27,6 +27,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -40,8 +41,17 @@ thread_local! {
     /// destination window -> `(source window, live registration)`, in
     /// the order they were registered. DWM stacks thumbnails in that
     /// order, later ones on top, and offers no way to restack them.
-    static REGISTRY: RefCell<HashMap<isize, Vec<(isize, isize)>>> =
+    static REGISTRY: RefCell<HashMap<isize, Registrations>> =
         RefCell::new(HashMap::new());
+}
+
+#[derive(Default)]
+struct Registrations {
+    /// `(source window, registration)`, bottom first.
+    live: Vec<(isize, isize)>,
+    /// Registrations replaced to restack them, still drawing under their
+    /// replacements until the instant given; see [`RESTACK_OVERLAP`].
+    retiring: Vec<(isize, isize, Instant)>,
 }
 
 /// Whether `source` can show a live preview right now.
@@ -91,15 +101,26 @@ mod tests {
     }
 }
 
-/// Whether the previews already registered are stacked the way `wanted`
-/// asks, bottom first. Sources in only one of the two lists do not
-/// count: one that is gone is about to be dropped, and a new one is
-/// registered last, which puts it on top.
-pub(crate) fn same_stacking(registered: &[isize], wanted: &[isize]) -> bool {
-    let kept: Vec<isize> = registered.iter().copied().filter(|r| wanted.contains(r)).collect();
-    let asked: Vec<isize> = wanted.iter().copied().filter(|w| registered.contains(w)).collect();
-    kept == asked
+/// How many of the registered previews, bottom first, can stay as they
+/// are when `wanted` is asked for. Sources in `registered` that `wanted`
+/// no longer has do not count: they are about to be dropped. Everything
+/// in `wanted` past the returned length has to be registered (again) in
+/// order, because DWM only ever puts a new registration on top.
+pub(crate) fn kept_prefix(registered: &[isize], wanted: &[isize]) -> usize {
+    registered
+        .iter()
+        .filter(|r| wanted.contains(r))
+        .zip(wanted)
+        .take_while(|(r, w)| r == w)
+        .count()
 }
+
+/// How long a registration that was replaced to restack it stays alive
+/// underneath its replacement. DWM takes a frame or two to start drawing
+/// a new registration; dropping the old one at once showed the preview
+/// blank for those frames, which is what a window brought to the front
+/// during the close used to do.
+const RESTACK_OVERLAP: Duration = Duration::from_millis(100);
 
 /// Points `dest`'s live previews at exactly `items`, registering what is
 /// new, moving what already existed, and dropping what is gone.
@@ -112,31 +133,44 @@ pub(crate) fn same_stacking(registered: &[isize], wanted: &[isize]) -> bool {
 /// Called every frame the overview paints, so it is written to do nothing
 /// but a cheap property update in the common case — registration only
 /// happens the first time a given source appears, or when the stacking
-/// asked for no longer matches.
+/// asked for no longer matches. Then only the previews from the first
+/// misplaced one upward are registered again, and each old registration
+/// keeps drawing underneath its new one for [`RESTACK_OVERLAP`].
 pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
+    let now = Instant::now();
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
-        let entries = registry.entry(dest.0 as isize).or_default();
+        let slot = registry.entry(dest.0 as isize).or_default();
         let wanted: Vec<isize> = items.iter().map(|(h, _, _)| h.0 as isize).collect();
 
         // Anything no longer in `items` (window closed, moved workspace,
         // scrolled out) loses its registration, or DWM would keep
-        // compositing it at its last rect. If what is left is stacked
-        // wrongly, or a new source belongs underneath an existing one,
-        // everything goes and is registered again in order.
-        let registered: Vec<isize> = entries.iter().map(|(source, _)| *source).collect();
-        let restack = !same_stacking(&registered, &wanted)
-            || wanted
-                .iter()
-                .position(|w| !registered.contains(w))
-                .is_some_and(|first_new| wanted[first_new..].iter().any(|w| registered.contains(w)));
-        entries.retain(|(source, handle)| {
-            let keep = !restack && wanted.contains(source);
-            if !keep {
+        // compositing it at its last rect.
+        let registered: Vec<isize> = slot.live.iter().map(|(source, _)| *source).collect();
+        let keep = kept_prefix(&registered, &wanted);
+        let mut kept = 0;
+        let mut live = Vec::with_capacity(slot.live.len());
+        for (source, handle) in slot.live.drain(..) {
+            if !wanted.contains(&source) {
                 // SAFETY: the handle was registered by this module and
                 // leaves the registry in the same step.
                 unsafe {
-                    let _ = DwmUnregisterThumbnail(*handle);
+                    let _ = DwmUnregisterThumbnail(handle);
+                }
+            } else if kept < keep {
+                kept += 1;
+                live.push((source, handle));
+            } else {
+                slot.retiring.push((source, handle, now + RESTACK_OVERLAP));
+            }
+        }
+        slot.live = live;
+        slot.retiring.retain(|&(source, handle, until)| {
+            let keep = now < until && wanted.contains(&source);
+            if !keep {
+                // SAFETY: as above.
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(handle);
                 }
             }
             keep
@@ -144,7 +178,7 @@ pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
 
         for (source, rect, part) in items {
             let key = source.0 as isize;
-            let handle = match entries.iter().find(|(s, _)| *s == key) {
+            let handle = match slot.live.iter().find(|(s, _)| *s == key) {
                 Some(&(_, existing)) => existing,
                 None => {
                     // SAFETY: both are live top-level windows; the
@@ -153,38 +187,46 @@ pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
                     let Ok(handle) = (unsafe { DwmRegisterThumbnail(dest, *source) }) else {
                         continue;
                     };
-                    entries.push((key, handle));
+                    slot.live.push((key, handle));
                     handle
                 }
             };
-
-            let mut props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_SOURCECLIENTAREAONLY
-                    | DWM_TNP_OPACITY,
-                rcDestination: *rect,
-                fVisible: true.into(),
-                // The whole window, title bar included. A preview starts
-                // out exactly covering its window, and only the client
-                // area stretched over that rect is a visibly different
-                // picture.
-                fSourceClientAreaOnly: false.into(),
-                opacity: 255,
-                ..Default::default()
-            };
-            if let Some(part) = part {
-                props.dwFlags |= DWM_TNP_RECTSOURCE;
-                props.rcSource = *part;
-            }
+            let props = thumbnail_props(*rect, *part);
             // SAFETY: `handle` came from a successful registration above
             // and has not been unregistered; `props` is a local that
             // outlives the call.
             unsafe {
                 let _ = DwmUpdateThumbnailProperties(handle, &props);
             }
+            // The outgoing registration follows the same rect, so it is
+            // hidden exactly under its replacement.
+            for &(_, old, _) in slot.retiring.iter().filter(|(s, _, _)| *s == key) {
+                // SAFETY: as above; retiring handles are still registered.
+                unsafe {
+                    let _ = DwmUpdateThumbnailProperties(old, &props);
+                }
+            }
         }
     });
+}
+
+fn thumbnail_props(rect: RECT, part: Option<RECT>) -> DWM_THUMBNAIL_PROPERTIES {
+    let mut props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_OPACITY,
+        rcDestination: rect,
+        fVisible: true.into(),
+        // The whole window, title bar included. A preview starts out
+        // exactly covering its window, and only the client area
+        // stretched over that rect is a visibly different picture.
+        fSourceClientAreaOnly: false.into(),
+        opacity: 255,
+        ..Default::default()
+    };
+    if let Some(part) = part {
+        props.dwFlags |= DWM_TNP_RECTSOURCE;
+        props.rcSource = part;
+    }
+    props
 }
 
 /// Drops every live preview for `dest`. Called when the overview closes,
@@ -193,10 +235,11 @@ pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
 /// them.
 pub(crate) fn clear(dest: HWND) {
     REGISTRY.with(|registry| {
-        let Some(entries) = registry.borrow_mut().remove(&(dest.0 as isize)) else {
+        let Some(slot) = registry.borrow_mut().remove(&(dest.0 as isize)) else {
             return;
         };
-        for (_, handle) in entries {
+        let retiring = slot.retiring.into_iter().map(|(_, handle, _)| handle);
+        for handle in slot.live.into_iter().map(|(_, handle)| handle).chain(retiring) {
             // SAFETY: as in `sync`'s stale path.
             unsafe {
                 let _ = DwmUnregisterThumbnail(handle);
@@ -231,21 +274,26 @@ mod stacking_tests {
     use super::*;
 
     #[test]
-    fn the_same_order_needs_no_restack() {
-        assert!(same_stacking(&[1, 2, 3], &[1, 2, 3]));
-        assert!(same_stacking(&[], &[1, 2]));
+    fn the_same_order_keeps_everything() {
+        assert_eq!(kept_prefix(&[1, 2, 3], &[1, 2, 3]), 3);
+        assert_eq!(kept_prefix(&[], &[1, 2]), 0);
     }
 
     #[test]
-    fn a_dropped_or_added_source_alone_is_not_a_reorder() {
-        assert!(same_stacking(&[1, 2, 3], &[1, 3]));
-        assert!(same_stacking(&[1, 3], &[1, 3, 4]));
+    fn a_dropped_source_or_one_added_on_top_moves_nothing() {
+        assert_eq!(kept_prefix(&[1, 2, 3], &[1, 3]), 2);
+        assert_eq!(kept_prefix(&[1, 3], &[1, 3, 4]), 2);
     }
 
     #[test]
-    fn two_sources_swapping_is() {
-        assert!(!same_stacking(&[1, 2, 3], &[1, 3, 2]));
-        assert!(!same_stacking(&[1, 2], &[2, 1, 5]));
+    fn a_source_raised_to_the_top_reregisters_only_from_where_it_was() {
+        assert_eq!(kept_prefix(&[1, 2, 3, 4], &[1, 3, 4, 2]), 1);
+        assert_eq!(kept_prefix(&[1, 2], &[2, 1, 5]), 0);
+    }
+
+    #[test]
+    fn a_new_source_underneath_an_existing_one_lifts_what_is_above_it() {
+        assert_eq!(kept_prefix(&[1, 2], &[1, 9, 2]), 1);
     }
 }
 

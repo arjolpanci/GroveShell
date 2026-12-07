@@ -59,17 +59,12 @@ thread_local! {
 /// on a laptop pad rather than its whole height.
 const SWIPE_MM_PER_STATE: f64 = 25.0;
 const SWIPE_MM_PER_PAGE: f64 = 33.0;
-/// Sideways travel that switches workspace when the overview is closed.
-const SWIPE_MM_DESKTOP_SWITCH: f64 = 12.0;
 
 enum Touch {
     /// Driving the overview or the carousel through `GESTURE`'s tracker.
     /// `px_per_mm` turns finger travel into tracker pixels, sign
     /// included.
     Tracked { monitor: String, px_per_mm: f64 },
-    /// Sideways on the desktop. There is no carousel to slide there, so
-    /// the swipe switches workspace once, when it has gone far enough.
-    DesktopSwitch { travelled_mm: f64, fired: bool },
     /// A swipe with nothing to do, such as down on the desktop.
     Ignored,
 }
@@ -182,13 +177,12 @@ pub(crate) fn on_swipe(event: SwipeEvent) {
 
 fn begin_swipe(axis: Axis, delta_mm: f64) {
     let Some(monitor) = super::monitors::monitor_under_cursor() else { return };
-    let Some((open, progress, carousel, transition_target)) = STATE.with(|s| {
+    let Some((open, progress, transition_target)) = STATE.with(|s| {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(&monitor)?;
         Some((
             !matches!(ov.mode, super::overview::OverviewMode::Closed),
             ov.adjustment.value(),
-            ov.carousel.value(),
             ov.adjustment.transition_target(),
         ))
     }) else {
@@ -212,6 +206,9 @@ fn begin_swipe(axis: Axis, delta_mm: f64) {
             if !open {
                 super::overview::open_overview_at(&monitor, 0.0);
             }
+            // Up out of a sideways swipe that is still landing: the
+            // fingers want the overview now, not the desktop.
+            super::overview::set_close_on_carousel_land(&monitor, false);
             let mut tracker = SwipeTracker::new(InputKind::Touchpad);
             let cancel = transition_target.unwrap_or_else(|| progress.round());
             tracker.confirm_swipe(height_dp, vec![0.0, 1.0], progress, cancel);
@@ -219,7 +216,21 @@ fn begin_swipe(axis: Axis, delta_mm: f64) {
             // Up opens: pad y grows downward, progress grows upward.
             Touch::Tracked { monitor, px_per_mm: -height_dp / SWIPE_MM_PER_STATE }
         }
-        Axis::Horizontal if open => {
+        Axis::Horizontal => {
+            if !open {
+                // On the desktop the overview is built at rest, where it
+                // is a picture of the desktop with every workspace a
+                // full screen apart, and only the carousel moves: the
+                // workspaces slide with the fingers, and the overview
+                // goes again once the slide lands.
+                super::overview::open_overview_at(&monitor, 0.0);
+                super::overview::set_close_on_carousel_land(&monitor, true);
+            }
+            let Some(carousel) = STATE.with(|s| {
+                s.borrow().as_ref().and_then(|st| st.overviews.get(&monitor)).map(|ov| ov.carousel.value())
+            }) else {
+                return;
+            };
             let (pages, _) = super::overview::strip_pages(&monitor);
             let mut tracker = SwipeTracker::new(InputKind::Touchpad);
             tracker.confirm_swipe(
@@ -232,35 +243,19 @@ fn begin_swipe(axis: Axis, delta_mm: f64) {
             // Left brings the next page in, as dragging the cards would.
             Touch::Tracked { monitor, px_per_mm: -width_dp / SWIPE_MM_PER_PAGE }
         }
-        Axis::Horizontal => Touch::DesktopSwitch { travelled_mm: 0.0, fired: false },
     };
     TOUCH.with(|t| *t.borrow_mut() = Some(touch));
 }
 
 fn update_swipe(delta_mm: f64) {
-    enum Step {
-        Track(String, f64),
-        Switch(i32),
-        Nothing,
-    }
-    // Decide under the borrow, act after it: both actions reach into
-    // `STATE`, and the workspace switch re-enters this module.
-    let step = TOUCH.with(|t| match t.borrow_mut().as_mut() {
-        Some(Touch::Tracked { monitor, px_per_mm }) => Step::Track(monitor.clone(), delta_mm * *px_per_mm),
-        Some(Touch::DesktopSwitch { travelled_mm, fired }) => {
-            *travelled_mm += delta_mm;
-            if !*fired && travelled_mm.abs() >= SWIPE_MM_DESKTOP_SWITCH {
-                *fired = true;
-                Step::Switch(if *travelled_mm < 0.0 { 1 } else { -1 })
-            } else {
-                Step::Nothing
-            }
-        }
-        _ => Step::Nothing,
+    // Read under the borrow, act after it: tracking reaches into `STATE`.
+    let step = TOUCH.with(|t| match t.borrow().as_ref() {
+        Some(Touch::Tracked { monitor, px_per_mm }) => Some((monitor.clone(), delta_mm * *px_per_mm)),
+        _ => None,
     });
 
     match step {
-        Step::Track(monitor, delta_px) => {
+        Some((monitor, delta_px)) => {
             let moved = GESTURE.with(|g| {
                 let mut slot = g.borrow_mut();
                 let (m, target, tracker) = slot.as_mut()?;
@@ -288,8 +283,7 @@ fn update_swipe(delta_mm: f64) {
                 }
             }
         }
-        Step::Switch(delta) => super::workspaces::switch_workspace_relative(delta),
-        Step::Nothing => {}
+        None => {}
     }
 }
 

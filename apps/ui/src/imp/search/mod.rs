@@ -210,7 +210,7 @@ pub(crate) fn activate(monitor: &str, overview_hwnd: HWND, target: &Target, open
         Target::AppsFolder(id) => shell_open(&format!(r"shell:AppsFolder\{id}"), None, as_admin),
         Target::Uri(uri) => shell_open(uri, None, false),
     }
-    super::overview::close_overview(monitor, None);
+    super::overview::close_overview_for_launch(monitor);
 }
 
 fn shell_open(file: &str, args: Option<&str>, as_admin: bool) {

@@ -828,7 +828,7 @@ pub(crate) fn activate_dock_app(monitor: &str, index: usize) {
                 SW_SHOWNORMAL,
             );
         }
-        super::overview::close_overview(monitor, None);
+        super::overview::close_overview_for_launch(monitor);
     }
 }
 
@@ -1008,7 +1008,7 @@ pub(crate) fn on_dock_drag_end(monitor: &str, drag: DockDrag, x: i32, y: i32) {
             let _ = windows::Win32::Foundation::CloseHandle(info.hProcess);
         }
     }
-    super::overview::close_overview(monitor, None);
+    super::overview::close_overview_for_launch(monitor);
 }
 
 #[cfg(test)]

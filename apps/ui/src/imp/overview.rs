@@ -185,6 +185,13 @@ pub(crate) struct OverviewInstance {
     pub(crate) carousel_close_after: Option<HWND>,
     /// Focus this window once the overview has finished closing.
     pub(crate) close_after: Option<HWND>,
+    /// Close once the carousel lands. Set for a sideways swipe on the
+    /// desktop, which builds the overview at rest only so the
+    /// workspaces can slide under the fingers.
+    pub(crate) close_on_carousel_land: bool,
+    /// The close was for launching something: whatever window takes the
+    /// foreground meanwhile is the launch, and is left on top.
+    pub(crate) yield_focus: bool,
     pub(crate) window_drag: Option<WindowDrag>,
     pub(crate) dock_drag: Option<super::dock::DockDrag>,
     pub(crate) window_pop_anim: Option<WindowPopAnim>,
@@ -232,6 +239,8 @@ impl OverviewInstance {
             carousel_drag: None,
             carousel_close_after: None,
             close_after: None,
+            close_on_carousel_land: false,
+            yield_focus: false,
             window_drag: None,
             dock_drag: None,
             window_pop_anim: None,
@@ -882,10 +891,7 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
     // Bottom window first. Previews are stacked in this order, and on
     // the desktop end of the transition they overlap exactly as their
     // windows do, so the order has to be the windows' own.
-    let stacking = z_order();
-    thumbs.sort_by_key(|t| {
-        std::cmp::Reverse(stacking.iter().position(|h| *h == t.hwnd.0 as isize).unwrap_or(usize::MAX))
-    });
+    stack_bottom_first(&mut thumbs, &z_order());
 
     let dock_apps = super::dock::build_dock_apps(&all_windows);
     (cards, thumbs, current_pos, dock_apps)
@@ -918,9 +924,9 @@ fn z_order() -> Vec<isize> {
 ///
 /// Used as the start/end point of the fly-out/fly-in animation, so a
 /// preview lifts off the actual window and settles back onto it. A
-/// hidden window (parked on another workspace) is excluded: its last
-/// rect is stale and flying a preview to an empty patch of desktop would
-/// be a lie.
+/// hidden or minimized window is excluded: its last rect is stale and
+/// flying a preview to an empty patch of desktop would be a lie. A
+/// parked one is not: see the end of the function.
 ///
 /// The rect is the window's *visible* frame. `GetWindowRect` includes an
 /// invisible resize border on three sides, and a maximized window hangs
@@ -951,7 +957,14 @@ fn window_home_rect(source: HWND, monitor_rect: RECT) -> Option<(RECT, RECT)> {
         )
     }
     .is_ok();
-    visible_placement(window, if framed { frame } else { window }, monitor_rect)
+    let frame = if framed { frame } else { window };
+    // A window parked on another workspace is pushed off the bottom of
+    // the screen. Its home is where it will be when that workspace is
+    // current again, which is where its card shows it at full size: the
+    // neighbour a sideways swipe on the desktop slides in.
+    let shift = window.top - super::workspaces::unparked_rect(window).top;
+    let up = |r: RECT| RECT { top: r.top - shift, bottom: r.bottom - shift, ..r };
+    visible_placement(up(window), up(frame), monitor_rect)
 }
 
 /// The arithmetic of [`window_home_rect`]: `frame` cut off at the
@@ -1093,6 +1106,8 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
                 ov.carousel_drag = None;
                 ov.carousel_close_after = None;
                 ov.close_after = None;
+                ov.close_on_carousel_land = false;
+                ov.yield_focus = false;
                 ov.dock_apps = dock_apps;
                 ov.dock_hover = None;
                 ov.dock_wave.reset();
@@ -1291,6 +1306,18 @@ pub(crate) fn rebuild_open_overview_pages(monitor: &str) {
 /// smoothly from its current alpha — no-op only if already `Closed` or
 /// already `Closing`).
 pub(crate) fn close_overview(monitor: &str, focus_after: Option<HWND>) {
+    close_overview_inner(monitor, focus_after, false);
+}
+
+/// Closes the overview for something just launched from it. Nothing is
+/// raised as it eases out, and once it is gone the window the launch
+/// opened keeps the front if it has already taken it: putting the
+/// previous window back over a new one was the last thing a launch did.
+pub(crate) fn close_overview_for_launch(monitor: &str) {
+    close_overview_inner(monitor, None, true);
+}
+
+fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: bool) {
     // Before the borrow below (`interrupt` takes its own): a live scroll
     // gesture must be dropped, or its idle timer fires ~50ms from now
     // and eases the adjustment back to wherever the tracker had reached,
@@ -1318,11 +1345,15 @@ pub(crate) fn close_overview(monitor: &str, focus_after: Option<HWND>) {
         // the old workspace. Anchoring on some real window there still
         // reads as "zooming into this workspace" instead of a generic
         // shrink toward empty space.
-        let any_window_here = state
-            .workspaces
-            .get(monitor)
-            .and_then(|t| t.windows_on(t.current_id()).first().copied())
-            .map(|raw| HWND(raw as *mut c_void));
+        // The topmost of them, as the desktop will show it.
+        let any_window_here = state.workspaces.get(monitor).and_then(|t| {
+            let here = t.windows_on(t.current_id());
+            let stacking = z_order();
+            here.iter()
+                .copied()
+                .min_by_key(|h| stacking.iter().position(|z| z == h).unwrap_or(usize::MAX))
+                .map(|raw| HWND(raw as *mut c_void))
+        });
         let anchor_target =
             focus_after.or_else(|| previous_still_here.then_some(previous_foreground)).or(any_window_here);
 
@@ -1335,13 +1366,17 @@ pub(crate) fn close_overview(monitor: &str, focus_after: Option<HWND>) {
         // down when the adjustment reaches 0.0, in `on_animation_tick`'s
         // `Completion::Closed` arm.
         ov.close_after = focus_after;
+        ov.yield_focus = launching;
+        ov.close_on_carousel_land = false;
         ov.ease_on_reveal = false;
-        ov.adjustment.ease_to_at(
-            0.0,
-            super::design::motion::effective_ms(super::design::motion::BASE_MS),
-            Easing::OutQuad,
-            Instant::now(),
-        );
+        // Already at the desktop, as after a sideways swipe there: easing
+        // from 0 to 0 would only hold a still picture over the screen.
+        let duration = if ov.adjustment.value() <= f64::EPSILON {
+            0
+        } else {
+            super::design::motion::effective_ms(super::design::motion::BASE_MS)
+        };
+        ov.adjustment.ease_to_at(0.0, duration, Easing::OutQuad, Instant::now());
         // Any in-progress drag/slide/search is moot once we're easing
         // back out.
         ov.carousel_drag = None;
@@ -1383,14 +1418,47 @@ pub(crate) fn close_overview(monitor: &str, focus_after: Option<HWND>) {
     // pre-Activities window (clicking empty card space, or tapping Win
     // again) rises during the animation too, not just an explicitly
     // clicked preview.
-    if let Some(target) = anchor_target {
+    //
+    // Raising the window is not enough on its own: what is on screen
+    // until the end is the overview, whose previews are stacked as the
+    // windows were when it opened. They are restacked too, or the
+    // window rises only once the overview is gone.
+    if let Some(target) = anchor_target.filter(|_| !launching) {
         raise_and_activate(target);
+        restack_previews(monitor, target);
     }
 
     // SAFETY: `overview_hwnd` is a valid, process-lifetime window.
     unsafe {
         SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None);
     }
+}
+
+/// Stacks the open overview's previews as the windows are stacked now,
+/// with `top` above the rest whether or not Windows has raised it yet.
+fn restack_previews(monitor: &str, top: HWND) {
+    let stacking = z_order();
+    STATE.with(|s| {
+        let mut state_ref = s.borrow_mut();
+        let ov = state_ref.as_mut()?.overviews.get_mut(monitor)?;
+        let OverviewMode::Live { thumbs, .. } = &mut ov.mode else {
+            return None;
+        };
+        stack_bottom_first(thumbs, &stacking);
+        // Stable, so everything else keeps the order just given.
+        thumbs.sort_by_key(|t| t.hwnd == top);
+        if let Some(gpu) = ov.gpu.as_mut() {
+            super::overview_gpu::rebuild_thumbs(gpu, thumbs);
+        }
+        Some(())
+    });
+}
+
+/// Orders `thumbs` bottom window first, by `stacking` (topmost first).
+fn stack_bottom_first(thumbs: &mut [ThumbAnim], stacking: &[isize]) {
+    thumbs.sort_by_key(|t| {
+        std::cmp::Reverse(stacking.iter().position(|h| *h == t.hwnd.0 as isize).unwrap_or(usize::MAX))
+    });
 }
 
 /// Toggles `monitor`'s Activities overview open/closed — the single
@@ -2345,6 +2413,16 @@ pub(crate) fn snap_carousel_to(monitor: &str, target_index: usize, close_after: 
     snap_carousel_over(monitor, target_index, close_after, CAROUSEL_SNAP_MS);
 }
 
+/// Whether the overview closes once its carousel lands; see
+/// `OverviewInstance::close_on_carousel_land`.
+pub(crate) fn set_close_on_carousel_land(monitor: &str, close: bool) {
+    STATE.with(|s| {
+        if let Some(ov) = s.borrow_mut().as_mut().and_then(|st| st.overviews.get_mut(monitor)) {
+            ov.close_on_carousel_land = close;
+        }
+    });
+}
+
 /// `snap_carousel_to` over `duration_ms` — a released drag or fling
 /// passes the tracker's velocity-matched duration so the landing
 /// carries on at the speed the pointer let go.
@@ -2366,7 +2444,9 @@ pub(crate) fn snap_carousel_over(
         let from = ov.carousel.value();
         let to = target_index as f64;
         ov.carousel_drag = None;
-        if (from - to).abs() < 0.001 && close_after.is_none() {
+        // A swipe on the desktop closes when the carousel lands, so it
+        // has to land even when it is already there.
+        if (from - to).abs() < 0.001 && close_after.is_none() && !ov.close_on_carousel_land {
             ov.carousel.clear_transition();
             return None;
         }
@@ -3566,7 +3646,7 @@ pub(crate) fn capture_window_snapshot(hwnd: HWND) {
 pub(crate) fn on_animation_tick(monitor: &str) {
     enum Completion {
         Opened,
-        Closed { focus_after: Option<HWND> },
+        Closed { focus_after: Option<HWND>, yield_focus: bool },
     }
 
     let result = STATE.with(|s| {
@@ -3618,7 +3698,10 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                 // Hiding the overview does not hide the close button it
                 // owns, so the hover goes explicitly, ring and button both.
                 ov.clear_thumb_hover();
-                Some(Completion::Closed { focus_after: ov.close_after.take() })
+                Some(Completion::Closed {
+                    focus_after: ov.close_after.take(),
+                    yield_focus: std::mem::take(&mut ov.yield_focus),
+                })
             } else if (1.0 - progress).abs() <= f64::EPSILON {
                 Some(Completion::Opened)
             } else {
@@ -3633,6 +3716,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
         let fade_alpha = live.then(|| (progress.clamp(0.0, 1.0) * 255.0).round() as u8);
 
         let carousel_close_after = if carousel_done { ov.carousel_close_after.take() } else { None };
+        let close_on_land = carousel_done && std::mem::take(&mut ov.close_on_carousel_land);
         // Both hover glows (per-card while dragging a window, per-thumb
         // while just browsing) ease in continuously, so the timer needs
         // to keep running for those too, not just for the pop animation.
@@ -3663,6 +3747,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
             ov.carousel.value(),
             completion,
             carousel_close_after,
+            close_on_land,
             keep_timer,
             pop_active,
             card_hover_easing,
@@ -3678,6 +3763,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
         carousel_offset,
         completion,
         carousel_close_after,
+        close_on_land,
         keep_timer,
         pop_active,
         card_hover_easing,
@@ -3822,7 +3908,11 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                     on_overview_hover(monitor, cursor.x, cursor.y);
                 }
             }
-            Completion::Closed { focus_after } => {
+            Completion::Closed { focus_after, yield_focus } => {
+                // Read before hiding, which hands the foreground on.
+                // SAFETY: a plain query.
+                let foreground = unsafe { GetForegroundWindow() };
+                let launched_on_top = yield_focus && !foreground.0.is_null() && foreground != overview_hwnd;
                 // Drop the live previews before hiding: a registration
                 // left alive keeps DWM compositing a thumbnail over a
                 // window that is no longer showing one.
@@ -3871,7 +3961,9 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                         .then_some(prev)
                     })
                 });
-                if let Some(target) = target {
+                if launched_on_top {
+                    // What was launched is up and has the front. Leave it.
+                } else if let Some(target) = target {
                     // `close_overview` already did this when the
                     // animation started, so in the common case this is a
                     // no-op that just confirms the result. It still has
@@ -3901,6 +3993,11 @@ pub(crate) fn on_animation_tick(monitor: &str) {
     // thumbnail does directly.
     if let Some(hwnd) = carousel_close_after {
         close_overview(monitor, Some(hwnd));
+    } else if close_on_land {
+        // A sideways swipe on the desktop has landed. The overview was
+        // only ever there at rest, so this takes it straight down onto
+        // the workspace it slid to.
+        close_overview(monitor, None);
     }
 }
 
