@@ -192,6 +192,9 @@ pub(crate) struct OverviewInstance {
     /// The close was for launching something: whatever window takes the
     /// foreground meanwhile is the launch, and is left on top.
     pub(crate) yield_focus: bool,
+    /// A page rebuild was asked for while something was moving, and is
+    /// owed once it settles; see `rebuild_open_overview_pages`.
+    pub(crate) rebuild_deferred: bool,
     pub(crate) window_drag: Option<WindowDrag>,
     pub(crate) dock_drag: Option<super::dock::DockDrag>,
     pub(crate) window_pop_anim: Option<WindowPopAnim>,
@@ -241,6 +244,7 @@ impl OverviewInstance {
             close_after: None,
             close_on_carousel_land: false,
             yield_focus: false,
+            rebuild_deferred: false,
             window_drag: None,
             dock_drag: None,
             window_pop_anim: None,
@@ -1108,6 +1112,7 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
                 ov.close_after = None;
                 ov.close_on_carousel_land = false;
                 ov.yield_focus = false;
+                ov.rebuild_deferred = false;
                 ov.dock_apps = dock_apps;
                 ov.dock_hover = None;
                 ov.dock_wave.reset();
@@ -1194,6 +1199,16 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
 /// windows live where, all at once. Re-registers live thumbnails from
 /// scratch rather than patching three kinds of drift piecemeal.
 /// No-op if the overview isn't `Open`.
+/// Whether anything in the overview is in motion: opening or closing,
+/// following fingers, or the carousel sliding. A desktop swipe counts
+/// until it has closed, landing included.
+fn is_moving(ov: &OverviewInstance) -> bool {
+    ov.adjustment.is_transitioning()
+        || ov.adjustment.gesture_in_progress()
+        || ov.carousel.is_transitioning()
+        || ov.close_on_carousel_land
+}
+
 /// Drops the cached-once backdrop and strip paints on every monitor's
 /// overview, then repaints the ones that are open.
 ///
@@ -1218,12 +1233,25 @@ pub(crate) fn invalidate_cached_overview_paints() {
 }
 
 pub(crate) fn rebuild_open_overview_pages(monitor: &str) {
+    // A rebuild walks every window, asks each for its icon and repaints
+    // the dash and the backdrop. It runs whenever any window in the
+    // system appears, goes or is retitled, and opening the overview
+    // itself sets that off, so one used to land in the middle of most
+    // opens and swipes and stall them. Nothing it changes needs to be
+    // seen mid-motion, so while anything moves it waits, and
+    // `on_animation_tick` runs it once everything has settled.
     let overview_hwnd = STATE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .and_then(|st| st.overviews.get(monitor))
-            .filter(|ov| matches!(ov.mode, OverviewMode::Live { .. }))
-            .map(|ov| ov.hwnd)
+        let mut state_ref = s.borrow_mut();
+        let ov = state_ref.as_mut()?.overviews.get_mut(monitor)?;
+        if !matches!(ov.mode, OverviewMode::Live { .. }) {
+            return None;
+        }
+        if is_moving(ov) {
+            ov.rebuild_deferred = true;
+            return None;
+        }
+        ov.rebuild_deferred = false;
+        Some(ov.hwnd)
     });
     let Some(overview_hwnd) = overview_hwnd else {
         return;
@@ -2432,7 +2460,20 @@ pub(crate) fn snap_carousel_over(
     close_after: Option<HWND>,
     duration_ms: u32,
 ) {
-    commit_workspace_switch(monitor, target_index);
+    // A swipe on the desktop switches when it lands, just before the
+    // overview goes. Switching parks every window being left, which
+    // takes a picture of each one; done here, at the release, that
+    // stalled the slide halfway. The overview covers the screen until
+    // then, so nothing shows the desktop is behind.
+    let switch_on_land = STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|st| st.overviews.get(monitor))
+            .is_some_and(|ov| ov.close_on_carousel_land)
+    });
+    if !switch_on_land {
+        commit_workspace_switch(monitor, target_index);
+    }
 
     let overview_hwnd = STATE.with(|s| {
         let mut state_ref = s.borrow_mut();
@@ -3994,10 +4035,20 @@ pub(crate) fn on_animation_tick(monitor: &str) {
     if let Some(hwnd) = carousel_close_after {
         close_overview(monitor, Some(hwnd));
     } else if close_on_land {
-        // A sideways swipe on the desktop has landed. The overview was
-        // only ever there at rest, so this takes it straight down onto
-        // the workspace it slid to.
+        // A sideways swipe on the desktop has landed. Switch now (see
+        // `snap_carousel_over`); the overview was only ever there at
+        // rest, so this then takes it straight down onto the workspace
+        // it slid to.
+        commit_workspace_switch(monitor, carousel_offset.round().max(0.0) as usize);
         close_overview(monitor, None);
+    } else if !keep_timer {
+        // Settled: whatever rebuild was held back while it moved.
+        let owed = STATE.with(|s| {
+            s.borrow().as_ref().and_then(|st| st.overviews.get(monitor)).is_some_and(|ov| ov.rebuild_deferred)
+        });
+        if owed {
+            rebuild_open_overview_pages(monitor);
+        }
     }
 }
 
