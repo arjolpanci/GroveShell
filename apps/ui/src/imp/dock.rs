@@ -883,6 +883,94 @@ pub(crate) fn click_action(
     ClickAction::Cycle(next_window(windows, last).unwrap_or(first))
 }
 
+/// The dock position Super plus key `vk` picks: 1 to 9 are the first to
+/// ninth apps.
+pub(crate) fn hotkey_index(vk: u32) -> Option<usize> {
+    (0x31..=0x39).contains(&vk).then(|| (vk - 0x31) as usize)
+}
+
+/// What Super+N does to its app.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum HotkeyAction {
+    Focus(isize),
+    Minimize(isize),
+    Launch(PathBuf),
+}
+
+/// Decides Super+N for `app` (`None` when the dock has no app there),
+/// taskbar style: an app not in front comes forward at its last-focused
+/// window; one in front moves on to its next window, or minimizes if it
+/// has only the one; one with no windows launches.
+pub(crate) fn hotkey_action(app: Option<&DockApp>, foreground: Option<isize>, last: Option<isize>) -> Option<HotkeyAction> {
+    let app = app?;
+    if app.windows.is_empty() {
+        return app.launch_path.clone().map(HotkeyAction::Launch);
+    }
+    match foreground.filter(|f| app.windows.contains(f)) {
+        Some(f) if app.windows.len() == 1 => Some(HotkeyAction::Minimize(f)),
+        Some(f) => next_window(&app.windows, Some(f)).map(HotkeyAction::Focus),
+        None => {
+            let back = last.filter(|l| app.windows.contains(l)).unwrap_or(app.windows[0]);
+            Some(HotkeyAction::Focus(back))
+        }
+    }
+}
+
+/// Super+N for dock position `index`, from the dock as it stands now.
+pub(crate) fn run_dock_hotkey(index: usize) {
+    // SAFETY: plain queries.
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let mut screen = RECT::default();
+    let mut info = windows::Win32::Graphics::Gdi::MONITORINFO {
+        cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries into live locals.
+    let fullscreen = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowRect(foreground, &mut screen).is_ok()
+            && windows::Win32::Graphics::Gdi::GetMonitorInfoW(
+                windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                    foreground,
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                ),
+                &mut info,
+            )
+            .as_bool()
+            && super::last_seen::is_fullscreen(screen, info.rcMonitor)
+    };
+    if fullscreen {
+        return;
+    }
+    let live = super::state::filter_ignored(groveshell_window_model::snapshot());
+    let apps = build_dock_apps(&live);
+    let app = apps.get(index);
+    let last = app.and_then(|a| last_focused(&a.windows));
+    let Some(action) = hotkey_action(app, Some(foreground.0 as isize), last) else { return };
+    // With Activities open, a window is reached through it, as from the dash.
+    let dash = super::monitors::monitors_sorted_by_x()
+        .into_iter()
+        .find(|m| super::overview::progress(&m.device_name) > 0.0)
+        .map(|m| m.device_name);
+    match action {
+        HotkeyAction::Focus(hwnd) => focus_window_from_dock(hwnd, dash.as_deref()),
+        HotkeyAction::Minimize(hwnd) => {
+            // SAFETY: minimizing a live top-level window.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    HWND(hwnd as *mut c_void),
+                    windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
+                );
+            }
+        }
+        HotkeyAction::Launch(path) => {
+            launch_new_instance(&path);
+            if let Some(monitor) = dash {
+                super::overview::close_overview_for_launch(&monitor);
+            }
+        }
+    }
+}
+
 /// Focuses a window chosen from a dock. From the dash (`dash_monitor`
 /// set) the overview switches to its workspace if need be and closes
 /// onto it, as a search result does; from the desktop dock its
@@ -1672,5 +1760,47 @@ mod tests {
     fn click_multi_without_picker_cycles() {
         assert_eq!(click_action(&[5, 6, 7], Some(9), Some(6), false, true), ClickAction::Cycle(7));
         assert_eq!(click_action(&[5, 6], Some(6), Some(6), false, false), ClickAction::Cycle(5));
+    }
+
+    fn app(windows: Vec<isize>, launch: Option<&str>) -> DockApp {
+        DockApp { icon: None, launch_path: launch.map(PathBuf::from), windows }
+    }
+
+    #[test]
+    fn hotkey_index_maps_digits() {
+        assert_eq!(hotkey_index(0x31), Some(0));
+        assert_eq!(hotkey_index(0x39), Some(8));
+        assert_eq!(hotkey_index(0x30), None);
+        assert_eq!(hotkey_index(0x41), None);
+    }
+
+    #[test]
+    fn hotkey_index_out_of_range_does_nothing() {
+        assert!(hotkey_action(None, Some(1), None).is_none());
+        assert!(hotkey_action(Some(&app(vec![], None)), None, None).is_none());
+    }
+
+    #[test]
+    fn hotkey_on_unfocused_app_focuses_last_window() {
+        assert_eq!(hotkey_action(Some(&app(vec![1, 2], None)), Some(9), Some(2)), Some(HotkeyAction::Focus(2)));
+        assert_eq!(hotkey_action(Some(&app(vec![1, 2], None)), Some(9), Some(7)), Some(HotkeyAction::Focus(1)));
+    }
+
+    #[test]
+    fn hotkey_on_focused_multi_cycles() {
+        assert_eq!(hotkey_action(Some(&app(vec![1, 2, 3], None)), Some(2), Some(1)), Some(HotkeyAction::Focus(3)));
+    }
+
+    #[test]
+    fn hotkey_on_focused_single_minimizes() {
+        assert_eq!(hotkey_action(Some(&app(vec![4], None)), Some(4), None), Some(HotkeyAction::Minimize(4)));
+    }
+
+    #[test]
+    fn hotkey_on_app_without_windows_launches() {
+        assert_eq!(
+            hotkey_action(Some(&app(vec![], Some("C:/a.lnk"))), None, None),
+            Some(HotkeyAction::Launch(PathBuf::from("C:/a.lnk")))
+        );
     }
 }

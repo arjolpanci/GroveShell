@@ -818,6 +818,9 @@ const WM_APP_SEARCH_CLEAR_HISTORY: u32 = WM_APP + 5;
 /// hook (which must only enqueue) for the UI thread to turn into gesture
 /// progress. Payload packed by `gestures::pack_scroll`.
 pub(crate) const WM_APP_GESTURE_SCROLL: u32 = WM_APP + 2;
+/// Super plus a digit, posted from the low-level keyboard hook with the
+/// dock position in `wparam`.
+pub(crate) const WM_APP_DOCK_HOTKEY: u32 = WM_APP + 7;
 
 /// Turns three- and four-finger swipes on or off: reading the pad, and
 /// taking those gestures from Windows, go together. Windows keeps its
@@ -1480,6 +1483,10 @@ unsafe extern "system" fn wndproc(
             if let Some(event) = event {
                 gestures::on_swipe(event);
             }
+            LRESULT(0)
+        }
+        WM_APP_DOCK_HOTKEY => {
+            dock::run_dock_hotkey(wparam.0);
             LRESULT(0)
         }
         WM_APP_GESTURE_SCROLL => {

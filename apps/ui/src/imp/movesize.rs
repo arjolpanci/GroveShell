@@ -167,6 +167,26 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         s.borrow().as_ref().map(|st| st.config.input.overview_modifier.clone())
     }).unwrap_or_else(|| "Super".to_string());
     let codes = vk_codes_for_modifier(&modifier);
+    // Super plus a digit is the dock's: with Super as the overview key the
+    // Win key never reaches Explorer, so the digit would otherwise land in
+    // the focused app as a bare keystroke. The work is posted, not done
+    // here, since this hook runs under a system timeout.
+    if modifier == "Super" && WIN_HELD.with(|h| h.get()) && super::state::dock_features().number_hotkeys {
+        if let Some(index) = super::dock::hotkey_index(info.vkCode) {
+            let msg = wparam.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                WIN_USED.with(|u| u.set(true));
+                if let Some(bar) = super::state::primary_bar_hwnd() {
+                    // SAFETY: posting to a live window; a failed post only
+                    // loses this keystroke.
+                    unsafe {
+                        let _ = PostMessageW(bar, super::WM_APP_DOCK_HOTKEY, WPARAM(index), LPARAM(0));
+                    }
+                }
+            }
+            return LRESULT(1);
+        }
+    }
     if codes.contains(&info.vkCode) {
         let msg = wparam.0 as u32;
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
