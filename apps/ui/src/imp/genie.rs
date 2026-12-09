@@ -44,6 +44,10 @@ const STRIPS: usize = 48;
 /// Side of the square a window shrinks into away from the dock (96-DPI).
 const AWAY_SIZE: i32 = 64;
 const FRAME_TIMER: usize = 1;
+/// How long a window coming back out of the dock stays covered by the
+/// effect's last frame after it has been restored, so it has painted
+/// itself by the time the overlay goes and nothing flickers through.
+const RESTORE_LINGER_MS: u64 = 160;
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -143,6 +147,10 @@ struct Run {
     started: Instant,
     duration_ms: u32,
     then: Option<Box<dyn FnOnce()>>,
+    /// When the effect reached its end: its last frame stays up until
+    /// `linger_ms` after that.
+    finished_at: Option<Instant>,
+    linger_ms: u64,
 }
 
 impl Run {
@@ -220,6 +228,9 @@ fn play(monitor: RECT, run: Run) -> Result<(), Run> {
             overlay.runs.push(run);
         }
     });
+    // The first frame goes in before the window shows, so it never
+    // appears with nothing (or an old frame) on it.
+    frame(hwnd);
     // SAFETY: this module's own window, shown without activating.
     unsafe {
         let _ = SetWindowPos(
@@ -233,7 +244,6 @@ fn play(monitor: RECT, run: Run) -> Result<(), Run> {
         );
         SetTimer(hwnd, FRAME_TIMER, motion::FRAME_INTERVAL_MS, None);
     }
-    frame(hwnd);
     Ok(())
 }
 
@@ -317,7 +327,7 @@ fn draw_genie(
 /// One frame on overlay `hwnd`: draws every run where it is now, and
 /// finishes the runs that are done.
 fn frame(hwnd: HWND) {
-    let finished: Vec<Run> = OVERLAYS.with(|o| {
+    let finished: Vec<Box<dyn FnOnce()>> = OVERLAYS.with(|o| {
         let mut overlays = o.borrow_mut();
         let Some(overlay) = overlays.iter_mut().find(|ov| ov.hwnd == hwnd) else { return Vec::new() };
         let origin = overlay.monitor;
@@ -356,23 +366,36 @@ fn frame(hwnd: HWND) {
                 }
             });
         }
-        let (done, going): (Vec<Run>, Vec<Run>) =
-            std::mem::take(&mut overlay.runs).into_iter().partition(|r| r.progress() >= 1.0);
-        overlay.runs = going;
+        // Runs that have just reached their end hand over (a restore
+        // shows its window now, under the last frame), then linger.
+        let now = Instant::now();
+        let mut handovers = Vec::new();
+        for run in overlay.runs.iter_mut() {
+            if run.finished_at.is_none() && run.progress() >= 1.0 {
+                run.finished_at = Some(now);
+                handovers.extend(run.then.take());
+            }
+        }
+        overlay
+            .runs
+            .retain(|r| r.finished_at.is_none_or(|at| now.duration_since(at).as_millis() < r.linger_ms as u128));
         if overlay.runs.is_empty() {
+            // Cleared before it hides, so the next effect never opens on
+            // a leftover frame.
+            if let Some(surface) = overlay.gpu.as_ref() {
+                gpu::redraw(surface, gpu::clear_transparent);
+            }
             // SAFETY: this module's own window.
             unsafe {
                 let _ = KillTimer(hwnd, FRAME_TIMER);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
-        done
+        handovers
     });
     // Outside the borrow: restoring a window re-enters window procedures.
-    for mut run in finished {
-        if let Some(then) = run.then.take() {
-            then();
-        }
+    for then in finished {
+        then();
     }
 }
 
@@ -511,7 +534,18 @@ pub(crate) fn on_minimize_start(hwnd: isize) {
         && super::state::dock_features().minimize_effect == "genie";
     let _ = play(
         monitor,
-        Run { source, window, target, genie, reverse: false, started: Instant::now(), duration_ms: duration(), then: None },
+        Run {
+            source,
+            window,
+            target,
+            genie,
+            reverse: false,
+            started: Instant::now(),
+            duration_ms: duration(),
+            then: None,
+            finished_at: None,
+            linger_ms: 0,
+        },
     );
 }
 
@@ -540,6 +574,8 @@ pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Resul
             started: Instant::now(),
             duration_ms: duration(),
             then: Some(finish),
+            finished_at: None,
+            linger_ms: RESTORE_LINGER_MS,
         },
     )
     .map_err(|mut run| run.then.take().unwrap_or_else(|| Box::new(|| {})))
