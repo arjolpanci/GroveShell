@@ -844,6 +844,16 @@ fn focus_key(hwnd: isize) -> String {
     groveshell_window_model::describe(hwnd).and_then(|w| w.exe_name).map(|e| e.to_lowercase()).unwrap_or_default()
 }
 
+/// A dock entry's identity for its bounces: its pinned shortcut, or
+/// for a running-but-unpinned app, its executable.
+pub(crate) fn bounce_key(app: &DockApp) -> String {
+    match (&app.launch_path, app.windows.first()) {
+        (Some(path), _) => path.to_string_lossy().to_lowercase(),
+        (None, Some(&hwnd)) => focus_key(hwnd),
+        (None, None) => String::new(),
+    }
+}
+
 /// Records `hwnd` as its app's last-focused window, so cycling carries on
 /// from it.
 pub(crate) fn remember_focus(hwnd: isize) {
@@ -975,6 +985,7 @@ pub(crate) fn run_dock_hotkey(index: usize) {
             }
         }
         HotkeyAction::Launch(path) => {
+            super::dock_bounce::start_launch(path.to_string_lossy().to_lowercase());
             launch_new_instance(&path);
             if let Some(monitor) = dash {
                 super::overview::close_overview_for_launch(&monitor);

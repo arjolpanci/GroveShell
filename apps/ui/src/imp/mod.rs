@@ -18,6 +18,7 @@ mod desktop_capture;
 mod desktop_dock;
 mod dock;
 mod dock_pins;
+mod dock_bounce;
 mod dock_extras;
 mod dock_popover;
 mod flyout;

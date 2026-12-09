@@ -85,6 +85,8 @@ pub(crate) fn desktop_max_scale(features: &groveshell_config::DockConfig) -> f32
         1.0
     }
 }
+/// How high a bouncing icon hops (96-DPI).
+const BOUNCE_HEIGHT: i32 = 14;
 /// Running-indicator dot radius (96-DPI).
 pub(crate) const RUNNING_DOT_RADIUS: i32 = 3;
 
@@ -819,6 +821,7 @@ impl DockWindow {
         let dot_radius = super::state::scaled(RUNNING_DOT_RADIUS, self.dpi);
         let apps = &self.apps;
         let extra_icons = &self.extra_icons;
+        let hop = super::state::scaled(BOUNCE_HEIGHT, self.dpi) as f32;
 
         gpu::redraw(surface, |ctx: &ID2D1DeviceContext| {
             // The window is taller than the panel (headroom for magnified
@@ -847,7 +850,9 @@ impl DockWindow {
             // "only the icon moves, the platform stays put" feel.
             for (app, slot) in apps.iter().zip(rects.iter()) {
                 if let Some(icon) = app.icon.as_ref() {
-                    icon.draw(ctx, *slot);
+                    let lift = super::dock_bounce::offset(&super::dock::bounce_key(app)) * hop;
+                    let raised = D2D_RECT_F { top: slot.top - lift, bottom: slot.bottom - lift, ..*slot };
+                    icon.draw(ctx, raised);
                 }
                 // Running indicator: one dot centered under the icon, in
                 // the panel's bottom padding.
@@ -935,7 +940,10 @@ impl DockWindow {
                     let _ = ShowWindow(HWND(hwnd as *mut c_void), windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
                 }
             }
-            super::dock::ClickAction::Launch => focus_or_launch(app),
+            super::dock::ClickAction::Launch => {
+                super::dock_bounce::start_launch(super::dock::bounce_key(app));
+                focus_or_launch(app);
+            }
         }
     }
 
@@ -1224,7 +1232,17 @@ impl DockWindow {
         // Mid-overview-transition counts as animating: the dock is still
         // sliding even when its own autohide phase is at rest.
         let overview_moving = overview_p > f32::EPSILON && overview_p < 1.0 - f32::EPSILON;
-        if wave_changed || moved || overview_moving || self.autohide.is_animating() || self.cursor_x.is_some() {
+        for app in self.apps.iter().filter(|a| !a.windows.is_empty()) {
+            super::dock_bounce::stop_launch(&super::dock::bounce_key(app));
+        }
+        let bouncing = super::dock_bounce::any_active();
+        if wave_changed
+            || moved
+            || overview_moving
+            || bouncing
+            || self.autohide.is_animating()
+            || self.cursor_x.is_some()
+        {
             self.repaint();
         }
     }
