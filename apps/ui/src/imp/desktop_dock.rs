@@ -71,9 +71,20 @@ pub(crate) const PAD_Y: i32 = 10;
 pub(crate) const CORNER_RADIUS: i32 = 22;
 /// Gap between the dock panel's bottom and the monitor's work-area bottom.
 pub(crate) const MARGIN_BOTTOM: i32 = 10;
-/// Peak magnification of the icon directly under the pointer — the crest
-/// of the wave. 1.0 would be no magnification.
-pub(crate) const MAX_SCALE: f32 = 1.65;
+/// The default peak magnification (`dock.magnification_amount`), which
+/// the geometry tests are written against.
+#[cfg(test)]
+const MAX_SCALE: f32 = 1.65;
+
+/// The desktop dock's peak magnification for the dock settings: flat when
+/// magnification is off.
+pub(crate) fn desktop_max_scale(features: &groveshell_config::DockConfig) -> f32 {
+    if features.magnification {
+        features.magnification_amount
+    } else {
+        1.0
+    }
+}
 /// Running-indicator dot radius (96-DPI).
 pub(crate) const RUNNING_DOT_RADIUS: i32 = 3;
 
@@ -88,7 +99,7 @@ pub(crate) const RUNNING_DOT_RADIUS: i32 = 3;
 /// icon's *bottom* edge sits on; icons grow upward from it as they
 /// magnify. Pure and total (clamps an empty dock to one slot) so it's unit
 /// testable without a live monitor.
-pub(crate) fn panel_geometry(app_count: usize, icon_size_ref: i32, dpi: u32) -> PanelGeometry {
+pub(crate) fn panel_geometry(app_count: usize, icon_size_ref: i32, dpi: u32, max_scale: f32) -> PanelGeometry {
     let scaled = |v: i32| super::state::scaled(v, dpi);
     let icon = super::state::scaled(icon_size_ref, dpi).max(1);
     let gap = scaled(ICON_GAP);
@@ -99,11 +110,11 @@ pub(crate) fn panel_geometry(app_count: usize, icon_size_ref: i32, dpi: u32) -> 
     let panel_w = count * icon + (count - 1).max(0) * gap + pad_x * 2;
     let panel_h = icon + pad_y * 2;
 
-    let max_icon = (icon as f32 * MAX_SCALE).ceil() as i32;
+    let max_icon = (icon as f32 * max_scale).ceil() as i32;
     // Side headroom for the panel at the wave's widest spread (it widens
     // with the row, see `panel_at`); top headroom so a crest icon grows
     // fully above the panel.
-    let side_pad = max_spread(count, icon, gap) + 1;
+    let side_pad = max_spread(count, icon, gap, max_scale) + 1;
     let top_pad = (max_icon - icon).max(0) + pad_y;
     let window_w = panel_w + side_pad * 2;
     let window_h = panel_h + top_pad;
@@ -124,19 +135,19 @@ pub(crate) fn panel_geometry(app_count: usize, icon_size_ref: i32, dpi: u32) -> 
         centers.push(first_center + i * (icon + gap));
     }
 
-    PanelGeometry { panel_rect, centers, baseline_bottom, window_w, window_h, icon }
+    PanelGeometry { panel_rect, centers, baseline_bottom, window_w, window_h, icon, max_scale }
 }
 
 /// How far past either end of its resting row the wave can push a row of
 /// `count` icons, over every pointer position along it.
-fn max_spread(count: i32, icon: i32, gap: i32) -> i32 {
+fn max_spread(count: i32, icon: i32, gap: i32, max_scale: f32) -> i32 {
     let slots: Vec<RECT> = (0..count)
         .map(|i| RECT { left: i * (icon + gap), top: 0, right: i * (icon + gap) + icon, bottom: icon })
         .collect();
     let (row_left, row_right) = (slots[0].left, slots[slots.len() - 1].right);
     let mut spread = 0.0f32;
     for cursor in (row_left - icon)..=(row_right + icon) {
-        let rects = super::dock::magnify_row(&slots, Some(cursor as f32), 1.0, MAX_SCALE);
+        let rects = super::dock::magnify_row(&slots, Some(cursor as f32), 1.0, max_scale);
         spread = spread
             .max(row_left as f32 - rects[0].left)
             .max(rects[rects.len() - 1].right - row_right as f32);
@@ -145,7 +156,7 @@ fn max_spread(count: i32, icon: i32, gap: i32) -> i32 {
 }
 
 /// Result of [`panel_geometry`] — see its doc comment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PanelGeometry {
     pub(crate) panel_rect: RECT,
     pub(crate) centers: Vec<i32>,
@@ -154,6 +165,8 @@ pub(crate) struct PanelGeometry {
     pub(crate) window_h: i32,
     /// The resting (un-magnified) icon size, DPI-scaled.
     pub(crate) icon: i32,
+    /// Peak magnification the window was sized for.
+    pub(crate) max_scale: f32,
 }
 
 /// The dock window's resting top-left y within `bounds` (the monitor's
@@ -186,7 +199,7 @@ pub(crate) fn wave_icon_rects(geo: &PanelGeometry, cursor_x: Option<i32>, progre
             bottom: geo.baseline_bottom,
         })
         .collect();
-    super::dock::magnify_row(&slots, cursor_x.map(|x| x as f32), progress, MAX_SCALE)
+    super::dock::magnify_row(&slots, cursor_x.map(|x| x as f32), progress, geo.max_scale)
 }
 
 /// The panel behind icons drawn at `rects`: the resting panel, widened
@@ -421,7 +434,8 @@ impl DockWindow {
         let apps = super::dock::build_dock_apps(&live);
         let extras = super::dock_extras::extras(&super::state::dock_features(), true);
         let extra_icons = extras.iter().map(|&e| super::dock_extras::icon(e)).collect();
-        let geo = panel_geometry(apps.len() + extras.len(), icon_size_ref, dpi);
+        let max_scale = desktop_max_scale(&super::state::dock_features());
+        let geo = panel_geometry(apps.len() + extras.len(), icon_size_ref, dpi, max_scale);
         let autohidden = mode == "autohide";
         let base_left = work.left + (work.right - work.left - geo.window_w) / 2;
         let base_top = dock_base_top(work, geo.window_h, autohidden, dpi);
@@ -560,7 +574,8 @@ impl DockWindow {
         self.apps = super::dock::build_dock_apps(&live);
 
         let old = (self.geo.window_w, self.geo.window_h);
-        self.geo = panel_geometry(self.apps.len() + self.extras.len(), self.icon_size_ref, self.dpi);
+        let max_scale = desktop_max_scale(&super::state::dock_features());
+        self.geo = panel_geometry(self.apps.len() + self.extras.len(), self.icon_size_ref, self.dpi, max_scale);
         self.base_left = self.work.left + (self.work.right - self.work.left - self.geo.window_w) / 2;
         self.base_top = dock_base_top(self.work, self.geo.window_h, self.autohidden, self.dpi);
         // A resized window needs a surface at the new size, or the panel
@@ -1342,7 +1357,7 @@ mod tests {
 
     #[test]
     fn panel_geometry_spaces_centers_by_one_pitch() {
-        let geo = panel_geometry(3, 48, 96);
+        let geo = panel_geometry(3, 48, 96, MAX_SCALE);
         assert_eq!(geo.centers.len(), 3);
         let pitch = geo.centers[1] - geo.centers[0];
         assert_eq!(geo.centers[2] - geo.centers[1], pitch);
@@ -1352,7 +1367,7 @@ mod tests {
 
     #[test]
     fn panel_geometry_window_is_taller_and_wider_than_the_panel() {
-        let geo = panel_geometry(5, 48, 96);
+        let geo = panel_geometry(5, 48, 96, MAX_SCALE);
         let panel_w = geo.panel_rect.right - geo.panel_rect.left;
         let panel_h = geo.panel_rect.bottom - geo.panel_rect.top;
         assert!(geo.window_w > panel_w, "window needs side headroom for end-icon magnification");
@@ -1361,14 +1376,14 @@ mod tests {
 
     #[test]
     fn panel_geometry_clamps_an_empty_dock_to_one_slot() {
-        let geo = panel_geometry(0, 48, 96);
+        let geo = panel_geometry(0, 48, 96, MAX_SCALE);
         assert_eq!(geo.centers.len(), 1);
         assert!(geo.window_w > 0 && geo.window_h > 0);
     }
 
     #[test]
     fn wave_icons_never_overlap_at_any_cursor_position() {
-        let geo = panel_geometry(6, 48, 96);
+        let geo = panel_geometry(6, 48, 96, MAX_SCALE);
         let span_left = geo.centers[0] - geo.icon / 2;
         let span_right = geo.centers[geo.centers.len() - 1] + geo.icon / 2;
         for cursor in (span_left - 40)..(span_right + 40) {
@@ -1385,7 +1400,7 @@ mod tests {
         // squeezing the neighbours, so the window's headroom has to fit
         // the panel at full spread with the pointer anywhere along it.
         for count in [1, 3, 6, 10] {
-            let geo = panel_geometry(count, 48, 96);
+            let geo = panel_geometry(count, 48, 96, MAX_SCALE);
             let pad_x = PAD_X as f32;
             let span_left = geo.centers[0] - geo.icon / 2;
             let span_right = geo.centers[geo.centers.len() - 1] + geo.icon / 2;
@@ -1401,7 +1416,7 @@ mod tests {
 
     #[test]
     fn the_panel_rests_at_its_resting_rect() {
-        let geo = panel_geometry(4, 48, 96);
+        let geo = panel_geometry(4, 48, 96, MAX_SCALE);
         let rects = wave_icon_rects(&geo, None, 1.0);
         let panel = panel_at(&geo, &rects, 96);
         let rest = geo.panel_rect;
@@ -1410,7 +1425,7 @@ mod tests {
 
     #[test]
     fn wave_with_no_cursor_leaves_every_icon_at_rest() {
-        let geo = panel_geometry(4, 48, 96);
+        let geo = panel_geometry(4, 48, 96, MAX_SCALE);
         let rects = wave_icon_rects(&geo, None, 1.0);
         for r in &rects {
             assert_eq!(r.right - r.left, geo.icon as f32);
@@ -1420,7 +1435,7 @@ mod tests {
 
     #[test]
     fn wave_magnifies_the_icon_under_the_cursor_the_most() {
-        let geo = panel_geometry(5, 48, 96);
+        let geo = panel_geometry(5, 48, 96, MAX_SCALE);
         let rects = wave_icon_rects(&geo, Some(geo.centers[2]), 1.0);
         let widths: Vec<f32> = rects.iter().map(|r| r.right - r.left).collect();
         assert!(widths[2] > widths[1]);
@@ -1432,7 +1447,7 @@ mod tests {
 
     #[test]
     fn icon_at_follows_the_drawn_icons() {
-        let geo = panel_geometry(3, 48, 96);
+        let geo = panel_geometry(3, 48, 96, MAX_SCALE);
         let resting = wave_icon_rects(&geo, None, 0.0);
         assert_eq!(icon_at(&resting, geo.centers[0]), Some(0));
         assert_eq!(icon_at(&resting, geo.centers[2]), Some(2));
@@ -1448,5 +1463,31 @@ mod tests {
                 assert!(cursor as f32 >= (prev + r.left) / 2.0 - 1.0 && (cursor as f32) < (r.right + next) / 2.0 + 1.0);
             }
         }
+    }
+
+    #[test]
+    fn magnification_off_is_flat() {
+        let geo = panel_geometry(4, 48, 96, 1.0);
+        let resting = wave_icon_rects(&geo, None, 0.0);
+        assert_eq!(wave_icon_rects(&geo, Some(geo.centers[1]), 1.0), resting);
+    }
+
+    #[test]
+    fn max_scale_follows_the_switches() {
+        let mut features = groveshell_config::DockConfig::default();
+        assert!((desktop_max_scale(&features) - 1.65).abs() < 1e-6);
+        assert!((super::super::dock::dash_max_scale(&features) - 1.5005).abs() < 1e-3);
+        features.magnification_amount = 2.0;
+        assert!((desktop_max_scale(&features) - 2.0).abs() < 1e-6);
+        features.magnification = false;
+        assert_eq!(desktop_max_scale(&features), 1.0);
+        assert_eq!(super::super::dock::dash_max_scale(&features), 1.0);
+    }
+
+    #[test]
+    fn a_bigger_magnification_makes_room_above_the_panel() {
+        let small = panel_geometry(4, 48, 96, 1.2);
+        let big = panel_geometry(4, 48, 96, 2.0);
+        assert!(big.window_h > small.window_h && big.window_w > small.window_w);
     }
 }

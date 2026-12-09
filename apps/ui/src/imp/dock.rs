@@ -198,7 +198,19 @@ pub(crate) fn dock_layout(monitor: &str, pinned_count: usize, total_count: usize
 /// Peak magnification of the overview dash icon directly under the
 /// pointer — a touch gentler than the persistent dock's crest, since the
 /// dash sits inside the busier overview.
-const DASH_MAX_SCALE: f32 = 1.5;
+/// How much of the desktop dock's magnification the dash uses: a little
+/// less, so the default 1.65 comes out at its long-standing 1.5.
+const DASH_SCALE_SHARE: f32 = 0.77;
+
+/// The dash's peak magnification for the dock settings: flat when
+/// magnification is off.
+pub(crate) fn dash_max_scale(features: &groveshell_config::DockConfig) -> f32 {
+    if features.magnification {
+        1.0 + (features.magnification_amount - 1.0) * DASH_SCALE_SHARE
+    } else {
+        1.0
+    }
+}
 
 /// A dock row's icons with the macOS-style wave applied, as the rects to
 /// draw them at.
@@ -383,7 +395,7 @@ pub(crate) struct DashGeometry {
 pub(crate) fn dash_geometry(monitor: &str, apps: &[DockApp], wave: &DockWave) -> DashGeometry {
     let pinned = pinned_count(apps);
     let (bar, resting, divider) = dock_layout(monitor, pinned, apps.len());
-    let icons = magnify_row(&resting, wave.cursor(), wave.progress(), DASH_MAX_SCALE);
+    let icons = magnify_row(&resting, wave.cursor(), wave.progress(), dash_max_scale(&super::state::dock_features()));
     let pad_x = scaled(DOCK_PADDING_X, super::state::reference_dpi()) as f32;
     let mut bar = D2D_RECT_F { left: bar.left as f32, top: bar.top as f32, right: bar.right as f32, bottom: bar.bottom as f32 };
     if let (Some(first), Some(last)) = (icons.first(), icons.last()) {
