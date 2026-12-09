@@ -255,7 +255,6 @@ pub(crate) fn set_dock_features(features: &groveshell_config::DockConfig) {
 
 /// Reads the re-entrancy-safe mirror of the `[dock]` feature switches.
 /// Safe to call from inside an active `STATE.with` borrow.
-#[allow(dead_code)]
 pub(crate) fn dock_features() -> groveshell_config::DockConfig {
     DOCK_FEATURES.with(|c| c.borrow().clone())
 }

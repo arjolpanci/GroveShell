@@ -766,6 +766,225 @@ pub(crate) fn next_window(windows: &[isize], last_focused: Option<isize>) -> Opt
     }
 }
 
+/// Whether clicking an app with `window_count` windows shows the window
+/// picker rather than going straight to a window.
+pub(crate) fn wants_picker(window_count: usize, picker_enabled: bool) -> bool {
+    picker_enabled && window_count >= 2
+}
+
+/// The picker's windows in the order it shows them: those on the current
+/// workspace first, then the rest, each in `windows`' own order and
+/// labelled with its workspace. `info` gives a window's (is it on the
+/// current workspace, its workspace label), or `None` for a window that
+/// has closed, which is left out.
+pub(crate) fn picker_order(
+    windows: &[isize],
+    info: impl Fn(isize) -> Option<(bool, String)>,
+) -> Vec<(isize, Option<String>)> {
+    let known: Vec<(isize, bool, String)> =
+        windows.iter().filter_map(|&h| info(h).map(|(current, label)| (h, current, label))).collect();
+    let here = known.iter().filter(|(_, current, _)| *current).map(|(h, _, _)| (*h, None));
+    let elsewhere = known.iter().filter(|(_, current, _)| !*current).map(|(h, _, label)| (*h, Some(label.clone())));
+    here.chain(elsewhere).collect()
+}
+
+/// `picker_order`'s windows as the popover shows them, each with its
+/// title and `icon`.
+pub(crate) fn picker_items(
+    windows: &[isize],
+    icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
+) -> Vec<super::dock_popover::PickerItem> {
+    // Read under one borrow, then decided outside it.
+    let places: HashMap<isize, (bool, String)> = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let Some(st) = state.as_ref() else { return HashMap::new() };
+        windows
+            .iter()
+            .filter_map(|&h| {
+                let monitor = st.workspaces.monitor_of_window(h)?;
+                let tracker = st.workspaces.get(&monitor)?;
+                let index = tracker.index_of(tracker.workspace_of(h)?)?;
+                Some((h, (index == tracker.current_index(), format!("Workspace {}", index + 1))))
+            })
+            .collect()
+    });
+    let info = |h: isize| {
+        // SAFETY: a plain query on a handle that may have closed.
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(HWND(h as *mut c_void)) }.as_bool() {
+            return None;
+        }
+        // A window the workspaces do not track is wherever the user is.
+        Some(places.get(&h).cloned().unwrap_or((true, String::new())))
+    };
+    picker_order(windows, info)
+        .into_iter()
+        .map(|(hwnd, workspace_label)| super::dock_popover::PickerItem {
+            hwnd,
+            title: groveshell_window_model::describe(hwnd).map(|w| w.title).unwrap_or_default(),
+            workspace_label,
+            icon: icon.clone(),
+        })
+        .collect()
+}
+
+/// The key `LAST_FOCUSED` files a window under: its app's lowercased exe.
+fn focus_key(hwnd: isize) -> String {
+    groveshell_window_model::describe(hwnd).and_then(|w| w.exe_name).map(|e| e.to_lowercase()).unwrap_or_default()
+}
+
+/// Records `hwnd` as its app's last-focused window, so cycling carries on
+/// from it.
+pub(crate) fn remember_focus(hwnd: isize) {
+    let key = focus_key(hwnd);
+    LAST_FOCUSED.with(|m| {
+        m.borrow_mut().insert(key, hwnd);
+    });
+}
+
+/// The window a click on an app with `windows` cycles to, recorded as
+/// the new last-focused one.
+pub(crate) fn last_focused_cycle(windows: &[isize]) -> Option<isize> {
+    let key = windows.first().map(|&h| focus_key(h)).unwrap_or_default();
+    let last = LAST_FOCUSED.with(|m| m.borrow().get(&key).copied());
+    let next = next_window(windows, last)?;
+    LAST_FOCUSED.with(|m| {
+        m.borrow_mut().insert(key, next);
+    });
+    Some(next)
+}
+
+/// Focuses a window chosen from a dock. From the dash (`dash_monitor`
+/// set) the overview switches to its workspace if need be and closes
+/// onto it, as a search result does; from the desktop dock its
+/// workspace comes into view and it is restored and brought forward.
+pub(crate) fn focus_window_from_dock(hwnd: isize, dash_monitor: Option<&str>) {
+    let handle = HWND(hwnd as *mut c_void);
+    // SAFETY: a plain query on a handle that may have closed.
+    if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(handle) }.as_bool() {
+        return;
+    }
+    remember_focus(hwnd);
+    if let Some(monitor) = dash_monitor {
+        super::overview::focus_window_from_search(monitor, handle);
+        return;
+    }
+    let switch = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let st = state.as_ref()?;
+        let monitor = st.workspaces.monitor_of_window(hwnd)?;
+        let tracker = st.workspaces.get(&monitor)?;
+        let page = tracker.index_of(tracker.workspace_of(hwnd)?)?;
+        (page != tracker.current_index()).then_some((monitor, page))
+    });
+    if let Some((monitor, page)) = switch {
+        super::workspaces::commit_workspace_switch(&monitor, page);
+    }
+    // SAFETY: restoring and foregrounding a live top-level window; the
+    // click that led here is user input, so the foreground change is
+    // allowed.
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(handle).as_bool() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                handle,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+        }
+        let _ = SetForegroundWindow(handle);
+    }
+}
+
+/// How many windows the dash entry at `index` has.
+fn dash_window_count(monitor: &str, index: usize) -> usize {
+    super::state::STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|st| st.overviews.get(monitor))
+            .and_then(|ov| ov.dock_apps.get(index))
+            .map_or(0, |app| app.windows.len())
+    })
+}
+
+/// The screen rect of a window's client area, the work area of its
+/// monitor, and its DPI.
+pub(crate) fn screen_context(hwnd: HWND) -> (RECT, RECT, u32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut origin = windows::Win32::Foundation::POINT::default();
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries into live locals.
+    let dpi = unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin);
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96)
+    };
+    (RECT { left: origin.x, top: origin.y, right: origin.x, bottom: origin.y }, info.rcWork, dpi)
+}
+
+/// `rect` moved from window-local to screen coordinates.
+pub(crate) fn to_screen(rect: D2D_RECT_F, origin: RECT) -> RECT {
+    RECT {
+        left: origin.left + rect.left.round() as i32,
+        top: origin.top + rect.top.round() as i32,
+        right: origin.left + rect.right.round() as i32,
+        bottom: origin.top + rect.bottom.round() as i32,
+    }
+}
+
+/// Opens the window picker above the dash entry at `index`.
+pub(crate) fn open_dash_picker(monitor: &str, index: usize, by_hover: bool) {
+    let found = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        let app = ov.dock_apps.get(index)?;
+        let geo = dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        Some((ov.hwnd, *geo.icons.get(index)?, app.windows.clone(), app.icon.clone()))
+    });
+    let Some((overview_hwnd, icon_rect, windows, icon)) = found else { return };
+    let items = picker_items(&windows, icon);
+    if items.len() < 2 {
+        return;
+    }
+    let (origin, work, dpi) = screen_context(overview_hwnd);
+    super::dock_popover::open(
+        super::dock_popover::PopoverAnchor::Dash { monitor: monitor.to_string() },
+        to_screen(icon_rect, origin),
+        work,
+        dpi,
+        super::dock_popover::PopoverContent::Windows(items),
+        by_hover,
+    );
+}
+
+/// The pointer moved over the overview at `(x, y)`: resting on a dash
+/// icon with several windows opens its picker, moving off forgets it.
+pub(crate) fn on_dash_hover(monitor: &str, x: i32, y: i32) {
+    let features = super::state::dock_features();
+    let anchor = super::dock_popover::PopoverAnchor::Dash { monitor: monitor.to_string() };
+    if !(features.window_picker && features.picker_on_hover) {
+        return;
+    }
+    let hit = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        if !matches!(ov.mode, super::overview::OverviewMode::Live { .. }) {
+            return None;
+        }
+        let geo = dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        let index = dash_hit(&geo, x, y)?;
+        Some((index, ov.dock_apps.get(index)?.windows.len()))
+    });
+    match hit {
+        Some((index, count)) if count >= 2 => {
+            let monitor = monitor.to_string();
+            super::dock_popover::schedule_hover(
+                anchor,
+                index,
+                Box::new(move || open_dash_picker(&monitor, index, true)),
+            );
+        }
+        _ => super::dock_popover::cancel_hover(&anchor),
+    }
+}
+
 /// Activates the dock entry at `index`: focuses its next tracked
 /// window (cycling past whichever one was last focused, if any —
 /// switching that window's workspace into view first, same as clicking
@@ -773,6 +992,10 @@ pub(crate) fn next_window(windows: &[isize], last_focused: Option<isize>) -> Opt
 /// shortcut. No-op if the index is stale (dock rebuilt or overview
 /// closed between hover and click) or the entry somehow has neither.
 pub(crate) fn activate_dock_app(monitor: &str, index: usize) {
+    if wants_picker(dash_window_count(monitor, index), super::state::dock_features().window_picker) {
+        open_dash_picker(monitor, index, false);
+        return;
+    }
     let target = super::state::STATE.with(|s| {
         let state = s.borrow();
         let st = state.as_ref()?;
@@ -1240,5 +1463,29 @@ mod tests {
     fn anchor_x_falls_back_to_center_for_an_unknown_alignment() {
         assert_eq!(anchor_x(0, 200, 40, "bogus"), 80);
     }
-}
 
+    #[test]
+    fn picker_orders_current_workspace_first() {
+        let info = |h: isize| Some(if h % 2 == 0 { (true, String::new()) } else { (false, format!("Workspace {h}")) });
+        let order = picker_order(&[1, 2, 3, 4], info);
+        assert_eq!(
+            order,
+            vec![(2, None), (4, None), (1, Some("Workspace 1".to_string())), (3, Some("Workspace 3".to_string()))]
+        );
+    }
+
+    #[test]
+    fn picker_items_drop_closed_windows() {
+        let info = |h: isize| (h != 3).then(|| (true, String::new()));
+        let order = picker_order(&[1, 2, 3], info);
+        assert_eq!(order.iter().map(|(h, _)| *h).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn wants_picker_needs_two_windows_and_the_switch() {
+        assert!(!wants_picker(1, true));
+        assert!(wants_picker(2, true));
+        assert!(!wants_picker(2, false));
+        assert!(!wants_picker(0, true));
+    }
+}

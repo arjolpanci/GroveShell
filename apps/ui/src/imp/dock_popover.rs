@@ -33,9 +33,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, IsIconic, IsWindow, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, IsWindow, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -57,6 +57,13 @@ const WM_POPOVER_CLOSE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 
 const ANIM_TIMER: usize = 1;
 /// Checks whether the pointer has left a hover-opened panel.
 const HOVER_TIMER: usize = 2;
+/// While the picker is open, drops windows that have closed.
+const REFRESH_TIMER: usize = 3;
+const REFRESH_MS: u32 = 400;
+/// Runs a hover's pending open once the pointer has rested on the icon.
+const INTENT_TIMER: usize = 4;
+/// How long the pointer rests on an icon before its picker opens.
+pub(crate) const HOVER_OPEN_MS: u32 = 450;
 const HOVER_POLL_MS: u32 = 100;
 /// How long the pointer may be away from icon and panel before a
 /// hover-opened panel closes.
@@ -186,11 +193,28 @@ pub(crate) fn preview_rect(card: RECT, dpi: u32) -> RECT {
     }
 }
 
-/// A picker card's close button, in its top-right corner.
+/// The largest rect of a `width` × `height` source's shape that fits in
+/// `frame`, centred. A source with no size fills the frame.
+pub(crate) fn fit_rect(width: i32, height: i32, frame: RECT) -> RECT {
+    let (fw, fh) = (frame.right - frame.left, frame.bottom - frame.top);
+    if width <= 0 || height <= 0 || fw <= 0 || fh <= 0 {
+        return frame;
+    }
+    let scale = (fw as f32 / width as f32).min(fh as f32 / height as f32);
+    let (w, h) = ((width as f32 * scale).round() as i32, (height as f32 * scale).round() as i32);
+    let left = frame.left + (fw - w) / 2;
+    let top = frame.top + (fh - h) / 2;
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// A picker card's close button, at the right end of its title line.
+/// Not over the preview: DWM draws live previews above everything the
+/// panel paints, so a button there would be hidden.
 fn close_rect(card: RECT, dpi: u32) -> RECT {
     let size = scaled(CLOSE_SIZE, dpi);
-    let inset = scaled(CARD_INSET + 4, dpi);
-    RECT { left: card.right - inset - size, top: card.top + inset, right: card.right - inset, bottom: card.top + inset + size }
+    let inset = scaled(CARD_INSET, dpi);
+    let top = card.top + inset + scaled(PREVIEW_H, dpi) + scaled(4, dpi);
+    RECT { left: card.right - inset - size, top, right: card.right - inset, bottom: top + size }
 }
 
 /// The stack's size and each item's rect: a list for a few items, a
@@ -245,13 +269,63 @@ struct Popover {
     /// The window that had the foreground before a click-opened panel
     /// took it: given back when the panel is dismissed with Esc.
     return_focus: Option<isize>,
-    /// Set while the panel itself is handing focus to a picked window,
-    /// so the deactivation that follows does not try to restore focus.
+    /// Whether the panel is on screen.
     shown: bool,
+    /// For each picker card whose window DWM cannot show live (minimized,
+    /// or parked on another workspace), the last picture taken of it:
+    /// width, height and a GDI bitmap this panel owns.
+    stills: Vec<Option<(i32, i32, isize)>>,
 }
+
+/// A dock icon the pointer is resting on: which dock, which icon.
+type HoverKey = (PopoverAnchor, usize);
 
 thread_local! {
     static POPOVER: RefCell<Option<Popover>> = const { RefCell::new(None) };
+    /// The open waiting for the pointer to rest, and what runs it.
+    static INTENT: RefCell<Option<(HoverKey, Box<dyn FnOnce()>)>> = RefCell::new(None);
+    /// The icon the last hover-run open was for, so resting on it again
+    /// while its panel is up does not open it a second time.
+    static HOVER_OPENED: RefCell<Option<HoverKey>> = const { RefCell::new(None) };
+}
+
+/// The pointer has come to rest on icon `index` of `anchor`'s dock:
+/// `run` (which opens its panel) goes once it has stayed there for
+/// [`HOVER_OPEN_MS`]. Moving to another icon replaces the wait.
+pub(crate) fn schedule_hover(anchor: PopoverAnchor, index: usize, run: Box<dyn FnOnce()>) {
+    let key = (anchor, index);
+    let pending = INTENT.with(|i| i.borrow().as_ref().is_some_and(|(k, _)| *k == key));
+    let already_open = is_open_for(&key.0) && HOVER_OPENED.with(|h| h.borrow().as_ref() == Some(&key));
+    if pending || already_open {
+        return;
+    }
+    INTENT.with(|i| *i.borrow_mut() = Some((key, run)));
+    if let Some((hwnd, _)) = window() {
+        // SAFETY: this module's own window; re-arming resets the wait.
+        unsafe {
+            SetTimer(hwnd, INTENT_TIMER, HOVER_OPEN_MS, None);
+        }
+    }
+}
+
+/// The pointer left `anchor`'s icons: forget a wait it started.
+pub(crate) fn cancel_hover(anchor: &PopoverAnchor) {
+    INTENT.with(|i| {
+        let mut i = i.borrow_mut();
+        if i.as_ref().is_some_and(|(k, _)| k.0 == *anchor) {
+            *i = None;
+        }
+    });
+}
+
+fn run_hover_intent(hwnd: HWND) {
+    // SAFETY: this module's own window.
+    unsafe {
+        let _ = KillTimer(hwnd, INTENT_TIMER);
+    }
+    let Some((key, run)) = INTENT.with(|i| i.borrow_mut().take()) else { return };
+    run();
+    HOVER_OPENED.with(|h| *h.borrow_mut() = Some(key));
 }
 
 fn window() -> Option<(HWND, bool)> {
@@ -302,19 +376,82 @@ fn window() -> Option<(HWND, bool)> {
 
 /// Opens the panel above `icon` (screen coordinates) on the monitor whose
 /// work area is `work`, replacing whatever it showed before.
-pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, content: PopoverContent, by_hover: bool) {
-    let Some((hwnd, backdrop)) = window() else { return };
-    let (size, rects) = match &content {
+fn layout(content: &PopoverContent, dpi: u32, work: RECT) -> ((i32, i32), Vec<RECT>) {
+    match content {
         PopoverContent::Windows(items) => {
             picker_layout(items.len(), dpi, work.right - work.left - 2 * scaled(EDGE_MARGIN, dpi))
         }
         PopoverContent::Stack { items, .. } => stack_layout(items.len(), dpi),
-    };
+    }
+}
+
+/// The last pictures of the picker's windows that DWM cannot show live.
+fn take_stills(content: &PopoverContent) -> Vec<Option<(i32, i32, isize)>> {
+    match content {
+        PopoverContent::Windows(items) => items
+            .iter()
+            .map(|item| {
+                let live = super::thumbnails::can_preview(HWND(item.hwnd as *mut c_void));
+                if live {
+                    None
+                } else {
+                    super::last_seen::copy_of(item.hwnd)
+                }
+            })
+            .collect(),
+        PopoverContent::Stack { .. } => Vec::new(),
+    }
+}
+
+fn free_stills(stills: &mut Vec<Option<(i32, i32, isize)>>) {
+    for (_, _, bitmap) in stills.drain(..).flatten() {
+        // SAFETY: the bitmap is a copy this panel owns.
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HBITMAP(
+                bitmap as *mut c_void,
+            ));
+        }
+    }
+}
+
+/// Points the panel's live previews at its picker windows, each fitted
+/// to its card's frame in the window's own shape.
+fn sync_previews() {
+    let wanted = POPOVER.with(|p| {
+        let p = p.borrow();
+        let p = p.as_ref()?;
+        let PopoverContent::Windows(items) = &p.content else { return Some((p.hwnd, Vec::new())) };
+        let previews = items
+            .iter()
+            .zip(&p.rects)
+            .filter_map(|(item, card)| {
+                let source = HWND(item.hwnd as *mut c_void);
+                if !super::thumbnails::can_preview(source) {
+                    return None;
+                }
+                let mut r = RECT::default();
+                // SAFETY: a plain query into a live local.
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(source, &mut r).ok()? };
+                Some((source, fit_rect(r.right - r.left, r.bottom - r.top, preview_rect(*card, p.dpi)), None))
+            })
+            .collect::<Vec<_>>();
+        Some((p.hwnd, previews))
+    });
+    if let Some((hwnd, previews)) = wanted {
+        super::thumbnails::sync(hwnd, &previews);
+    }
+}
+
+pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, content: PopoverContent, by_hover: bool) {
+    let Some((hwnd, backdrop)) = window() else { return };
+    let (size, rects) = layout(&content, dpi, work);
     let rect = popover_rect(icon, size, work, scaled(ANCHOR_GAP, dpi), scaled(EDGE_MARGIN, dpi));
     // SAFETY: a plain query.
     let foreground = unsafe { GetForegroundWindow() };
 
-    let old_gpu = POPOVER.with(|p| p.borrow_mut().take()).and_then(|old| {
+    super::thumbnails::clear(hwnd);
+    let old_gpu = POPOVER.with(|p| p.borrow_mut().take()).and_then(|mut old| {
+        free_stills(&mut old.stills);
         if old.size == size {
             old.gpu
         } else {
@@ -322,9 +459,11 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
         }
     });
     let now = Instant::now();
-    // The surface goes before a new one is made: a window holds one
-    // composition target at a time.
+    // The old surface is gone before a new one is made: a window holds
+    // one composition target at a time.
     let gpu = old_gpu.or_else(|| gpu::create_surface(hwnd, size.0, size.1));
+    let stills = take_stills(&content);
+    let picker = matches!(content, PopoverContent::Windows(_));
     POPOVER.with(|p| {
         *p.borrow_mut() = Some(Popover {
             hwnd,
@@ -344,6 +483,7 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             glows: Vec::new(),
             return_focus: (foreground != hwnd && !foreground.is_invalid()).then_some(foreground.0 as isize),
             shown: true,
+            stills,
         })
     });
 
@@ -363,11 +503,95 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
         if by_hover {
             SetTimer(hwnd, HOVER_TIMER, HOVER_POLL_MS, None);
         }
+        if picker {
+            SetTimer(hwnd, REFRESH_TIMER, REFRESH_MS, None);
+        }
     }
+    sync_previews();
     paint();
     if !by_hover {
         super::util::force_foreground(hwnd);
     }
+}
+
+/// Drops picker windows that have closed: re-lays the panel out around
+/// the rest, or closes it once fewer than two remain.
+fn refresh_picker() {
+    let changed = POPOVER.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.as_mut()?;
+        let PopoverContent::Windows(items) = &mut p.content else { return None };
+        let before = items.len();
+        let mut keep = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            // SAFETY: a plain query on a handle that may have closed.
+            keep.push((i, unsafe { IsWindow(HWND(item.hwnd as *mut c_void)) }.as_bool()));
+        }
+        if keep.iter().all(|(_, alive)| *alive) {
+            return None;
+        }
+        let mut index = 0;
+        items.retain(|_| {
+            let alive = keep[index].1;
+            index += 1;
+            alive
+        });
+        let mut stills = std::mem::take(&mut p.stills);
+        let mut kept_stills = Vec::new();
+        for (still, (_, alive)) in stills.drain(..).zip(&keep) {
+            if *alive {
+                kept_stills.push(still);
+            } else {
+                free_stills(&mut vec![still]);
+            }
+        }
+        p.stills = kept_stills;
+        Some((before, items.len()))
+    });
+    let Some((_, remaining)) = changed else { return };
+    if remaining < 2 {
+        close();
+        return;
+    }
+    let placed = POPOVER.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.as_mut()?;
+        let work = super::dock::screen_context(p.hwnd).1;
+        let (size, rects) = layout(&p.content, p.dpi, work);
+        let rect = popover_rect(p.icon, size, work, scaled(ANCHOR_GAP, p.dpi), scaled(EDGE_MARGIN, p.dpi));
+        let resized = size != p.size;
+        if resized {
+            p.gpu = None;
+        }
+        p.size = size;
+        p.rects = rects;
+        p.pos = (rect.left, rect.top);
+        p.hover = None;
+        Some((p.hwnd, rect, resized))
+    });
+    let Some((hwnd, rect, resized)) = placed else { return };
+    if resized {
+        let surface = gpu::create_surface(hwnd, rect.right - rect.left, rect.bottom - rect.top);
+        POPOVER.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                p.gpu = surface;
+            }
+        });
+    }
+    // SAFETY: this module's own window.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE,
+        );
+    }
+    sync_previews();
+    paint();
 }
 
 /// Closes the panel if it is open.
@@ -382,21 +606,20 @@ pub(crate) fn close() {
         p.anchor = None;
         p.glows.clear();
         p.hover = None;
+        free_stills(&mut p.stills);
         Some(p.hwnd)
     });
     if let Some(hwnd) = hwnd {
+        super::thumbnails::clear(hwnd);
         // SAFETY: this module's own window; killing a timer that is not
         // set is a documented no-op.
         unsafe {
             let _ = KillTimer(hwnd, ANIM_TIMER);
             let _ = KillTimer(hwnd, HOVER_TIMER);
+            let _ = KillTimer(hwnd, REFRESH_TIMER);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
-}
-
-pub(crate) fn is_open() -> bool {
-    POPOVER.with(|p| p.borrow().as_ref().is_some_and(|p| p.shown))
 }
 
 pub(crate) fn is_open_for(anchor: &PopoverAnchor) -> bool {
@@ -475,9 +698,16 @@ fn paint() {
                         groveshell_ui_kit::hover::wash(&mut c, *card, radius, super::design::color::surface_raised(), glow);
                         let preview = preview_rect(*card, dpi);
                         c.fill_round_rect(preview, radius, COLORREF(super::design::color::surface_overlay()));
-                        // The app's icon stands in under the live preview,
-                        // and is all there is for a window DWM cannot show.
-                        if let Some(icon) = &item.icon {
+                        // The last picture of a window DWM cannot show live;
+                        // failing that, the app's icon, which also sits under
+                        // a live preview until DWM's first frame.
+                        let still = p.stills.get(i).copied().flatten().and_then(|(w, h, bitmap)| {
+                            let bitmap = gpu::bitmap_from_hbitmap(ctx, windows::Win32::Graphics::Gdi::HBITMAP(bitmap as *mut c_void))?;
+                            Some((w, h, bitmap))
+                        });
+                        if let Some((w, h, bitmap)) = still {
+                            gpu::draw_rounded_bitmap(ctx, d2d(fit_rect(w, h, preview)), radius as f32, &bitmap);
+                        } else if let Some(icon) = &item.icon {
                             let size = scaled(48, dpi);
                             let cx = (preview.left + preview.right) / 2;
                             let cy = (preview.top + preview.bottom) / 2;
@@ -488,7 +718,12 @@ fn paint() {
                         }
                         let inset = scaled(CARD_INSET, dpi);
                         let line = scaled(CARD_TEXT_H / 2, dpi);
-                        let title = RECT { left: card.left + inset, top: preview.bottom + scaled(2, dpi), right: card.right - inset, bottom: preview.bottom + scaled(2, dpi) + line };
+                        let title = RECT {
+                            left: card.left + inset,
+                            top: preview.bottom + scaled(2, dpi),
+                            right: close_rect(*card, dpi).left - scaled(4, dpi),
+                            bottom: preview.bottom + scaled(2, dpi) + line,
+                        };
                         c.set_font_size(super::design::typography::BODY_PX);
                         c.set_text_color(COLORREF(super::design::color::text()));
                         c.text(title, &item.title, DRAW_TEXT_FORMAT(0));
@@ -632,8 +867,12 @@ fn on_click(x: i32, y: i32) {
     });
     match action {
         Some(Action::Pick(hwnd)) => {
+            let dash = POPOVER.with(|p| match p.borrow().as_ref().and_then(|p| p.anchor.clone()) {
+                Some(PopoverAnchor::Dash { monitor }) => Some(monitor),
+                _ => None,
+            });
             close();
-            pick_window(hwnd);
+            super::dock::focus_window_from_dock(hwnd, dash.as_deref());
         }
         Some(Action::CloseWindow(hwnd)) => {
             // SAFETY: asking a window to close is what its own close
@@ -651,22 +890,6 @@ fn on_click(x: i32, y: i32) {
             }
         }
         None => {}
-    }
-}
-
-/// Brings a picked window forward.
-fn pick_window(hwnd: isize) {
-    let h = HWND(hwnd as *mut c_void);
-    // SAFETY: plain calls on a window handle that may have closed, which
-    // they tolerate.
-    unsafe {
-        if !IsWindow(h).as_bool() {
-            return;
-        }
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(h);
     }
 }
 
@@ -745,6 +968,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             close();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == INTENT_TIMER => {
+            run_hover_intent(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == REFRESH_TIMER => {
+            refresh_picker();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == HOVER_TIMER => {
             on_hover_poll();
             LRESULT(0)
@@ -809,5 +1040,16 @@ mod tests {
         let (_, grid) = stack_layout(LIST_MAX + 1, 96);
         assert_eq!(grid[1].top, grid[0].top);
         assert!(grid[GRID_COLUMNS].top > grid[0].top);
+    }
+
+    #[test]
+    fn a_preview_keeps_its_window_shape_inside_the_card() {
+        let frame = RECT { left: 10, top: 10, right: 210, bottom: 134 };
+        // Wide window: full width, centred vertically.
+        assert_eq!(fit_rect(1600, 800, frame), RECT { left: 10, top: 22, right: 210, bottom: 122 });
+        // Tall window: full height, centred horizontally.
+        assert_eq!(fit_rect(500, 1000, frame), RECT { left: 79, top: 10, right: 141, bottom: 134 });
+        // A degenerate source fills the frame.
+        assert_eq!(fit_rect(0, 0, frame), frame);
     }
 }

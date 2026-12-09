@@ -377,6 +377,10 @@ pub(crate) struct DockWindow {
     last_offset: i32,
     /// Frame counter, driving the slow app-refresh cadence.
     ticks: u64,
+    /// The icon the pointer rests on and since when, for opening its
+    /// window picker on hover; and whether that rest already opened it.
+    hover_icon: Option<(usize, Instant)>,
+    hover_opened: bool,
     /// Cheap signature of the last-seen running-window set + pinned list,
     /// so the periodic refresh skips the expensive `build_dock_apps` (COM
     /// shortcut/icon resolution) when nothing actually changed.
@@ -505,6 +509,8 @@ impl DockWindow {
             wave: 0.0,
             last_offset: -1,
             ticks: 0,
+            hover_icon: None,
+            hover_opened: false,
             last_sig: sig,
         };
         // Only an "always" dock reserves screen space; an "autohide" dock
@@ -771,12 +777,57 @@ impl DockWindow {
         wave_icon_rects(&self.geo, self.wave_x, self.wave)
     }
 
-    /// A click at window-local `x`: focus (or launch) the icon under it.
+    /// A click at window-local `x` on the icon under it: the window
+    /// picker for an app with several windows (or the next of them, with
+    /// the picker off), else its window, else a launch.
     pub(crate) fn on_click(&mut self, x: i32) {
-        if let Some(i) = icon_at(&self.icon_rects(), x) {
-            if let Some(app) = self.apps.get(i) {
-                focus_or_launch(app);
+        let Some(i) = icon_at(&self.icon_rects(), x) else { return };
+        let Some(app) = self.apps.get(i) else { return };
+        if super::dock::wants_picker(app.windows.len(), super::state::dock_features().window_picker) {
+            self.open_picker(i, false);
+        } else if app.windows.len() >= 2 {
+            if let Some(hwnd) = super::dock::last_focused_cycle(&app.windows) {
+                super::dock::focus_window_from_dock(hwnd, None);
             }
+        } else {
+            focus_or_launch(app);
+        }
+    }
+
+    /// Opens the window picker above icon `index`.
+    fn open_picker(&mut self, index: usize, by_hover: bool) {
+        let Some(rect) = self.icon_rects().get(index).copied() else { return };
+        let Some(app) = self.apps.get(index) else { return };
+        let items = super::dock::picker_items(&app.windows, app.icon.clone());
+        if items.len() < 2 {
+            return;
+        }
+        let (origin, work, _) = super::dock::screen_context(self.hwnd);
+        super::dock_popover::open(
+            super::dock_popover::PopoverAnchor::DesktopDock,
+            super::dock::to_screen(rect, origin),
+            work,
+            self.dpi,
+            super::dock_popover::PopoverContent::Windows(items),
+            by_hover,
+        );
+    }
+
+    /// Opens the picker once the pointer has rested on an icon with
+    /// several windows, if hovering is set to.
+    fn update_hover_picker(&mut self) {
+        let features = super::state::dock_features();
+        let over = self.cursor_x.and_then(|x| icon_at(&self.icon_rects(), x));
+        if over != self.hover_icon.map(|(i, _)| i) {
+            self.hover_icon = over.map(|i| (i, Instant::now()));
+            self.hover_opened = false;
+        }
+        let Some((index, since)) = self.hover_icon else { return };
+        let ready = since.elapsed() >= Duration::from_millis(super::dock_popover::HOVER_OPEN_MS as u64);
+        let several = self.apps.get(index).is_some_and(|a| a.windows.len() >= 2);
+        if features.window_picker && features.picker_on_hover && ready && several && !self.hover_opened {
+            self.hover_opened = true;
+            self.open_picker(index, true);
         }
     }
 
@@ -878,6 +929,7 @@ impl DockWindow {
                 }
             }
         }
+        self.update_hover_picker();
         let slide_p = self.autohide.tick(now);
         // The desktop dock gets out of the way on the same number that
         // brings the overview's dash in, so the two cross over instead of

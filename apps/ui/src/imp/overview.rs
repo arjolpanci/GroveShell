@@ -2017,6 +2017,7 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
 /// you're about to click. A no-op while a carousel or window drag is
 /// in progress — those already show their own hover feedback.
 pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
+    super::dock::on_dash_hover(monitor, x, y);
     let result = STATE.with(|s| {
         let mut state_ref = s.borrow_mut();
         let state = state_ref.as_mut()?;

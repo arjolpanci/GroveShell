@@ -18,7 +18,6 @@ mod desktop_capture;
 mod desktop_dock;
 mod dock;
 mod dock_pins;
-#[allow(dead_code)] // opened from the docks once the window picker lands
 mod dock_popover;
 mod flyout;
 pub(crate) use groveshell_ui_kit::{canvas, gpu};
