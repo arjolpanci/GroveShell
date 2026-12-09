@@ -51,6 +51,24 @@ Windows' own three- and four-finger swipes are set to "Nothing", and quitting
 restores your setting. Turning GroveShell's swipes off under Settings > Input
 leaves Windows' swipes alone.
 
+## The dock
+
+The dock sits in Activities, and can also stay on the desktop or auto-hide.
+Clicking an app with several windows shows a preview of each to pick from,
+and resting the pointer on its icon does the same. Scrolling over an icon
+moves through that app's windows, and a middle-click opens a new one. Click
+File Explorer once and your Quick access folders fan out of it; double-click
+it to open Explorer.
+
+On the desktop the dock does more. Clicking the app in front minimizes it.
+Windows minimize into their app's icon with a genie or a plain shrink, and
+come back out of it when the dock restores them. Icons bounce while an app
+starts and when it asks for attention. Files dropped on an icon open in that
+app. The Downloads stack and the Recycle Bin sit at the end. In auto-hide
+mode, intellihide can keep the dock up until a window covers it.
+
+Every one of these can be switched off under Settings > Dock.
+
 ## Top bar
 
 Every monitor's bar has an Activities button and workspace indicators. The
@@ -117,6 +135,7 @@ and the hardware checks still to do.
 | Open Activities with the mouse | Click Activities or use the top-left hot corner |
 | Open or close Activities on a touchpad | Three- or four-finger swipe up / down |
 | Switch workspace on a touchpad | Three- or four-finger swipe left / right |
+| Open or switch to the first to ninth dock app | Windows key + 1 to 9 |
 
 ## Build and run
 
@@ -147,7 +166,8 @@ needing a working GroveShell binary.
 
 While GroveShell runs, the taskbar is hidden and set to auto-hide, the top
 of each screen is kept free for the bar, windows on other workspaces are
-parked off screen, and Windows' three- and four-finger swipes are off.
+parked off screen, and Windows' three- and four-finger swipes are off. With
+the dock's minimize effect on, Windows' own minimize animation is off too.
 Quitting restores all of it; if your swipes were on, Explorer restarts once
 so Windows uses them again. If the UI crashes or is killed, the watchdog
 restores them within a few seconds.
