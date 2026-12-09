@@ -433,6 +433,8 @@ pub(crate) struct DockWindow {
     extra_icons: Vec<Option<std::rc::Rc<super::app_icons::AppIcon>>>,
     /// Whether the Recycle Bin was full when last looked at.
     bin_full: bool,
+    /// How many icons were glowing for attention at the last frame.
+    glows: usize,
     /// Intellihide's last look: whether no window covers the revealed
     /// dock, so it may stay up.
     uncovered: bool,
@@ -596,6 +598,7 @@ impl DockWindow {
             extras,
             extra_icons,
             bin_full: super::dock_extras::recycle_bin_full(),
+            glows: 0,
             uncovered: false,
             work,
             dpi,
@@ -850,7 +853,20 @@ impl DockWindow {
             // "only the icon moves, the platform stays put" feel.
             for (app, slot) in apps.iter().zip(rects.iter()) {
                 if let Some(icon) = app.icon.as_ref() {
-                    let lift = super::dock_bounce::offset(&super::dock::bounce_key(app)) * hop;
+                    let key = super::dock::bounce_key(app);
+                    if super::dock_bounce::glowing(&key) {
+                        // An app asking for attention keeps a soft accent
+                        // glow behind its icon until its window is seen.
+                        let grow = (slot.right - slot.left) * 0.12;
+                        let glow = D2D_RECT_F {
+                            left: slot.left - grow,
+                            top: slot.top - grow,
+                            right: slot.right + grow,
+                            bottom: slot.bottom + grow,
+                        };
+                        gpu::fill_rounded_rect_alpha(ctx, glow, grow * 3.0, super::design::color::accent(), 0.35);
+                    }
+                    let lift = super::dock_bounce::offset(&key) * hop;
                     let raised = D2D_RECT_F { top: slot.top - lift, bottom: slot.bottom - lift, ..*slot };
                     icon.draw(ctx, raised);
                 }
@@ -1235,7 +1251,8 @@ impl DockWindow {
         for app in self.apps.iter().filter(|a| !a.windows.is_empty()) {
             super::dock_bounce::stop_launch(&super::dock::bounce_key(app));
         }
-        let bouncing = super::dock_bounce::any_active();
+        let glows = super::dock_bounce::glow_count();
+        let bouncing = super::dock_bounce::any_active() || std::mem::replace(&mut self.glows, glows) != glows;
         if wave_changed
             || moved
             || overview_moving

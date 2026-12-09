@@ -597,6 +597,7 @@ pub fn main() -> Result<()> {
             .unwrap_or_else(|| monitors[0].device_name.clone());
 
         state::set_primary_bar_hwnd(primary_bar_hwnd);
+        dock_bounce::install_shell_hook();
         STATE.with(|s| {
             *s.borrow_mut() = Some(AppState {
                 bars,

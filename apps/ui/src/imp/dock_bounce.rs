@@ -107,6 +107,33 @@ impl Bounces {
     pub(crate) fn glowing(&self, key: &str) -> bool {
         self.entries.iter().any(|e| e.key == key && e.kind == Kind::Attention)
     }
+
+    /// How many icons have an attention request waiting.
+    pub(crate) fn glow_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.kind == Kind::Attention).count()
+    }
+}
+
+/// What a shell hook notification means for the dock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ShellEvent {
+    /// A window flashed to ask for attention.
+    Flash,
+    /// A window came to the front.
+    Activated,
+    Other,
+}
+
+/// Reads a shell hook code (`HSHELL_*`, in the hook message's `wparam`).
+pub(crate) fn shell_event(code: usize) -> ShellEvent {
+    const HSHELL_WINDOWACTIVATED: usize = 4;
+    const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
+    const HSHELL_FLASH: usize = 0x8006;
+    match code {
+        HSHELL_FLASH => ShellEvent::Flash,
+        HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => ShellEvent::Activated,
+        _ => ShellEvent::Other,
+    }
 }
 
 thread_local! {
@@ -143,6 +170,105 @@ pub(crate) fn offset(key: &str) -> f32 {
 
 pub(crate) fn any_active() -> bool {
     with(|b| b.any_active(Instant::now()))
+}
+
+pub(crate) fn glowing(key: &str) -> bool {
+    with(|b| b.glowing(key))
+}
+
+pub(crate) fn glow_count() -> usize {
+    with(|b| b.glow_count())
+}
+
+/// The dock entry `hwnd` belongs to, as its bounce key.
+fn key_of_window(hwnd: isize) -> Option<String> {
+    let live = super::state::filter_ignored(groveshell_window_model::snapshot());
+    super::dock::build_dock_apps(&live)
+        .iter()
+        .find(|app| app.windows.contains(&hwnd))
+        .map(super::dock::bounce_key)
+}
+
+thread_local! {
+    /// The registered `SHELLHOOK` message.
+    static SHELL_HOOK_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Starts listening for windows that flash for attention, on a hidden
+/// window of this module's own: the shell tells every window registered
+/// with `RegisterShellHookWindow`, and a window here is not torn down
+/// when monitors come and go the way the bars are.
+pub(crate) fn install_shell_hook() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    // SAFETY: registers a class and creates a never-shown pop-up on this
+    // thread; every pointer passed is a static or a live local.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(shell_hook_proc),
+            hInstance: hinstance,
+            lpszClassName: w!("GroveShellDockAttention"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("GroveShellDockAttention"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        ) else {
+            return;
+        };
+        SHELL_HOOK_MSG.with(|m| m.set(RegisterWindowMessageW(w!("SHELLHOOK"))));
+        let _ = RegisterShellHookWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn shell_hook_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    let hook = SHELL_HOOK_MSG.with(|m| m.get());
+    if hook != 0 && msg == hook {
+        on_shell_event(shell_event(wparam.0), lparam.0);
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    // SAFETY: default handling for everything else.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn on_shell_event(event: ShellEvent, hwnd: isize) {
+    let desktop_dock = matches!(super::state::dock_mode().as_str(), "always" | "autohide");
+    match event {
+        ShellEvent::Flash if desktop_dock && super::state::dock_features().attention_bounce => {
+            if let Some(key) = key_of_window(hwnd) {
+                with(|b| b.start_attention(key, Instant::now()));
+            }
+        }
+        // Only worth looking the window up while something is glowing.
+        ShellEvent::Activated if glow_count() > 0 => {
+            if let Some(key) = key_of_window(hwnd) {
+                with(|b| b.stop_attention(&key));
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -203,5 +329,24 @@ mod tests {
         b.stop_launch("a");
         assert_eq!(b.offset("a", at(t, 300)), 0.0);
         assert!(b.offset("b", at(t, 300)) > 0.0);
+    }
+
+    #[test]
+    fn attention_stops_when_window_activated() {
+        let t = Instant::now();
+        let mut b = Bounces::new(false);
+        b.start_attention("a".into(), t);
+        assert_eq!(b.glow_count(), 1);
+        b.stop_attention("a");
+        assert!(!b.glowing("a"));
+        assert_eq!(b.glow_count(), 0);
+    }
+
+    #[test]
+    fn shell_codes_are_read_without_the_high_bit_confusion() {
+        assert_eq!(shell_event(0x8006), ShellEvent::Flash);
+        assert_eq!(shell_event(4), ShellEvent::Activated);
+        assert_eq!(shell_event(0x8004), ShellEvent::Activated);
+        assert_eq!(shell_event(1), ShellEvent::Other);
     }
 }
