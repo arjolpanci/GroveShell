@@ -327,38 +327,54 @@ pub(crate) struct DockIcon {
     pub(crate) icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
 }
 
-/// The desktop dock's icons at rest, published whenever its contents
+/// A desktop dock's icons at rest, published whenever its contents
 /// change, so the genie can find a window's icon without reaching into
-/// `STATE`: a dock click runs with the dock taken out of it.
+/// `STATE`: a dock click runs with the dock taken out of it. There is a
+/// dock per monitor, so one of these each.
 struct Layout {
+    dock: isize,
     monitor: RECT,
-    /// Each app's windows, its icon, and its icon's rect on screen.
+    /// Each app's windows, its executable, its icon, and its icon's rect
+    /// on screen.
     apps: Vec<(Vec<isize>, Option<String>, Option<std::rc::Rc<super::app_icons::AppIcon>>, RECT)>,
 }
 
 thread_local! {
-    static LAYOUT: std::cell::RefCell<Option<Layout>> = const { std::cell::RefCell::new(None) };
-    /// An autohide dock stays up until then: a window is being played
-    /// into it.
-    static HOLD_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static LAYOUTS: std::cell::RefCell<Vec<Layout>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Autohide docks that stay up for a while, by monitor: a window is
+    /// being played into them.
+    static HOLDS: std::cell::RefCell<Vec<(RECT, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The desktop dock icon of `hwnd`'s app (matched by window, else by
-/// executable). An autohidden dock comes up for the length of the effect
-/// so the window has somewhere to land.
-pub(crate) fn icon_for_window(hwnd: isize) -> Option<DockIcon> {
+/// The icon in the dock on `monitor` for window `hwnd` (matched by
+/// window, else by executable `exe`).
+fn find_icon(layouts: &[Layout], hwnd: isize, exe: Option<&str>, monitor: RECT) -> Option<DockIcon> {
+    let layout = layouts.iter().find(|l| l.monitor == monitor)?;
+    let app = layout
+        .apps
+        .iter()
+        .find(|a| a.0.contains(&hwnd))
+        .or_else(|| layout.apps.iter().find(|a| exe.is_some() && a.1.as_deref() == exe))?;
+    Some(DockIcon { rect: app.3, monitor: layout.monitor, icon: app.2.clone() })
+}
+
+/// Whether the autohide dock on `monitor` is being held up.
+fn held(monitor: RECT) -> bool {
+    HOLDS.with(|h| h.borrow().iter().any(|(m, until)| *m == monitor && Instant::now() < *until))
+}
+
+/// The icon, in the desktop dock on `monitor`, of `hwnd`'s app. That
+/// dock, if it autohides, comes up for the length of the effect so the
+/// window has somewhere to land.
+pub(crate) fn icon_for_window(hwnd: isize, monitor: RECT) -> Option<DockIcon> {
     let exe = groveshell_window_model::describe(hwnd).and_then(|w| w.exe_name).map(|e| e.to_lowercase());
-    let found = LAYOUT.with(|l| {
-        let l = l.borrow();
-        let layout = l.as_ref()?;
-        let app = layout
-            .apps
-            .iter()
-            .find(|a| a.0.contains(&hwnd))
-            .or_else(|| layout.apps.iter().find(|a| exe.is_some() && a.1 == exe))?;
-        Some(DockIcon { rect: app.3, monitor: layout.monitor, icon: app.2.clone() })
-    })?;
-    HOLD_UNTIL.with(|h| h.set(Some(Instant::now() + Duration::from_millis(900))));
+    let found = LAYOUTS.with(|l| find_icon(&l.borrow(), hwnd, exe.as_deref(), monitor))?;
+    let until = Instant::now() + Duration::from_millis(900);
+    HOLDS.with(|h| {
+        let mut holds = h.borrow_mut();
+        holds.retain(|(m, t)| *m != monitor && Instant::now() < *t);
+        holds.push((monitor, until));
+    });
     Some(found)
 }
 
@@ -785,7 +801,12 @@ impl DockWindow {
                 (app.windows.clone(), exe, app.icon.clone(), rect)
             })
             .collect();
-        LAYOUT.with(|l| *l.borrow_mut() = Some(Layout { monitor: self.work, apps }));
+        let dock = self.hwnd.0 as isize;
+        LAYOUTS.with(|l| {
+            let mut layouts = l.borrow_mut();
+            layouts.retain(|layout| layout.dock != dock);
+            layouts.push(Layout { dock, monitor: self.work, apps });
+        });
     }
 
     /// Re-acquires the DirectComposition surface if it is missing.
@@ -1418,7 +1439,7 @@ impl DockWindow {
         // its way to (or in) the panel, not leaving the dock.
         let over_footprint = (in_x && pt.y >= self.base_top)
             || super::dock_popover::is_open_for(&super::dock_popover::PopoverAnchor::DesktopDock)
-            || HOLD_UNTIL.with(|h| h.get()).is_some_and(|t| Instant::now() < t);
+            || held(self.work);
         let at_edge =
             in_x && pt.y >= self.work.bottom - super::state::scaled(REVEAL_BAND, self.dpi);
         // Intellihide looks at the windows a few times a second, not every
@@ -1439,8 +1460,7 @@ impl DockWindow {
 
         match self.autohide.phase {
             RevealPhase::Hidden | RevealPhase::Hiding => {
-                let held = HOLD_UNTIL.with(|h| h.get()).is_some_and(|t| Instant::now() < t);
-                if at_edge || self.uncovered || held {
+                if at_edge || self.uncovered || held(self.work) {
                     self.autohide.on_hot_edge();
                 }
             }
@@ -1458,7 +1478,8 @@ impl DockWindow {
     pub(crate) fn destroy(&mut self) {
         super::dock_popover::on_anchor_gone(&super::dock_popover::PopoverAnchor::DesktopDock);
         super::dock_drop::revoke(self.hwnd);
-        LAYOUT.with(|l| *l.borrow_mut() = None);
+        let dock = self.hwnd.0 as isize;
+        LAYOUTS.with(|l| l.borrow_mut().retain(|layout| layout.dock != dock));
         // Release the reserved strip first — a lingering AppBar reservation
         // strands the desktop even after the window is gone.
         self.remove_appbar();
@@ -1747,5 +1768,24 @@ mod tests {
     #[test]
     fn fullscreen_window_always_hides() {
         assert!(!should_stay_revealed(DOCK, &[(RECT { left: 0, top: 0, right: 10, bottom: 10 }, true)]));
+    }
+
+    #[test]
+    fn each_monitor_finds_its_own_docks_icon() {
+        let a = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let b = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let icon_a = RECT { left: 900, top: 1000, right: 948, bottom: 1048 };
+        let icon_b = RECT { left: 2820, top: 1000, right: 2868, bottom: 1048 };
+        let layouts = vec![
+            Layout { dock: 1, monitor: a, apps: vec![(vec![7], Some("app.exe".into()), None, icon_a)] },
+            Layout { dock: 2, monitor: b, apps: vec![(vec![8], Some("app.exe".into()), None, icon_b)] },
+        ];
+        // A window of the app on monitor B goes into B's icon, matched by
+        // executable, whichever dock published last.
+        let found = find_icon(&layouts, 9, Some("app.exe"), b).unwrap();
+        assert_eq!((found.rect, found.monitor), (icon_b, b));
+        assert_eq!(find_icon(&layouts, 7, None, a).unwrap().rect, icon_a);
+        let elsewhere = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert!(find_icon(&layouts, 7, None, elsewhere).is_none());
     }
 }

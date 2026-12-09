@@ -414,8 +414,8 @@ pub(crate) fn on_minimize_start(hwnd: isize) {
     let handle = HWND(hwnd as *mut c_void);
     let Some(window) = normal_rect(handle) else { return };
     let monitor = monitor_of(window);
-    let dock = super::desktop_dock::icon_for_window(hwnd);
-    let on_dock_monitor = dock.as_ref().is_some_and(|d| d.monitor == monitor);
+    let dock = super::desktop_dock::icon_for_window(hwnd, monitor);
+    let on_dock_monitor = dock.is_some();
     let dpi = super::dock::screen_context(handle).2;
     let size = super::state::scaled(AWAY_SIZE, dpi);
     let (target, toward_icon) = minimize_target(on_dock_monitor, dock.as_ref().map(|d| d.rect), monitor, size);
@@ -439,13 +439,9 @@ pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Resul
         return Err(finish);
     }
     let handle = HWND(hwnd as *mut c_void);
-    let (Some(window), Some(dock)) = (normal_rect(handle), super::desktop_dock::icon_for_window(hwnd)) else {
-        return Err(finish);
-    };
+    let Some(window) = normal_rect(handle) else { return Err(finish) };
     let monitor = monitor_of(window);
-    if dock.monitor != monitor {
-        return Err(finish);
-    }
+    let Some(dock) = super::desktop_dock::icon_for_window(hwnd, monitor) else { return Err(finish) };
     let Some(source) = source_for(hwnd, dock.icon) else { return Err(finish) };
     let genie = matches!(source, Source::Picture { .. }) && super::state::dock_features().minimize_effect == "genie";
     play(
