@@ -38,7 +38,7 @@ pub(crate) fn extras(features: &DockConfig, desktop: bool) -> Vec<Extra> {
 
 /// The `limit` most recently modified of `entries`, newest first.
 pub(crate) fn newest_entries(mut entries: Vec<(PathBuf, SystemTime)>, limit: usize) -> Vec<PathBuf> {
-    entries.sort_by(|a, b| b.1.cmp(&a.1));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.1));
     entries.into_iter().take(limit).map(|(path, _)| path).collect()
 }
 

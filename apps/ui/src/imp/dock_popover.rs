@@ -281,11 +281,13 @@ struct Popover {
 
 /// A dock icon the pointer is resting on: which dock, which icon.
 type HoverKey = (PopoverAnchor, usize);
+/// A hover's pending open: which icon, and what opens it.
+type HoverIntent = (HoverKey, Box<dyn FnOnce()>);
 
 thread_local! {
     static POPOVER: RefCell<Option<Popover>> = const { RefCell::new(None) };
     /// The open waiting for the pointer to rest, and what runs it.
-    static INTENT: RefCell<Option<(HoverKey, Box<dyn FnOnce()>)>> = RefCell::new(None);
+    static INTENT: RefCell<Option<HoverIntent>> = RefCell::new(None);
     /// The icon the last hover-run open was for, so resting on it again
     /// while its panel is up does not open it a second time.
     static HOVER_OPENED: RefCell<Option<HoverKey>> = const { RefCell::new(None) };
