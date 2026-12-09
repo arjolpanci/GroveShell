@@ -794,6 +794,15 @@ impl DockWindow {
         }
     }
 
+    /// A scroll of `delta` at window-local `x`: moves through the windows
+    /// of the app under it.
+    pub(crate) fn on_wheel(&mut self, x: i32, delta: i32) {
+        let Some(i) = icon_at(&self.icon_rects(), x) else { return };
+        if let Some(app) = self.apps.get(i) {
+            super::dock::scroll_app(&app.windows, delta, None);
+        }
+    }
+
     /// Opens the window picker above icon `index`.
     fn open_picker(&mut self, index: usize, by_hover: bool) {
         let Some(rect) = self.icon_rects().get(index).copied() else { return };

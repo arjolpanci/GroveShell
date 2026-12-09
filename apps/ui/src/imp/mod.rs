@@ -1222,6 +1222,15 @@ unsafe extern "system" fn wndproc(
         WM_MOUSEWHEEL if matches!(role, Role::Overview { .. }) => {
             if let Role::Overview { monitor } = &role {
                 let delta = (wparam.0 >> 16) as u16 as i16 as i32;
+                // Wheel coordinates are on the screen.
+                let mut pt = windows::Win32::Foundation::POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                if dock::on_dash_wheel(monitor, pt.x, pt.y, delta) {
+                    return LRESULT(0);
+                }
                 if search::on_wheel(monitor, delta / 120) {
                     return LRESULT(0);
                 }
@@ -1234,6 +1243,18 @@ unsafe extern "system" fn wndproc(
         }
         search::files::WM_SEARCH_FILES => {
             search::files::on_message(lparam);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL if matches!(role, Role::Dock) => {
+            // Detached: moving to a window foregrounds it, which re-enters
+            // `wndproc`.
+            let delta = (wparam.0 >> 16) as u16 as i16 as i32;
+            let mut pt = windows::Win32::Foundation::POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            with_dock_detached(hwnd, |dock| dock.on_wheel(pt.x, delta));
             LRESULT(0)
         }
         WM_MOUSEWHEEL if role == Role::QuickSettings => {

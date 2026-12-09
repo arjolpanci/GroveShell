@@ -954,6 +954,69 @@ pub(crate) fn open_dash_picker(monitor: &str, index: usize, by_hover: bool) {
     );
 }
 
+/// The window a scroll of `delta` over an app's icon moves to: the next
+/// one for a scroll down, the previous for a scroll up, wrapping, from
+/// `current` (the app's last-focused window). From a window not in the
+/// list, the first.
+pub(crate) fn wheel_target(windows: &[isize], current: Option<isize>, delta: i32) -> Option<isize> {
+    if windows.is_empty() {
+        return None;
+    }
+    let Some(i) = current.and_then(|c| windows.iter().position(|&w| w == c)) else {
+        return Some(windows[0]);
+    };
+    let n = windows.len();
+    Some(if delta < 0 { windows[(i + 1) % n] } else { windows[(i + n - 1) % n] })
+}
+
+/// Whole notches in `acc` after adding `delta`, signed, leaving the
+/// remainder: a precision touchpad sends a notch in many small parts.
+pub(crate) fn wheel_steps(acc: &mut i32, delta: i32) -> i32 {
+    *acc += delta;
+    let steps = *acc / 120;
+    *acc -= steps * 120;
+    steps
+}
+
+thread_local! {
+    static WHEEL_ACC: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// A scroll of `delta` over an app with `windows`: moves to its next or
+/// previous window, one per notch.
+pub(crate) fn scroll_app(windows: &[isize], delta: i32, dash_monitor: Option<&str>) -> bool {
+    if !super::state::dock_features().scroll_cycles_windows || windows.is_empty() {
+        return false;
+    }
+    let steps = WHEEL_ACC.with(|a| {
+        let mut acc = a.get();
+        let steps = wheel_steps(&mut acc, delta);
+        a.set(acc);
+        steps
+    });
+    let key = focus_key(windows[0]);
+    let mut current = LAST_FOCUSED.with(|m| m.borrow().get(&key).copied());
+    for _ in 0..steps.unsigned_abs() {
+        current = wheel_target(windows, current, steps.signum() * 120);
+    }
+    if let (Some(target), true) = (current, steps != 0) {
+        focus_window_from_dock(target, dash_monitor);
+    }
+    true
+}
+
+/// A scroll of `delta` at window-local `(x, y)` in the overview: over a
+/// dash icon, moves through that app's windows. Whether it was taken.
+pub(crate) fn on_dash_wheel(monitor: &str, x: i32, y: i32, delta: i32) -> bool {
+    let windows = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        let geo = dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        Some(ov.dock_apps.get(dash_hit(&geo, x, y)?)?.windows.clone())
+    });
+    windows.is_some_and(|w| scroll_app(&w, delta, Some(monitor)))
+}
+
 /// The pointer moved over the overview at `(x, y)`: resting on a dash
 /// icon with several windows opens its picker, moving off forgets it.
 pub(crate) fn on_dash_hover(monitor: &str, x: i32, y: i32) {
@@ -1487,5 +1550,37 @@ mod tests {
         assert!(wants_picker(2, true));
         assert!(!wants_picker(2, false));
         assert!(!wants_picker(0, true));
+    }
+
+    #[test]
+    fn wheel_down_goes_next_and_wraps() {
+        assert_eq!(wheel_target(&[1, 2, 3], Some(2), -120), Some(3));
+        assert_eq!(wheel_target(&[1, 2, 3], Some(3), -120), Some(1));
+    }
+
+    #[test]
+    fn wheel_up_goes_previous_and_wraps() {
+        assert_eq!(wheel_target(&[1, 2, 3], Some(2), 120), Some(1));
+        assert_eq!(wheel_target(&[1, 2, 3], Some(1), 120), Some(3));
+    }
+
+    #[test]
+    fn wheel_from_no_known_window_starts_at_the_first() {
+        assert_eq!(wheel_target(&[1, 2, 3], None, -120), Some(1));
+        assert_eq!(wheel_target(&[1, 2, 3], Some(9), 120), Some(1));
+    }
+
+    #[test]
+    fn wheel_on_app_without_windows_is_none() {
+        assert_eq!(wheel_target(&[], Some(1), -120), None);
+    }
+
+    #[test]
+    fn wheel_steps_come_once_per_notch() {
+        let mut acc = 0;
+        assert_eq!(wheel_steps(&mut acc, 60), 0);
+        assert_eq!(wheel_steps(&mut acc, 60), 1);
+        assert_eq!(wheel_steps(&mut acc, -240), -2);
+        assert_eq!(acc, 0);
     }
 }
