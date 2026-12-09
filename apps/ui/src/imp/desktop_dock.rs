@@ -324,8 +324,6 @@ pub(crate) fn drop_slot_at(dock: HWND, x: i32, y: i32) -> super::dock_drop::Drop
 pub(crate) struct DockIcon {
     /// The icon at rest, with the dock shown, in screen coordinates.
     pub(crate) rect: RECT,
-    /// The monitor the dock is on.
-    pub(crate) monitor: RECT,
     pub(crate) icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
 }
 
@@ -357,7 +355,7 @@ fn find_icon(layouts: &[Layout], hwnd: isize, exe: Option<&str>, monitor: RECT) 
         .iter()
         .find(|a| a.0.contains(&hwnd))
         .or_else(|| layout.apps.iter().find(|a| exe.is_some() && a.1.as_deref() == exe))?;
-    Some(DockIcon { rect: app.3, monitor: layout.monitor, icon: app.2.clone() })
+    Some(DockIcon { rect: app.3, icon: app.2.clone() })
 }
 
 /// Whether the autohide dock on `monitor` is being held up.
@@ -726,6 +724,9 @@ impl DockWindow {
         dock.repaint();
         dock.publish_layout();
         super::dock_drop::register(hwnd);
+        if super::state::dock_features().explorer_stack {
+            super::quick_access::prefetch(Duration::from_secs(2));
+        }
 
         // SAFETY: `hwnd` was just created; `SW_SHOWNA` shows without
         // activating (matching `WS_EX_NOACTIVATE`).
@@ -789,12 +790,16 @@ impl DockWindow {
             .iter()
             .zip(&slots)
             .map(|(app, slot)| {
+                // A pinned app with no window yet is matched by the program
+                // its shortcut starts, so a window that opened since the
+                // last refresh still finds its icon.
                 let exe = app
                     .windows
                     .first()
                     .and_then(|&w| groveshell_window_model::describe(w))
                     .and_then(|w| w.exe_name)
-                    .map(|e| e.to_lowercase());
+                    .map(|e| e.to_lowercase())
+                    .or_else(|| app.launch_path.as_deref().and_then(super::dock::shortcut_exe_name));
                 let rect = RECT {
                     left: self.base_left + slot.left.round() as i32,
                     top: self.base_top + slot.top.round() as i32,
@@ -1083,6 +1088,7 @@ impl DockWindow {
                 super::dock::focus_window_from_dock(hwnd, None)
             }
             super::dock::ClickAction::Minimize(hwnd) => {
+                super::last_seen::capture_now(hwnd);
                 // SAFETY: minimizing a live top-level window.
                 unsafe {
                     let _ = ShowWindow(HWND(hwnd as *mut c_void), windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
@@ -1791,7 +1797,7 @@ mod tests {
         // A window of the app on monitor B goes into B's icon, matched by
         // executable, whichever dock published last.
         let found = find_icon(&layouts, 9, Some("app.exe"), b).unwrap();
-        assert_eq!((found.rect, found.monitor), (icon_b, b));
+        assert_eq!(found.rect, icon_b);
         assert_eq!(find_icon(&layouts, 7, None, a).unwrap().rect, icon_a);
         let elsewhere = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
         assert!(find_icon(&layouts, 7, None, elsewhere).is_none());

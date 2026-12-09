@@ -5,8 +5,10 @@
 //! ones Windows has noticed being used). Where that cannot be read, the
 //! user's standard folders stand in.
 //!
-//! A single click opens the stack and a double click opens Explorer, so
-//! a first click waits out the double-click time before it counts.
+//! A click opens the stack at once; a second click within the
+//! double-click time folds it away again and opens Explorer instead. The
+//! folders are read ahead of time and kept, so opening never waits on
+//! the shell.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -71,39 +73,50 @@ impl ClickGate {
             }
         }
     }
-
-    /// The wait ran out: the click was a single one.
-    pub(crate) fn expire(&mut self) {
-        self.first = None;
-    }
 }
 
 thread_local! {
     static GATE: std::cell::RefCell<ClickGate> = std::cell::RefCell::new(ClickGate::default());
 }
 
-/// A click on File Explorer's icon. The first of a pair waits out the
-/// double-click time and then runs `open_stack`, and `true` says the
-/// click is taken care of; the second cancels that and returns `false`,
-/// so the caller treats it as an ordinary click on Explorer.
-pub(crate) fn gate_click(open_stack: Box<dyn FnOnce()>) -> bool {
-    let window = double_click_window();
-    match GATE.with(|g| g.borrow_mut().on_click(Instant::now(), window)) {
-        GateResult::Wait => {
-            super::dock_popover::run_after(
-                window,
-                Box::new(move || {
-                    GATE.with(|g| g.borrow_mut().expire());
-                    open_stack();
-                }),
-            );
-            true
+/// Whether a click on File Explorer's icon is the second of a double
+/// click.
+pub(crate) fn is_double_click() -> bool {
+    GATE.with(|g| g.borrow_mut().on_click(Instant::now(), double_click_window())) == GateResult::Double
+}
+
+thread_local! {
+    /// The folders as last read, so a click shows them at once.
+    static CACHE: std::cell::RefCell<Option<Vec<StackItem>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The stack's folders: as last read, re-read in a moment so the next
+/// opening is current. The first time, read now.
+pub(crate) fn cached_folders() -> Vec<StackItem> {
+    let cached = CACHE.with(|c| c.borrow().clone());
+    match cached {
+        Some(folders) => {
+            prefetch(std::time::Duration::from_millis(300));
+            folders
         }
-        GateResult::Double => {
-            super::dock_popover::cancel_deferred();
-            false
+        None => {
+            let folders = pinned_folders();
+            CACHE.with(|c| *c.borrow_mut() = Some(folders.clone()));
+            folders
         }
     }
+}
+
+/// Reads the folders (and their icons) `after` from now, off the click
+/// path.
+pub(crate) fn prefetch(after: std::time::Duration) {
+    super::dock_popover::run_after(
+        after,
+        Box::new(|| {
+            let folders = pinned_folders();
+            CACHE.with(|c| *c.borrow_mut() = Some(folders));
+        }),
+    );
 }
 
 /// The system double-click time.

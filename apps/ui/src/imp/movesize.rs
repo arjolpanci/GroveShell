@@ -257,6 +257,21 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     }
 
     if !WIN_HELD.with(|h| h.get()) {
+        // A press that may be on a window's minimize button: the dock's
+        // minimize effect wants a picture of the window before it goes.
+        // Posted, not looked into here: this hook runs under a timeout.
+        if msg == WM_LBUTTONDOWN {
+            // SAFETY: as above.
+            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            if let Some(bar) = super::state::primary_bar_hwnd() {
+                let packed = ((info.pt.y as u16 as isize) << 16) | info.pt.x as u16 as isize;
+                // SAFETY: posting to a live window; a lost post only means
+                // an older picture.
+                unsafe {
+                    let _ = PostMessageW(bar, super::WM_APP_PRESS, WPARAM(0), LPARAM(packed));
+                }
+            }
+        }
         return CallNextHookEx(None, code, wparam, lparam);
     }
     // SAFETY: as above.

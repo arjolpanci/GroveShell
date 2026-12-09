@@ -566,7 +566,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapUsePremultipliedAlpha,
+    CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapIgnoreAlpha, WICBitmapUsePremultipliedAlpha,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -576,15 +576,30 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 /// treat a missing bitmap as "draw the placeholder chip instead",
 /// matching today's GDI behavior.
 pub fn bitmap_from_hbitmap(ctx: &ID2D1DeviceContext, hbitmap: HBITMAP) -> Option<ID2D1Bitmap> {
+    bitmap_from_hbitmap_with(ctx, hbitmap, WICBitmapUsePremultipliedAlpha)
+}
+
+/// [`bitmap_from_hbitmap`] for a picture with no real alpha channel: a
+/// `PrintWindow` capture leaves the fourth byte of each pixel undefined,
+/// and read as premultiplied alpha a zero there *adds* the colour onto
+/// whatever is behind instead of covering it, so the picture shows as a
+/// faint ghost. This ignores that byte and draws the picture opaque.
+pub fn bitmap_from_hbitmap_opaque(ctx: &ID2D1DeviceContext, hbitmap: HBITMAP) -> Option<ID2D1Bitmap> {
+    bitmap_from_hbitmap_with(ctx, hbitmap, WICBitmapIgnoreAlpha)
+}
+
+fn bitmap_from_hbitmap_with(
+    ctx: &ID2D1DeviceContext,
+    hbitmap: HBITMAP,
+    alpha: windows::Win32::Graphics::Imaging::WICBitmapAlphaChannelOption,
+) -> Option<ID2D1Bitmap> {
     // SAFETY: `hbitmap` is a valid, caller-owned GDI bitmap for the
     // duration of this call; every COM object created here is released
     // when it goes out of scope at the end of the function.
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let wic_bitmap = wic
-            .CreateBitmapFromHBITMAP(hbitmap, None, WICBitmapUsePremultipliedAlpha)
-            .ok()?;
+        let wic_bitmap = wic.CreateBitmapFromHBITMAP(hbitmap, None, alpha).ok()?;
         // `ID2D1DeviceContext::CreateBitmapFromWicBitmap` returns the
         // newer `ID2D1Bitmap1`, which is a COM subtype of `ID2D1Bitmap`;
         // `cast` is a same-object `QueryInterface`, guaranteed to

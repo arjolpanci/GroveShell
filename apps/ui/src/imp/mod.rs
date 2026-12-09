@@ -829,6 +829,9 @@ pub(crate) const WM_APP_GESTURE_SCROLL: u32 = WM_APP + 2;
 /// Super plus a digit, posted from the low-level keyboard hook with the
 /// dock position in `wparam`.
 pub(crate) const WM_APP_DOCK_HOTKEY: u32 = WM_APP + 7;
+/// A left mouse press anywhere, posted from the low-level mouse hook with
+/// the screen point packed in `lparam` (see `genie::on_press`).
+pub(crate) const WM_APP_PRESS: u32 = WM_APP + 8;
 
 /// Turns three- and four-finger swipes on or off: reading the pad, and
 /// taking those gestures from Windows, go together. Windows keeps its
@@ -1491,6 +1494,14 @@ unsafe extern "system" fn wndproc(
             if let Some(event) = event {
                 gestures::on_swipe(event);
             }
+            LRESULT(0)
+        }
+        WM_APP_PRESS => {
+            let point = windows::Win32::Foundation::POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            genie::on_press(point);
             LRESULT(0)
         }
         WM_APP_DOCK_HOTKEY => {

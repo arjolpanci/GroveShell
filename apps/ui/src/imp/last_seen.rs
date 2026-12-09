@@ -227,6 +227,21 @@ pub(crate) fn copy_of(hwnd: isize) -> Option<(i32, i32, isize)> {
     Some((w, h, copy.0 as isize))
 }
 
+/// Takes a picture of `hwnd` now, on this thread, replacing the kept
+/// one: for the moment just before a window minimizes, so the dock's
+/// effect shows it as it was then rather than seconds earlier. Costs
+/// tens of milliseconds, so only for that moment.
+pub(crate) fn capture_now(hwnd: isize) {
+    let Some(captured) = capture(HWND(hwnd as *mut _)) else { return };
+    let previous = STORE.with(|s| s.borrow_mut().insert(hwnd, (captured.width, captured.height, captured.bitmap)));
+    if let Some((_, _, old)) = previous {
+        // SAFETY: the replaced bitmap was this store's alone.
+        unsafe {
+            let _ = DeleteObject(HBITMAP(old as *mut _));
+        }
+    }
+}
+
 /// Forgets pictures of windows that no longer exist.
 pub(crate) fn drop_closed() {
     STORE.with(|s| {

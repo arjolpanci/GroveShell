@@ -595,7 +595,7 @@ pub(crate) fn unpin_app(path: &Path) {
 /// The shortcut's icon location is the reliable second source: a
 /// shortcut's icon almost always lives in the executable it launches
 /// (`explorer.exe` for File Explorer), so its file stem is the exe name.
-fn shortcut_exe_name(lnk_path: &Path) -> Option<String> {
+pub(crate) fn shortcut_exe_name(lnk_path: &Path) -> Option<String> {
     let from_target = resolve_shortcut_target(lnk_path)
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
     if let Some(exe) = from_target.filter(|e| e.ends_with(".exe")) {
@@ -986,6 +986,7 @@ pub(crate) fn run_dock_hotkey(index: usize) {
     match action {
         HotkeyAction::Focus(hwnd) => focus_window_from_dock(hwnd, dash.as_deref()),
         HotkeyAction::Minimize(hwnd) => {
+            super::last_seen::capture_now(hwnd);
             // SAFETY: minimizing a live top-level window.
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
@@ -1129,7 +1130,7 @@ pub(crate) fn open_dash_picker(monitor: &str, index: usize, by_hover: bool) {
 
 /// Opens File Explorer's folder stack above `icon` (screen coordinates).
 pub(crate) fn open_explorer_stack(anchor: super::dock_popover::PopoverAnchor, icon: RECT, work: RECT, dpi: u32) {
-    let items = super::quick_access::pinned_folders();
+    let items = super::quick_access::cached_folders();
     if items.is_empty() {
         return;
     }
@@ -1144,20 +1145,29 @@ pub(crate) fn open_explorer_stack(anchor: super::dock_popover::PopoverAnchor, ic
 }
 
 /// A click on a dock icon that is File Explorer, with its stack switched
-/// on: a click on the icon of an open stack closes it, a single click
-/// opens it, and `false` means a double click, which the caller handles
-/// as an ordinary click on Explorer.
+/// on. A click opens the stack at once, and another click on the icon
+/// folds it away; `false` means the click was the second of a double
+/// click, which folds the stack and leaves the caller to treat it as an
+/// ordinary click on Explorer.
 pub(crate) fn explorer_stack_click(
     anchor: super::dock_popover::PopoverAnchor,
     icon: RECT,
     work: RECT,
     dpi: u32,
 ) -> bool {
-    if super::dock_popover::is_showing_stack(&anchor, super::dock_popover::StackKind::Explorer) {
-        super::dock_popover::close();
-        return true;
+    let showing = super::dock_popover::is_showing_stack(&anchor, super::dock_popover::StackKind::Explorer);
+    if super::quick_access::is_double_click() {
+        if showing {
+            super::dock_popover::close();
+        }
+        return false;
     }
-    super::quick_access::gate_click(Box::new(move || open_explorer_stack(anchor, icon, work, dpi)))
+    if showing {
+        super::dock_popover::close();
+    } else {
+        open_explorer_stack(anchor, icon, work, dpi);
+    }
+    true
 }
 
 /// The window a scroll of `delta` over an app's icon moves to: the next

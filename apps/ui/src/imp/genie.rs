@@ -246,6 +246,74 @@ fn d2d(r: RECT, origin: RECT) -> D2D_RECT_F {
     }
 }
 
+/// Draws `picture` (`pw` × `ph`) poured along `rows`, the edges from
+/// [`genie_strips`], relative to the overlay at `origin`.
+///
+/// Each band is a trapezoid between two rows, filled with the matching
+/// slice of the picture. Filling geometry, unlike drawing a bitmap into a
+/// rectangle, is antialiased, and following both rows' ends rather than
+/// their average keeps the curved sides smooth instead of stepped.
+fn draw_genie(
+    ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    picture: &ID2D1Bitmap,
+    pw: f32,
+    ph: f32,
+    rows: &[(f32, f32, f32)],
+    origin: RECT,
+) {
+    use windows::Foundation::Numerics::Matrix3x2;
+    use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F};
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR,
+    };
+    let (ox, oy) = (origin.left as f32, origin.top as f32);
+    let bands = rows.len().saturating_sub(1).max(1) as f32;
+    let band = ph / bands;
+    // SAFETY: drawing between BeginDraw/EndDraw with a bitmap made on
+    // this context; every interface is released on drop.
+    unsafe {
+        let Ok(factory) = ctx.GetFactory() else { return };
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        };
+        let Ok(brush) = ctx.CreateBitmapBrush(picture, Some(&props), None) else { return };
+        for (i, pair) in rows.windows(2).enumerate() {
+            let (top, bottom) = (pair[0], pair[1]);
+            // A hair of overlap keeps seams between bands from showing.
+            let (y0, y1) = (top.0 - oy, bottom.0 - oy + 0.5);
+            let Ok(geometry) = factory.CreatePathGeometry() else { continue };
+            let Ok(sink) = geometry.Open() else { continue };
+            sink.BeginFigure(D2D_POINT_2F { x: top.1 - ox, y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&[
+                D2D_POINT_2F { x: top.2 - ox, y: y0 },
+                D2D_POINT_2F { x: bottom.2 - ox, y: y1 },
+                D2D_POINT_2F { x: bottom.1 - ox, y: y1 },
+            ]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                continue;
+            }
+            // The band's slice of the picture, stretched over the band's
+            // average width.
+            let left = (top.1 + bottom.1) / 2.0 - ox;
+            let width = ((top.2 + bottom.2) / 2.0 - ox - left).max(0.01);
+            let sx = width / pw.max(1.0);
+            let sy = (y1 - y0).max(0.01) / band;
+            brush.SetTransform(&Matrix3x2 {
+                M11: sx,
+                M12: 0.0,
+                M21: 0.0,
+                M22: sy,
+                M31: left,
+                M32: y0 - i as f32 * band * sy,
+            });
+            ctx.FillGeometry(&geometry, &brush, None);
+        }
+    }
+}
+
 /// One frame on overlay `hwnd`: draws every run where it is now, and
 /// finishes the runs that are done.
 fn frame(hwnd: HWND) {
@@ -266,7 +334,7 @@ fn frame(hwnd: HWND) {
                         }
                         Source::Picture { width, height, bitmap, d2d: made } => {
                             if made.is_none() {
-                                *made = gpu::bitmap_from_hbitmap(
+                                *made = gpu::bitmap_from_hbitmap_opaque(
                                     ctx,
                                     windows::Win32::Graphics::Gdi::HBITMAP(*bitmap as *mut c_void),
                                 );
@@ -275,23 +343,7 @@ fn frame(hwnd: HWND) {
                             let (pw, ph) = (*width as f32, *height as f32);
                             if run.genie {
                                 let rows = genie_strips(run.window, run.target, t, STRIPS);
-                                for (i, pair) in rows.windows(2).enumerate() {
-                                    let (top, bottom) = (pair[0], pair[1]);
-                                    let dest = D2D_RECT_F {
-                                        left: (top.1 + bottom.1) / 2.0 - origin.left as f32,
-                                        top: top.0 - origin.top as f32,
-                                        right: (top.2 + bottom.2) / 2.0 - origin.left as f32,
-                                        // A hair of overlap keeps seams from showing.
-                                        bottom: bottom.0 - origin.top as f32 + 0.5,
-                                    };
-                                    let band = ph / STRIPS as f32;
-                                    let src = D2D_RECT_F { left: 0.0, top: i as f32 * band, right: pw, bottom: (i + 1) as f32 * band };
-                                    // SAFETY: drawing between BeginDraw/EndDraw with
-                                    // a bitmap made on this context.
-                                    unsafe {
-                                        ctx.DrawBitmap(picture, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
-                                    }
-                                }
+                                draw_genie(ctx, picture, pw, ph, &rows, origin);
                             } else {
                                 let dest = d2d(scale_rect(run.window, run.target, t), origin);
                                 // SAFETY: as above.
@@ -403,6 +455,39 @@ fn source_for(hwnd: isize, icon: Option<Rc<AppIcon>>) -> Option<Source> {
 
 fn duration() -> u32 {
     motion::effective_ms(DURATION_MS)
+}
+
+/// The mouse went down at screen `point`: if that is a window's minimize
+/// button, its picture is taken now, while it is still on screen, so the
+/// effect plays the window as it looks at this moment.
+pub(crate) fn on_press(point: windows::Win32::Foundation::POINT) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, SendMessageTimeoutW, WindowFromPoint, GA_ROOT, HTMINBUTTON, SMTO_ABORTIFHUNG, WM_NCHITTEST,
+    };
+    if !effect_wanted() {
+        return;
+    }
+    // SAFETY: plain queries; the hit test is bounded and skips a hung app.
+    unsafe {
+        let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        if root.is_invalid() {
+            return;
+        }
+        let packed = ((point.y as u16 as isize) << 16) | point.x as u16 as isize;
+        let mut hit = 0usize;
+        let answered = SendMessageTimeoutW(
+            root,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(packed),
+            SMTO_ABORTIFHUNG,
+            50,
+            Some(&mut hit),
+        );
+        if answered.0 != 0 && hit as u32 == HTMINBUTTON {
+            super::last_seen::capture_now(root.0 as isize);
+        }
+    }
 }
 
 /// A window has begun minimizing: plays it into its dock icon (or down
