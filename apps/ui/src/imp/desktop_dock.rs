@@ -221,6 +221,76 @@ pub(crate) fn icon_at(rects: &[D2D_RECT_F], x: i32) -> Option<usize> {
     super::dock::row_index_at(rects, x as f32)
 }
 
+/// Intellihide: whether an autohide dock whose revealed panel is
+/// `dock` (screen coordinates) may stay up, given the windows on screen
+/// as (rect, is full-screen). It may while none of them overlaps it; a
+/// full-screen window always sends it away.
+pub(crate) fn should_stay_revealed(dock: RECT, windows: &[(RECT, bool)]) -> bool {
+    windows.iter().all(|(r, fullscreen)| {
+        !fullscreen && (r.right <= dock.left || r.left >= dock.right || r.bottom <= dock.top || r.top >= dock.bottom)
+    })
+}
+
+/// The ordinary application windows on screen, as (rect, full-screen on
+/// `monitor`), for intellihide. Leaves out the desktop, tool windows,
+/// cloaked windows (other virtual desktops, suspended UWP apps) and the
+/// shell's own surfaces.
+fn on_screen_windows(monitor: RECT) -> Vec<(RECT, bool)> {
+    use windows::Win32::Foundation::{BOOL, LPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, IsWindowVisible, GWL_EXSTYLE,
+    };
+
+    struct Found {
+        monitor: RECT,
+        windows: Vec<(RECT, bool)>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `Found` passed to `EnumWindows` below,
+        // alive for the whole enumeration.
+        let found = unsafe { &mut *(lparam.0 as *mut Found) };
+        // SAFETY: plain queries on a window handed to us by the system.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return BOOL(1);
+            }
+            let mut class = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class) as usize;
+            let class = String::from_utf16_lossy(&class[..len]);
+            if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+                || class.starts_with("GroveShell")
+            {
+                return BOOL(1);
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                found.windows.push((r, super::last_seen::is_fullscreen(r, found.monitor)));
+            }
+        }
+        BOOL(1)
+    }
+    let mut found = Found { monitor, windows: Vec::new() };
+    // SAFETY: `found` outlives the synchronous enumeration.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut Found as isize));
+    }
+    found.windows
+}
+
 /// Autohide reveal phases. `Shown`/`Hidden` are the resting states;
 /// `Revealing`/`Hiding` are the sliding transitions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -361,6 +431,9 @@ pub(crate) struct DockWindow {
     extra_icons: Vec<Option<std::rc::Rc<super::app_icons::AppIcon>>>,
     /// Whether the Recycle Bin was full when last looked at.
     bin_full: bool,
+    /// Intellihide's last look: whether no window covers the revealed
+    /// dock, so it may stay up.
+    uncovered: bool,
     /// The monitor's full physical bounds (screen coords) the dock is laid
     /// out against — it seats flush at `bounds.bottom` and reserves a strip
     /// there, so it positions against the real bottom edge, not the (bar-
@@ -521,6 +594,7 @@ impl DockWindow {
             extras,
             extra_icons,
             bin_full: super::dock_extras::recycle_bin_full(),
+            uncovered: false,
             work,
             dpi,
             icon_size_ref,
@@ -1203,15 +1277,30 @@ impl DockWindow {
             || super::dock_popover::is_open_for(&super::dock_popover::PopoverAnchor::DesktopDock);
         let at_edge =
             in_x && pt.y >= self.work.bottom - super::state::scaled(REVEAL_BAND, self.dpi);
+        // Intellihide looks at the windows a few times a second, not every
+        // frame: enumerating them is the costly part.
+        if super::state::dock_features().intellihide {
+            if self.ticks % 8 == 0 {
+                let revealed = RECT {
+                    left: self.base_left + self.geo.panel_rect.left,
+                    top: self.base_top + self.geo.panel_rect.top,
+                    right: self.base_left + self.geo.panel_rect.right,
+                    bottom: self.base_top + self.geo.panel_rect.bottom,
+                };
+                self.uncovered = should_stay_revealed(revealed, &on_screen_windows(self.work));
+            }
+        } else {
+            self.uncovered = false;
+        }
 
         match self.autohide.phase {
             RevealPhase::Hidden | RevealPhase::Hiding => {
-                if at_edge {
+                if at_edge || self.uncovered {
                     self.autohide.on_hot_edge();
                 }
             }
             RevealPhase::Shown | RevealPhase::Revealing => {
-                if !over_footprint {
+                if !over_footprint && !self.uncovered {
                     self.autohide.on_leave();
                     self.cursor_x = None;
                 }
@@ -1489,5 +1578,27 @@ mod tests {
         let small = panel_geometry(4, 48, 96, 1.2);
         let big = panel_geometry(4, 48, 96, 2.0);
         assert!(big.window_h > small.window_h && big.window_w > small.window_w);
+    }
+
+    const DOCK: RECT = RECT { left: 700, top: 980, right: 1220, bottom: 1070 };
+
+    #[test]
+    fn no_windows_stays_revealed() {
+        assert!(should_stay_revealed(DOCK, &[]));
+    }
+
+    #[test]
+    fn overlapping_window_hides() {
+        assert!(!should_stay_revealed(DOCK, &[(RECT { left: 0, top: 0, right: 1000, bottom: 1000 }, false)]));
+    }
+
+    #[test]
+    fn window_above_dock_does_not_hide() {
+        assert!(should_stay_revealed(DOCK, &[(RECT { left: 0, top: 0, right: 1920, bottom: 980 }, false)]));
+    }
+
+    #[test]
+    fn fullscreen_window_always_hides() {
+        assert!(!should_stay_revealed(DOCK, &[(RECT { left: 0, top: 0, right: 10, bottom: 10 }, true)]));
     }
 }
