@@ -938,6 +938,13 @@ pub(crate) fn hotkey_action(app: Option<&DockApp>, foreground: Option<isize>, la
     }
 }
 
+/// Whether Super+N stays out of the way of the window in front: a
+/// full-screen app (a game, a video) keeps its keys. The desktop and the
+/// shell's own surfaces cover the screen too, and do not count.
+pub(crate) fn hotkey_blocked(fullscreen: bool, class: &str) -> bool {
+    fullscreen && !matches!(class, "Progman" | "WorkerW") && !class.starts_with("GroveShell")
+}
+
 /// Super+N for dock position `index`, from the dock as it stands now.
 pub(crate) fn run_dock_hotkey(index: usize) {
     // SAFETY: plain queries.
@@ -960,7 +967,10 @@ pub(crate) fn run_dock_hotkey(index: usize) {
             .as_bool()
             && super::last_seen::is_fullscreen(screen, info.rcMonitor)
     };
-    if fullscreen {
+    let mut class = [0u16; 64];
+    // SAFETY: a plain query into a live local.
+    let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(foreground, &mut class) } as usize;
+    if hotkey_blocked(fullscreen, &String::from_utf16_lossy(&class[..len])) {
         return;
     }
     let live = super::state::filter_ignored(groveshell_window_model::snapshot());
@@ -1896,5 +1906,15 @@ mod tests {
             hotkey_action(Some(&app(vec![], Some("C:/a.lnk"))), None, None),
             Some(HotkeyAction::Launch(PathBuf::from("C:/a.lnk")))
         );
+    }
+
+    #[test]
+    fn only_a_full_screen_app_blocks_super_number() {
+        assert!(hotkey_blocked(true, "UnityWndClass"));
+        assert!(!hotkey_blocked(false, "Notepad"));
+        // The desktop and the shell's own surfaces cover the screen too.
+        for class in ["Progman", "WorkerW", "GroveShellOverview"] {
+            assert!(!hotkey_blocked(true, class), "{class}");
+        }
     }
 }
