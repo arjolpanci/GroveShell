@@ -1118,6 +1118,41 @@ pub(crate) fn activate_dock_app(monitor: &str, index: usize) {
     }
 }
 
+/// Starts another instance of the app pinned as `launch_path`, the way
+/// "Open new window" and a middle-click do.
+pub(crate) fn launch_new_instance(launch_path: &Path) {
+    let wide: Vec<u16> = launch_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is nul-terminated and outlives the fire-and-forget call.
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND(std::ptr::null_mut()),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// A middle-click at window-local `(x, y)` in the overview: over a pinned
+/// dash icon, opens a new window of it and closes the overview.
+pub(crate) fn on_dash_middle_click(monitor: &str, x: i32, y: i32) {
+    if !super::state::dock_features().middle_click_new_window {
+        return;
+    }
+    let path = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        let geo = dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        ov.dock_apps.get(dash_hit(&geo, x, y)?)?.launch_path.clone()
+    });
+    if let Some(path) = path {
+        launch_new_instance(&path);
+        super::overview::close_overview_for_launch(monitor);
+    }
+}
+
 const MENU_ID_UNPIN: u32 = 1;
 const MENU_ID_PIN: u32 = 2;
 const MENU_ID_OPEN_NEW_WINDOW: u32 = 3;
@@ -1167,18 +1202,7 @@ pub(crate) fn show_context_menu(monitor: &str, overview_hwnd: HWND, index: usize
         match cmd.0 as u32 {
             MENU_ID_UNPIN => unpin_app(&app_launch_path),
             MENU_ID_PIN => pin_app(app_launch_path),
-            MENU_ID_OPEN_NEW_WINDOW => {
-                let wide: Vec<u16> =
-                    app_launch_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                let _ = ShellExecuteW(
-                    HWND(std::ptr::null_mut()),
-                    w!("open"),
-                    PCWSTR(wide.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
+            MENU_ID_OPEN_NEW_WINDOW => launch_new_instance(&app_launch_path),
             _ => {}
         }
     }

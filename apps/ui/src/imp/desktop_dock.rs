@@ -794,6 +794,18 @@ impl DockWindow {
         }
     }
 
+    /// A middle-click at window-local `x`: a new window of the pinned app
+    /// under it.
+    pub(crate) fn on_middle_click(&mut self, x: i32) {
+        if !super::state::dock_features().middle_click_new_window {
+            return;
+        }
+        let Some(i) = icon_at(&self.icon_rects(), x) else { return };
+        if let Some(path) = self.apps.get(i).and_then(|a| a.launch_path.as_deref()) {
+            super::dock::launch_new_instance(path);
+        }
+    }
+
     /// A scroll of `delta` at window-local `x`: moves through the windows
     /// of the app under it.
     pub(crate) fn on_wheel(&mut self, x: i32, delta: i32) {
@@ -885,18 +897,7 @@ impl DockWindow {
                         super::dock::pin_app(launch_path);
                     }
                 }
-                MENU_OPEN_NEW => {
-                    let wide: Vec<u16> =
-                        launch_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                    let _ = ShellExecuteW(
-                        HWND(std::ptr::null_mut()),
-                        w!("open"),
-                        PCWSTR(wide.as_ptr()),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    );
-                }
+                MENU_OPEN_NEW => super::dock::launch_new_instance(&launch_path),
                 _ => {}
             }
         }

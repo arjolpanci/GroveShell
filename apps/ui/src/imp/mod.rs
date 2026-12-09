@@ -1245,6 +1245,19 @@ unsafe extern "system" fn wndproc(
             search::files::on_message(lparam);
             LRESULT(0)
         }
+        WM_MBUTTONUP if matches!(role, Role::Dock) => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            with_dock_detached(hwnd, |dock| dock.on_middle_click(x));
+            LRESULT(0)
+        }
+        WM_MBUTTONUP if matches!(role, Role::Overview { .. }) => {
+            if let Role::Overview { monitor } = &role {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                dock::on_dash_middle_click(monitor, x, y);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL if matches!(role, Role::Dock) => {
             // Detached: moving to a window foregrounds it, which re-enters
             // `wndproc`.
