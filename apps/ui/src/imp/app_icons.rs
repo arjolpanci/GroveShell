@@ -116,6 +116,22 @@ pub(crate) fn for_window(hwnd: isize, pid: u32) -> Option<Rc<AppIcon>> {
     })
 }
 
+/// One of the shell's stock icons, such as the Recycle Bin's.
+pub(crate) fn for_stock(id: windows::Win32::UI::Shell::SHSTOCKICONID) -> Option<Rc<AppIcon>> {
+    use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHGSI_ICON, SHGSI_LARGEICON, SHSTOCKICONINFO};
+    cached(&format!("stock:{}", id.0), || {
+        let mut info = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+        // SAFETY: `info` outlives the call; the icon it returns is ours,
+        // copied by `from_hicon` and freed below.
+        unsafe {
+            SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &mut info).ok()?;
+            let icon = from_hicon(info.hIcon);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(info.hIcon);
+            icon
+        }
+    })
+}
+
 /// The icon for a shell parsing name such as `shell:AppsFolder\<AUMID>`.
 pub(crate) fn for_parsing_name(name: &str) -> Option<Rc<AppIcon>> {
     cached(name, || from_shell(name))

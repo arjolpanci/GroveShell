@@ -59,7 +59,35 @@ pub(crate) fn downloads_dir() -> Option<PathBuf> {
 pub(crate) fn icon(extra: Extra) -> Option<Rc<AppIcon>> {
     match extra {
         Extra::Downloads => downloads_dir().and_then(|d| d.to_str().and_then(super::app_icons::for_parsing_name)),
-        Extra::RecycleBin => super::app_icons::for_parsing_name("shell:RecycleBinFolder"),
+        Extra::RecycleBin => super::app_icons::for_stock(bin_stock_icon(recycle_bin_full())),
+    }
+}
+
+/// The Recycle Bin's stock icon, full or empty.
+pub(crate) fn bin_stock_icon(full: bool) -> windows::Win32::UI::Shell::SHSTOCKICONID {
+    use windows::Win32::UI::Shell::{SIID_RECYCLER, SIID_RECYCLERFULL};
+    if full {
+        SIID_RECYCLERFULL
+    } else {
+        SIID_RECYCLER
+    }
+}
+
+/// Whether the Recycle Bin holds anything, across every drive.
+pub(crate) fn recycle_bin_full() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` outlives the call; a null root means every drive.
+    unsafe { SHQueryRecycleBinW(windows::core::PCWSTR::null(), &mut info).is_ok() && info.i64NumItems > 0 }
+}
+
+/// Empties the Recycle Bin. Windows asks the user to confirm first, with
+/// `owner` as the dialog's parent.
+pub(crate) fn empty_recycle_bin(owner: windows::Win32::Foundation::HWND) {
+    // SAFETY: a null root empties every drive's bin; with no flags the
+    // system shows its own confirmation and progress.
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(owner, windows::core::PCWSTR::null(), 0);
     }
 }
 
@@ -120,5 +148,12 @@ mod tests {
             (PathBuf::from("c"), t + Duration::from_secs(2)),
         ];
         assert_eq!(newest_entries(entries, 2), vec![PathBuf::from("b"), PathBuf::from("c")]);
+    }
+
+    #[test]
+    fn a_full_bin_shows_the_full_icon() {
+        use windows::Win32::UI::Shell::{SIID_RECYCLER, SIID_RECYCLERFULL};
+        assert_eq!(bin_stock_icon(true), SIID_RECYCLERFULL);
+        assert_eq!(bin_stock_icon(false), SIID_RECYCLER);
     }
 }

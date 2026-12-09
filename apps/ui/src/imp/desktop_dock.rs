@@ -346,6 +346,8 @@ pub(crate) struct DockWindow {
     /// icons. They take the row's last slots, after a divider.
     extras: Vec<super::dock_extras::Extra>,
     extra_icons: Vec<Option<std::rc::Rc<super::app_icons::AppIcon>>>,
+    /// Whether the Recycle Bin was full when last looked at.
+    bin_full: bool,
     /// The monitor's full physical bounds (screen coords) the dock is laid
     /// out against — it seats flush at `bounds.bottom` and reserves a strip
     /// there, so it positions against the real bottom edge, not the (bar-
@@ -504,6 +506,7 @@ impl DockWindow {
             apps,
             extras,
             extra_icons,
+            bin_full: super::dock_extras::recycle_bin_full(),
             work,
             dpi,
             icon_size_ref,
@@ -947,6 +950,52 @@ impl DockWindow {
         }
     }
 
+    /// Looks at the Recycle Bin again and swaps its icon when it has gone
+    /// from empty to full or back.
+    fn refresh_bin(&mut self) {
+        let Some(slot) = self.extras.iter().position(|&e| e == super::dock_extras::Extra::RecycleBin) else {
+            return;
+        };
+        let full = super::dock_extras::recycle_bin_full();
+        if full != self.bin_full {
+            self.bin_full = full;
+            self.extra_icons[slot] = super::app_icons::for_stock(super::dock_extras::bin_stock_icon(full));
+            self.repaint();
+        }
+    }
+
+    /// The Recycle Bin's menu: open it, or empty it when there is
+    /// something in it.
+    fn bin_menu(&mut self) {
+        const OPEN: u32 = 1;
+        const EMPTY: u32 = 2;
+        let full = super::dock_extras::recycle_bin_full();
+        // SAFETY: a standard, synchronous popup-menu sequence; `menu` is
+        // destroyed on every path before returning.
+        let cmd = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let _ = AppendMenuW(menu, MF_STRING, OPEN as usize, w!("Open"));
+            let empty_flags = if full { MF_STRING } else { MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_GRAYED };
+            let _ = AppendMenuW(menu, empty_flags, EMPTY as usize, w!("Empty Recycle Bin"));
+            let mut point = POINT::default();
+            let _ = GetCursorPos(&mut point);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, point.x, point.y, 0, self.hwnd, None);
+            let _ = DestroyMenu(menu);
+            cmd.0 as u32
+        };
+        match cmd {
+            OPEN => {
+                if let Some(index) = self.extras.iter().position(|&e| e == super::dock_extras::Extra::RecycleBin) {
+                    self.on_extra_click(index);
+                }
+            }
+            EMPTY => super::dock_extras::empty_recycle_bin(self.hwnd),
+            _ => {}
+        }
+        self.refresh_bin();
+    }
+
     /// A right-click at window-local `x`: pin/unpin (and "open new window")
     /// for the icon under it, via the same persisted pinned list the
     /// overview dash uses — so the two surfaces stay in sync. A running-
@@ -954,6 +1003,12 @@ impl DockWindow {
     /// overview dock.
     pub(crate) fn on_right_click(&mut self, x: i32) {
         let Some(i) = icon_at(&self.icon_rects(), x) else { return };
+        if self.extras.get(i.wrapping_sub(self.apps.len())) == Some(&super::dock_extras::Extra::RecycleBin)
+            && i >= self.apps.len()
+        {
+            self.bin_menu();
+            return;
+        }
         let Some(launch_path) = self.apps.get(i).and_then(|a| a.launch_path.clone()) else {
             return;
         };
@@ -1058,6 +1113,9 @@ impl DockWindow {
 
         // Periodically pick up newly-opened/closed apps and pin changes
         // (every ~1s). `refresh` is a cheap no-op when nothing changed.
+        if tick_count % 128 == 0 {
+            self.refresh_bin();
+        }
         if tick_count % 64 == 0 {
             let (icon_size, _) = super::state::dock_config();
             if self.refresh(icon_size) {
