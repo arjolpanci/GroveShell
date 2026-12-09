@@ -342,6 +342,10 @@ pub(crate) struct DockWindow {
     gpu: Option<GpuSurface>,
     autohide: AutoHide,
     apps: Vec<DockApp>,
+    /// The fixed items after the apps (Downloads, Recycle Bin), and their
+    /// icons. They take the row's last slots, after a divider.
+    extras: Vec<super::dock_extras::Extra>,
+    extra_icons: Vec<Option<std::rc::Rc<super::app_icons::AppIcon>>>,
     /// The monitor's full physical bounds (screen coords) the dock is laid
     /// out against — it seats flush at `bounds.bottom` and reserves a strip
     /// there, so it positions against the real bottom edge, not the (bar-
@@ -413,7 +417,9 @@ impl DockWindow {
         let live = super::state::filter_ignored(groveshell_window_model::snapshot());
         let sig = contents_signature(&live, super::dock::pinned_paths().len());
         let apps = super::dock::build_dock_apps(&live);
-        let geo = panel_geometry(apps.len(), icon_size_ref, dpi);
+        let extras = super::dock_extras::extras(&super::state::dock_features(), true);
+        let extra_icons = extras.iter().map(|&e| super::dock_extras::icon(e)).collect();
+        let geo = panel_geometry(apps.len() + extras.len(), icon_size_ref, dpi);
         let autohidden = mode == "autohide";
         let base_left = work.left + (work.right - work.left - geo.window_w) / 2;
         let base_top = dock_base_top(work, geo.window_h, autohidden, dpi);
@@ -496,6 +502,8 @@ impl DockWindow {
             gpu,
             autohide,
             apps,
+            extras,
+            extra_icons,
             work,
             dpi,
             icon_size_ref,
@@ -549,7 +557,7 @@ impl DockWindow {
         self.apps = super::dock::build_dock_apps(&live);
 
         let old = (self.geo.window_w, self.geo.window_h);
-        self.geo = panel_geometry(self.apps.len(), self.icon_size_ref, self.dpi);
+        self.geo = panel_geometry(self.apps.len() + self.extras.len(), self.icon_size_ref, self.dpi);
         self.base_left = self.work.left + (self.work.right - self.work.left - self.geo.window_w) / 2;
         self.base_top = dock_base_top(self.work, self.geo.window_h, self.autohidden, self.dpi);
         // A resized window needs a surface at the new size, or the panel
@@ -718,6 +726,7 @@ impl DockWindow {
         let radius = super::state::scaled(CORNER_RADIUS, self.dpi) as f32;
         let dot_radius = super::state::scaled(RUNNING_DOT_RADIUS, self.dpi);
         let apps = &self.apps;
+        let extra_icons = &self.extra_icons;
 
         gpu::redraw(surface, |ctx: &ID2D1DeviceContext| {
             // The window is taller than the panel (headroom for magnified
@@ -762,6 +771,24 @@ impl DockWindow {
                     gpu::fill_rounded_rect(ctx, to_d2d(dot), dot_radius as f32, super::design::color::accent());
                 }
             }
+            // The fixed items take the last slots, after a hairline in the
+            // gap that separates them from the apps.
+            let extra_rects = rects.get(apps.len()..).unwrap_or(&[]);
+            if let (Some(first), Some(last_app)) = (extra_rects.first(), rects.get(apps.len().wrapping_sub(1))) {
+                let x = (last_app.right + first.left) / 2.0;
+                let inset = (first.bottom - first.top) * 0.15;
+                gpu::fill_rect_alpha(
+                    ctx,
+                    D2D_RECT_F { left: x - 0.5, top: first.top + inset, right: x + 0.5, bottom: first.bottom - inset },
+                    super::design::color::stroke(),
+                    0.9,
+                );
+            }
+            for (icon, slot) in extra_icons.iter().zip(extra_rects) {
+                if let Some(icon) = icon {
+                    icon.draw(ctx, *slot);
+                }
+            }
         });
     }
 
@@ -781,7 +808,10 @@ impl DockWindow {
     /// `dock::click_action`.
     pub(crate) fn on_click(&mut self, x: i32) {
         let Some(i) = icon_at(&self.icon_rects(), x) else { return };
-        let Some(app) = self.apps.get(i) else { return };
+        let Some(app) = self.apps.get(i) else {
+            self.on_extra_click(i - self.apps.len());
+            return;
+        };
         let features = super::state::dock_features();
         if features.explorer_stack && super::quick_access::is_explorer(app) {
             if let Some(rect) = self.icon_rects().get(i).copied() {
@@ -835,6 +865,48 @@ impl DockWindow {
         let Some(i) = icon_at(&self.icon_rects(), x) else { return };
         if let Some(app) = self.apps.get(i) {
             super::dock::scroll_app(&app.windows, delta, None);
+        }
+    }
+
+    /// A click on the fixed item `extra` places after the apps.
+    fn on_extra_click(&mut self, extra: usize) {
+        let Some(&kind) = self.extras.get(extra) else { return };
+        let Some(rect) = self.icon_rects().get(self.apps.len() + extra).copied() else { return };
+        let anchor = super::dock_popover::PopoverAnchor::DesktopDock;
+        match kind {
+            super::dock_extras::Extra::Downloads => {
+                let stack = super::dock_popover::StackKind::Downloads;
+                if super::dock_popover::is_showing_stack(&anchor, stack) {
+                    super::dock_popover::close();
+                    return;
+                }
+                let items = super::dock_extras::downloads_items();
+                if items.is_empty() {
+                    return;
+                }
+                let (origin, work, _) = super::dock::screen_context(self.hwnd);
+                super::dock_popover::open(
+                    anchor,
+                    super::dock::to_screen(rect, origin),
+                    work,
+                    self.dpi,
+                    super::dock_popover::PopoverContent::Stack { kind: stack, items },
+                    false,
+                );
+            }
+            super::dock_extras::Extra::RecycleBin => {
+                // SAFETY: a fire-and-forget shell open of a static name.
+                unsafe {
+                    let _ = ShellExecuteW(
+                        HWND(std::ptr::null_mut()),
+                        w!("open"),
+                        w!("shell:RecycleBinFolder"),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+            }
         }
     }
 
