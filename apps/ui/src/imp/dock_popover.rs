@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::{DT_CENTER, DRAW_TEXT_FORMAT};
+use windows::Win32::Graphics::Gdi::{DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -93,8 +93,11 @@ const TILE_ICON: i32 = 48;
 const GRID_COLUMNS: usize = 4;
 /// A stack longer than this is shown as a grid rather than a list.
 const LIST_MAX: usize = 8;
-/// How far the panel and stack items rise as they appear.
+/// How far stack items rise as they fan out.
 const RISE: i32 = 12;
+/// The smallest share of its full size the panel grows from and shrinks
+/// back to.
+const MIN_SCALE: f32 = 0.12;
 /// Delay between successive stack items starting to rise.
 const STAGGER_MS: u32 = 25;
 
@@ -148,6 +151,19 @@ pub(crate) fn popover_rect(icon: RECT, size: (i32, i32), work: RECT, gap: i32, m
     let left = (centre - w / 2).clamp(work.left + margin, (work.right - margin - w).max(work.left + margin));
     let top = (icon.top - gap - h).max(work.top + margin);
     RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// The panel's rect `t` (0..1) of the way out of its icon: at 0 a copy
+/// of `full` scaled by `k`, centred on the icon and resting on `full`'s
+/// bottom edge just above it (kept inside `full`); at 1, `full`. The
+/// shape never changes, so the contents scale evenly.
+pub(crate) fn grow_rect(icon: RECT, full: RECT, k: f32, t: f32) -> RECT {
+    let (fw, fh) = ((full.right - full.left) as f32, (full.bottom - full.top) as f32);
+    let (sw, sh) = (fw * k, fh * k);
+    let cx = ((icon.left + icon.right) as f32 / 2.0).clamp(full.left as f32 + sw / 2.0, full.right as f32 - sw / 2.0);
+    let start = (cx - sw / 2.0, full.bottom as f32 - sh, cx + sw / 2.0, full.bottom as f32);
+    let lerp = |a: f32, b: i32| (a + (b as f32 - a) * t).round() as i32;
+    RECT { left: lerp(start.0, full.left), top: lerp(start.1, full.top), right: lerp(start.2, full.right), bottom: lerp(start.3, full.bottom) }
 }
 
 /// Clears `current` if it is `gone`; whether it was.
@@ -271,8 +287,13 @@ struct Popover {
     /// The window that had the foreground before a click-opened panel
     /// took it: given back when the panel is dismissed with Esc.
     return_focus: Option<isize>,
-    /// Whether the panel is on screen.
+    /// Whether the panel is open: taking clicks, and not yet dismissed.
     shown: bool,
+    /// When the panel began shrinking back into its icon, once dismissed.
+    closing_at: Option<Instant>,
+    /// Whether the live previews are registered: only once the panel has
+    /// grown to full size, since DWM cannot scale them with it.
+    previews_synced: bool,
     /// For each picker card whose window DWM cannot show live (minimized,
     /// or parked on another workspace), the last picture taken of it:
     /// width, height and a GDI bitmap this panel owns.
@@ -305,11 +326,6 @@ pub(crate) fn run_after(delay: Duration, run: Box<dyn FnOnce()>) {
             SetTimer(hwnd, DEFER_TIMER, delay.as_millis() as u32, None);
         }
     }
-}
-
-/// Drops the work [`run_after`] was holding.
-pub(crate) fn cancel_deferred() {
-    DEFERRED.with(|d| *d.borrow_mut() = None);
 }
 
 /// Whether the panel is showing a `kind` stack from `anchor`'s dock.
@@ -517,20 +533,22 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             glows: Vec::new(),
             return_focus: (foreground != hwnd && !foreground.is_invalid()).then_some(foreground.0 as isize),
             shown: true,
+            closing_at: None,
+            previews_synced: false,
             stills,
         })
     });
 
-    let rise = if motion::effective_ms(FAST_MS) == 0 { 0 } else { scaled(RISE, dpi) };
+    let start = POPOVER.with(|p| p.borrow().as_ref().map(|p| frame_geometry(p).0)).unwrap_or(rect);
     // SAFETY: `hwnd` is this module's own window.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            rect.left,
-            rect.top + rise,
-            size.0,
-            size.1,
+            start.left,
+            start.top,
+            start.right - start.left,
+            start.bottom - start.top,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         SetTimer(hwnd, ANIM_TIMER, motion::FRAME_INTERVAL_MS, None);
@@ -541,7 +559,6 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             SetTimer(hwnd, REFRESH_TIMER, REFRESH_MS, None);
         }
     }
-    sync_previews();
     paint();
     if !by_hover {
         super::util::force_foreground(hwnd);
@@ -628,7 +645,8 @@ fn refresh_picker() {
     paint();
 }
 
-/// Closes the panel if it is open.
+/// Dismisses the panel if it is open: it stops taking clicks at once and
+/// shrinks back into its icon.
 pub(crate) fn close() {
     let hwnd = POPOVER.with(|p| {
         let mut p = p.borrow_mut();
@@ -638,22 +656,69 @@ pub(crate) fn close() {
         }
         p.shown = false;
         p.anchor = None;
-        p.glows.clear();
         p.hover = None;
-        free_stills(&mut p.stills);
+        p.previews_synced = false;
+        p.closing_at = Some(Instant::now());
         Some(p.hwnd)
     });
     if let Some(hwnd) = hwnd {
+        // Live previews cannot shrink with the panel.
         super::thumbnails::clear(hwnd);
+        super::tooltips::update(hwnd, "");
         // SAFETY: this module's own window; killing a timer that is not
         // set is a documented no-op.
         unsafe {
-            let _ = KillTimer(hwnd, ANIM_TIMER);
             let _ = KillTimer(hwnd, HOVER_TIMER);
             let _ = KillTimer(hwnd, REFRESH_TIMER);
-            let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        ensure_frames(hwnd);
+        on_frame(hwnd);
     }
+}
+
+/// The shrink has finished: the panel goes away.
+fn hide(hwnd: HWND) {
+    POPOVER.with(|p| {
+        if let Some(p) = p.borrow_mut().as_mut() {
+            p.closing_at = None;
+            p.glows.clear();
+            free_stills(&mut p.stills);
+        }
+    });
+    // SAFETY: this module's own window.
+    unsafe {
+        let _ = KillTimer(hwnd, ANIM_TIMER);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// How far the panel has grown (or, closing, still is) and where that
+/// puts it on screen: its rect, the scale its contents draw at, and
+/// whether it is still on the move. A closed-and-gone panel reports
+/// `None` for the scale.
+fn frame_geometry(p: &Popover) -> (RECT, Option<f32>, bool) {
+    let full = RECT { left: p.pos.0, top: p.pos.1, right: p.pos.0 + p.size.0, bottom: p.pos.1 + p.size.1 };
+    let k = ((p.icon.right - p.icon.left) as f32 / p.size.0.max(1) as f32).clamp(MIN_SCALE, 0.5);
+    let duration = motion::effective_ms(FAST_MS) as f32;
+    let progress = |since: Instant| {
+        if duration == 0.0 {
+            1.0
+        } else {
+            (since.elapsed().as_millis() as f32 / duration).min(1.0)
+        }
+    };
+    let (t, moving, gone) = match p.closing_at {
+        Some(at) => {
+            let q = progress(at);
+            (1.0 - q * q * q, q < 1.0, q >= 1.0)
+        }
+        None => {
+            let q = progress(p.opened_at);
+            (motion::ease_out_cubic(q), q < 1.0, false)
+        }
+    };
+    let rect = grow_rect(p.icon, full, k, t);
+    (rect, (!gone).then_some(k + (1.0 - k) * t), moving)
 }
 
 pub(crate) fn is_open_for(anchor: &PopoverAnchor) -> bool {
@@ -681,6 +746,9 @@ fn contains(r: RECT, x: i32, y: i32) -> bool {
 }
 
 fn hit(p: &Popover, x: i32, y: i32) -> Option<Hit> {
+    if !p.shown || frame_geometry(p).2 {
+        return None;
+    }
     let index = p.rects.iter().position(|r| contains(*r, x, y))?;
     if matches!(p.content, PopoverContent::Windows(_)) && contains(close_rect(p.rects[index], p.dpi), x, y) {
         return Some(Hit::Close(index));
@@ -712,8 +780,22 @@ fn paint() {
         let Some(p) = p.as_ref() else { return };
         let Some(surface) = p.gpu.as_ref() else { return };
         let dpi = p.dpi;
+        let Some(scale) = frame_geometry(p).1 else { return };
         gpu::redraw(surface, |ctx| {
             gpu::clear_transparent(ctx);
+            // The panel is laid out at full size and drawn scaled into the
+            // window as it grows or shrinks.
+            // SAFETY: setting the transform between BeginDraw/EndDraw.
+            unsafe {
+                ctx.SetTransform(&windows::Foundation::Numerics::Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: 0.0,
+                    M32: 0.0,
+                });
+            }
             let full = RECT { left: 0, top: 0, right: p.size.0, bottom: p.size.1 };
             let alpha = if p.backdrop { FILL_ALPHA_BACKDROP } else { FILL_ALPHA_PLAIN };
             gpu::fill_rounded_rect_alpha(
@@ -736,7 +818,7 @@ fn paint() {
                         // failing that, the app's icon, which also sits under
                         // a live preview until DWM's first frame.
                         let still = p.stills.get(i).copied().flatten().and_then(|(w, h, bitmap)| {
-                            let bitmap = gpu::bitmap_from_hbitmap(ctx, windows::Win32::Graphics::Gdi::HBITMAP(bitmap as *mut c_void))?;
+                            let bitmap = gpu::bitmap_from_hbitmap_opaque(ctx, windows::Win32::Graphics::Gdi::HBITMAP(bitmap as *mut c_void))?;
                             Some((w, h, bitmap))
                         });
                         if let Some((w, h, bitmap)) = still {
@@ -760,7 +842,7 @@ fn paint() {
                         };
                         c.set_font_size(super::design::typography::BODY_PX);
                         c.set_text_color(COLORREF(super::design::color::text()));
-                        c.text(title, &item.title, DRAW_TEXT_FORMAT(0));
+                        c.text(title, &item.title, DT_END_ELLIPSIS);
                         if let Some(label) = &item.workspace_label {
                             c.set_font_size(super::design::typography::CAPTION_PX);
                             c.set_text_color(COLORREF(super::design::color::text_muted()));
@@ -795,7 +877,7 @@ fn paint() {
                             }
                             c.set_font_size(super::design::typography::CAPTION_PX);
                             let label = RECT { left: cell.left + scaled(4, dpi), top: top + size + scaled(4, dpi), right: cell.right - scaled(4, dpi), bottom: cell.bottom - scaled(4, dpi) };
-                            c.text(label, &item.label, DT_CENTER);
+                            c.text(label, &item.label, DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_END_ELLIPSIS.0));
                         } else {
                             let size = scaled(ROW_ICON, dpi);
                             let left = cell.left + scaled(8, dpi);
@@ -805,38 +887,62 @@ fn paint() {
                             }
                             c.set_font_size(super::design::typography::BODY_PX);
                             let label = RECT { left: left + size + scaled(10, dpi), right: cell.right - scaled(8, dpi), ..cell };
-                            c.text(label, &item.label, DRAW_TEXT_FORMAT(0));
+                            c.text(label, &item.label, DT_END_ELLIPSIS);
                         }
                     }
                 }
+            }
+            // SAFETY: as above.
+            unsafe {
+                ctx.SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
             }
         });
     });
 }
 
-/// One frame: the window's rise and the hover glows. Stops the timer
-/// once nothing is moving.
+/// One frame: the panel growing or shrinking, the stack's fan and the
+/// hover glows. Stops the timer once nothing is moving, and hides the
+/// panel once it has shrunk away.
 fn on_frame(hwnd: HWND) {
     let step = POPOVER.with(|p| {
         let mut p = p.borrow_mut();
         let p = p.as_mut()?;
-        let t = motion::ease_out_cubic(rise_progress(p.opened_at, 0));
-        let dy = ((1.0 - t) * scaled(RISE, p.dpi) as f32).round() as i32;
+        let (rect, scale, moving) = frame_geometry(p);
         let glows_moved = groveshell_ui_kit::hover::step_glows(&mut p.glows, p.hover, groveshell_ui_kit::hover::frame_step());
         let stack_len = match &p.content {
             PopoverContent::Stack { items, .. } => items.len() as u32,
             PopoverContent::Windows(_) => 0,
         };
-        let rising = rise_progress(p.opened_at, stack_len.saturating_sub(1) * STAGGER_MS) < 1.0;
-        Some((p.pos, dy, rising || glows_moved))
+        let fanning = rise_progress(p.opened_at, stack_len.saturating_sub(1) * STAGGER_MS) < 1.0;
+        // Fully open: the live previews can go in now.
+        let sync = p.shown && !moving && !p.previews_synced;
+        if sync {
+            p.previews_synced = true;
+        }
+        Some((rect, scale.is_none(), moving || fanning || glows_moved, sync))
     });
-    let Some(((x, y), dy, busy)) = step else { return };
+    let Some((rect, gone, busy, sync)) = step else { return };
+    if gone {
+        hide(hwnd);
+        return;
+    }
     // SAFETY: this module's own window.
     unsafe {
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y + dy, 0, 0, SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE,
+        );
+    }
+    if sync {
+        sync_previews();
     }
     paint();
-    if !busy && dy == 0 {
+    if !busy {
         // SAFETY: this module's own window.
         unsafe {
             let _ = KillTimer(hwnd, ANIM_TIMER);
@@ -950,10 +1056,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut p = p.borrow_mut();
                 let p = p.as_mut()?;
                 let over = hit(p, x, y);
-                Some(std::mem::replace(&mut p.hover, over) != over)
+                if std::mem::replace(&mut p.hover, over) == over {
+                    return None;
+                }
+                // The whole name, for one cut short with an ellipsis.
+                let tip = match (over, &p.content) {
+                    (Some(Hit::Item(i)), PopoverContent::Stack { items, .. }) => items.get(i).map(|t| t.label.clone()),
+                    (Some(Hit::Item(i)), PopoverContent::Windows(items)) => items.get(i).map(|t| t.title.clone()),
+                    _ => None,
+                };
+                Some(tip.unwrap_or_default())
             });
-            if changed == Some(true) {
+            if let Some(tip) = changed {
                 ensure_frames(hwnd);
+                super::tooltips::update(hwnd, &tip);
             }
             let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
@@ -970,6 +1086,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     p.hover = None;
                 }
             });
+            super::tooltips::update(hwnd, "");
             ensure_frames(hwnd);
             LRESULT(0)
         }
@@ -1099,5 +1216,19 @@ mod tests {
         assert_eq!(fit_rect(500, 1000, frame), RECT { left: 79, top: 10, right: 141, bottom: 134 });
         // A degenerate source fills the frame.
         assert_eq!(fit_rect(0, 0, frame), frame);
+    }
+
+    #[test]
+    fn the_panel_grows_out_of_its_icon() {
+        let full = RECT { left: 100, top: 500, right: 500, bottom: 800 };
+        let icon = RECT { left: 280, top: 812, right: 320, bottom: 852 };
+        let start = grow_rect(icon, full, 0.25, 0.0);
+        assert_eq!((start.right - start.left, start.bottom - start.top), (100, 75), "same shape, a quarter the size");
+        assert_eq!(start.bottom, full.bottom, "sitting just above the icon");
+        assert_eq!((start.left + start.right) / 2, 300, "centred on the icon");
+        assert_eq!(grow_rect(icon, full, 0.25, 1.0), full);
+        // An icon near the panel's edge keeps the small panel inside the big one.
+        let edge = grow_rect(RECT { left: 90, top: 812, right: 130, bottom: 852 }, full, 0.25, 0.0);
+        assert_eq!(edge.left, full.left);
     }
 }
