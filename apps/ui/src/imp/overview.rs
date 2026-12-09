@@ -1346,6 +1346,7 @@ pub(crate) fn close_overview_for_launch(monitor: &str) {
 }
 
 fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: bool) {
+    super::dock_popover::on_anchor_gone(&super::dock_popover::PopoverAnchor::Dash { monitor: monitor.to_string() });
     // Before the borrow below (`interrupt` takes its own): a live scroll
     // gesture must be dropped, or its idle timer fires ~50ms from now
     // and eases the adjustment back to wherever the tracker had reached,

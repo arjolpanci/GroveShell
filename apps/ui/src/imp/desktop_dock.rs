@@ -967,7 +967,10 @@ impl DockWindow {
             return;
         }
         let in_x = pt.x >= self.base_left && pt.x < self.base_left + self.geo.window_w;
-        let over_footprint = in_x && pt.y >= self.base_top;
+        // A panel open above an icon keeps the dock up: the pointer is on
+        // its way to (or in) the panel, not leaving the dock.
+        let over_footprint = (in_x && pt.y >= self.base_top)
+            || super::dock_popover::is_open_for(&super::dock_popover::PopoverAnchor::DesktopDock);
         let at_edge =
             in_x && pt.y >= self.work.bottom - super::state::scaled(REVEAL_BAND, self.dpi);
 
@@ -989,6 +992,7 @@ impl DockWindow {
     /// Tears the window down (timer + window). Called when switching to
     /// `"overview"` mode on a live config reload.
     pub(crate) fn destroy(&mut self) {
+        super::dock_popover::on_anchor_gone(&super::dock_popover::PopoverAnchor::DesktopDock);
         // Release the reserved strip first — a lingering AppBar reservation
         // strands the desktop even after the window is gone.
         self.remove_appbar();
