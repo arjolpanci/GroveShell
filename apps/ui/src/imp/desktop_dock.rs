@@ -301,7 +301,9 @@ pub(crate) fn drop_slot_at(dock: HWND, x: i32, y: i32) -> super::dock_drop::Drop
     // SAFETY: a plain conversion into a live local.
     let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(dock, &mut pt) };
     super::state::STATE.with(|s| {
-        let mut state = s.borrow_mut();
+        // An OLE callback: if the dock is busy elsewhere, take the drag as
+        // over nothing rather than borrow it twice.
+        let Ok(mut state) = s.try_borrow_mut() else { return DropSlot::Nothing };
         let Some(d) = state.as_mut().and_then(|st| st.docks.iter_mut().find(|d| d.hwnd == dock)) else {
             return DropSlot::Nothing;
         };
@@ -382,7 +384,8 @@ pub(crate) fn icon_for_window(hwnd: isize, monitor: RECT) -> Option<DockIcon> {
 /// settle back.
 pub(crate) fn end_drop_hover(dock: HWND) {
     super::state::STATE.with(|s| {
-        if let Some(d) = s.borrow_mut().as_mut().and_then(|st| st.docks.iter_mut().find(|d| d.hwnd == dock)) {
+        let Ok(mut state) = s.try_borrow_mut() else { return };
+        if let Some(d) = state.as_mut().and_then(|st| st.docks.iter_mut().find(|d| d.hwnd == dock)) {
             d.cursor_x = None;
         }
     });
@@ -1379,6 +1382,11 @@ impl DockWindow {
         let overview_moving = overview_p > f32::EPSILON && overview_p < 1.0 - f32::EPSILON;
         for app in self.apps.iter().filter(|a| !a.windows.is_empty()) {
             super::dock_bounce::stop_launch(&super::dock::bounce_key(app));
+        }
+        if super::dock_bounce::glow_count() > 0 {
+            let alive: Vec<String> =
+                self.apps.iter().filter(|a| !a.windows.is_empty()).map(super::dock::bounce_key).collect();
+            super::dock_bounce::retain_attention(&alive);
         }
         let glows = super::dock_bounce::glow_count();
         let bouncing = super::dock_bounce::any_active() || std::mem::replace(&mut self.glows, glows) != glows;

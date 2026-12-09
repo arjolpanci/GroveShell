@@ -73,6 +73,12 @@ impl Bounces {
         self.entries.retain(|e| !(e.key == key && e.kind == Kind::Attention));
     }
 
+    /// Keeps attention requests only for apps `keep` accepts: one whose
+    /// windows have all closed has nothing left to bring forward.
+    pub(crate) fn retain_attention(&mut self, keep: impl Fn(&str) -> bool) {
+        self.entries.retain(|e| e.kind != Kind::Attention || keep(&e.key));
+    }
+
     /// Drops launches that never got a window.
     pub(crate) fn prune(&mut self, now: Instant) {
         self.entries
@@ -170,6 +176,11 @@ pub(crate) fn offset(key: &str) -> f32 {
 
 pub(crate) fn any_active() -> bool {
     with(|b| b.any_active(Instant::now()))
+}
+
+/// Forgets attention requests of apps that are not in `alive`.
+pub(crate) fn retain_attention(alive: &[String]) {
+    with(|b| b.retain_attention(|key| alive.iter().any(|k| k == key)));
 }
 
 pub(crate) fn glowing(key: &str) -> bool {
@@ -348,5 +359,18 @@ mod tests {
         assert_eq!(shell_event(4), ShellEvent::Activated);
         assert_eq!(shell_event(0x8004), ShellEvent::Activated);
         assert_eq!(shell_event(1), ShellEvent::Other);
+    }
+
+    #[test]
+    fn attention_goes_when_its_app_has_no_windows_left() {
+        let t = Instant::now();
+        let mut b = Bounces::new(false);
+        b.start_attention("a".into(), t);
+        b.start_attention("b".into(), t);
+        b.start_launch("c".into(), t);
+        b.retain_attention(|key| key == "b");
+        assert!(!b.glowing("a"));
+        assert!(b.glowing("b"));
+        assert!(b.offset("c", t + Duration::from_millis(300)) > 0.0, "launches are left alone");
     }
 }
