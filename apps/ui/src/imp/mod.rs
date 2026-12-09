@@ -21,6 +21,7 @@ mod dock_pins;
 mod dock_bounce;
 mod dock_drop;
 mod dock_extras;
+mod dock_fan;
 mod dock_popover;
 mod flyout;
 pub(crate) use groveshell_ui_kit::{canvas, gpu};

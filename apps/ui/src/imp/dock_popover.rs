@@ -118,7 +118,6 @@ pub(crate) struct PickerItem {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StackKind {
     Explorer,
-    Downloads,
 }
 
 /// One folder or file in a stack.

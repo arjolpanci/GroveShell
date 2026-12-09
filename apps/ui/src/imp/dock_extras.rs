@@ -11,8 +11,8 @@ use groveshell_config::DockConfig;
 use super::app_icons::AppIcon;
 use super::dock_popover::StackItem;
 
-/// Newest downloads the stack shows.
-const DOWNLOADS_SHOWN: usize = 20;
+/// Newest downloads the fan shows.
+const DOWNLOADS_SHOWN: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Extra {
@@ -91,8 +91,8 @@ pub(crate) fn empty_recycle_bin(owner: windows::Win32::Foundation::HWND) {
     }
 }
 
-/// The Downloads stack: the newest files and folders there, then a way
-/// to the folder itself.
+/// The Downloads fan, nearest the icon first: the newest files and
+/// folders there, then, at the top, the folder itself.
 pub(crate) fn downloads_items() -> Vec<StackItem> {
     let Some(dir) = downloads_dir() else { return Vec::new() };
     let entries: Vec<(PathBuf, SystemTime)> = std::fs::read_dir(&dir)
@@ -114,7 +114,7 @@ pub(crate) fn downloads_items() -> Vec<StackItem> {
         })
         .collect();
     let icon = dir.to_str().and_then(super::app_icons::for_parsing_name);
-    items.push(StackItem { label: "Open Downloads folder".to_string(), path: dir, icon });
+    items.push(StackItem { label: "Open Downloads".to_string(), path: dir, icon });
     items
 }
 

@@ -1126,26 +1126,19 @@ impl DockWindow {
     fn on_extra_click(&mut self, extra: usize) {
         let Some(&kind) = self.extras.get(extra) else { return };
         let Some(rect) = self.icon_rects().get(self.apps.len() + extra).copied() else { return };
-        let anchor = super::dock_popover::PopoverAnchor::DesktopDock;
         match kind {
             super::dock_extras::Extra::Downloads => {
-                let stack = super::dock_popover::StackKind::Downloads;
-                if super::dock_popover::is_showing_stack(&anchor, stack) {
-                    super::dock_popover::close();
+                if super::dock_fan::is_open() {
+                    super::dock_fan::close();
                     return;
                 }
-                let items = super::dock_extras::downloads_items();
-                if items.is_empty() {
-                    return;
-                }
+                super::dock_popover::close();
                 let (origin, work, _) = super::dock::screen_context(self.hwnd);
-                super::dock_popover::open(
-                    anchor,
+                super::dock_fan::open(
                     super::dock::to_screen(rect, origin),
                     work,
                     self.dpi,
-                    super::dock_popover::PopoverContent::Stack { kind: stack, items },
-                    false,
+                    super::dock_extras::downloads_items(),
                 );
             }
             super::dock_extras::Extra::RecycleBin => {
@@ -1491,6 +1484,7 @@ impl DockWindow {
     /// `"overview"` mode on a live config reload.
     pub(crate) fn destroy(&mut self) {
         super::dock_popover::on_anchor_gone(&super::dock_popover::PopoverAnchor::DesktopDock);
+        super::dock_fan::on_anchor_gone();
         super::dock_drop::revoke(self.hwnd);
         let dock = self.hwnd.0 as isize;
         LAYOUTS.with(|l| l.borrow_mut().retain(|layout| layout.dock != dock));
