@@ -34,6 +34,7 @@ mod gestures;
 mod overview_layout;
 mod overview_gpu;
 mod pending_launch;
+mod quick_access;
 mod quick_settings;
 mod qs_layout;
 mod control_state;

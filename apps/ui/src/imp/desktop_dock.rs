@@ -783,6 +783,16 @@ impl DockWindow {
         let Some(i) = icon_at(&self.icon_rects(), x) else { return };
         let Some(app) = self.apps.get(i) else { return };
         let features = super::state::dock_features();
+        if features.explorer_stack && super::quick_access::is_explorer(app) {
+            if let Some(rect) = self.icon_rects().get(i).copied() {
+                let (origin, work, _) = super::dock::screen_context(self.hwnd);
+                let icon = super::dock::to_screen(rect, origin);
+                let anchor = super::dock_popover::PopoverAnchor::DesktopDock;
+                if super::dock::explorer_stack_click(anchor, icon, work, self.dpi) {
+                    return;
+                }
+            }
+        }
         // SAFETY: a plain query.
         let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
         let action = super::dock::click_action(

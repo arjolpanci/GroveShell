@@ -1047,29 +1047,73 @@ pub(crate) fn to_screen(rect: D2D_RECT_F, origin: RECT) -> RECT {
     }
 }
 
+/// The dash entry at `index` on screen: its icon's rect, the work area,
+/// and the DPI.
+fn dash_anchor(monitor: &str, index: usize) -> Option<(RECT, RECT, u32)> {
+    let (overview_hwnd, icon_rect) = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        let geo = dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
+        Some((ov.hwnd, *geo.icons.get(index)?))
+    })?;
+    let (origin, work, dpi) = screen_context(overview_hwnd);
+    Some((to_screen(icon_rect, origin), work, dpi))
+}
+
 /// Opens the window picker above the dash entry at `index`.
 pub(crate) fn open_dash_picker(monitor: &str, index: usize, by_hover: bool) {
     let found = super::state::STATE.with(|s| {
         let state = s.borrow();
-        let ov = state.as_ref()?.overviews.get(monitor)?;
-        let app = ov.dock_apps.get(index)?;
-        let geo = dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
-        Some((ov.hwnd, *geo.icons.get(index)?, app.windows.clone(), app.icon.clone()))
+        let app = state.as_ref()?.overviews.get(monitor)?.dock_apps.get(index)?;
+        Some((app.windows.clone(), app.icon.clone()))
     });
-    let Some((overview_hwnd, icon_rect, windows, icon)) = found else { return };
+    let Some((windows, icon)) = found else { return };
     let items = picker_items(&windows, icon);
+    let Some((icon_rect, work, dpi)) = dash_anchor(monitor, index) else { return };
     if items.len() < 2 {
         return;
     }
-    let (origin, work, dpi) = screen_context(overview_hwnd);
     super::dock_popover::open(
         super::dock_popover::PopoverAnchor::Dash { monitor: monitor.to_string() },
-        to_screen(icon_rect, origin),
+        icon_rect,
         work,
         dpi,
         super::dock_popover::PopoverContent::Windows(items),
         by_hover,
     );
+}
+
+/// Opens File Explorer's folder stack above `icon` (screen coordinates).
+pub(crate) fn open_explorer_stack(anchor: super::dock_popover::PopoverAnchor, icon: RECT, work: RECT, dpi: u32) {
+    let items = super::quick_access::pinned_folders();
+    if items.is_empty() {
+        return;
+    }
+    super::dock_popover::open(
+        anchor,
+        icon,
+        work,
+        dpi,
+        super::dock_popover::PopoverContent::Stack { kind: super::dock_popover::StackKind::Explorer, items },
+        false,
+    );
+}
+
+/// A click on a dock icon that is File Explorer, with its stack switched
+/// on: a click on the icon of an open stack closes it, a single click
+/// opens it, and `false` means a double click, which the caller handles
+/// as an ordinary click on Explorer.
+pub(crate) fn explorer_stack_click(
+    anchor: super::dock_popover::PopoverAnchor,
+    icon: RECT,
+    work: RECT,
+    dpi: u32,
+) -> bool {
+    if super::dock_popover::is_showing_stack(&anchor, super::dock_popover::StackKind::Explorer) {
+        super::dock_popover::close();
+        return true;
+    }
+    super::quick_access::gate_click(Box::new(move || open_explorer_stack(anchor, icon, work, dpi)))
 }
 
 /// The window a scroll of `delta` over an app's icon moves to: the next
@@ -1173,6 +1217,22 @@ pub(crate) fn on_dash_hover(monitor: &str, x: i32, y: i32) {
 /// shortcut. No-op if the index is stale (dock rebuilt or overview
 /// closed between hover and click) or the entry somehow has neither.
 pub(crate) fn activate_dock_app(monitor: &str, index: usize) {
+    let explorer = super::state::dock_features().explorer_stack
+        && super::state::STATE.with(|s| {
+            s.borrow()
+                .as_ref()
+                .and_then(|st| st.overviews.get(monitor))
+                .and_then(|ov| ov.dock_apps.get(index))
+                .is_some_and(super::quick_access::is_explorer)
+        });
+    if explorer {
+        if let Some((icon, work, dpi)) = dash_anchor(monitor, index) {
+            let anchor = super::dock_popover::PopoverAnchor::Dash { monitor: monitor.to_string() };
+            if explorer_stack_click(anchor, icon, work, dpi) {
+                return;
+            }
+        }
+    }
     if wants_picker(dash_window_count(monitor, index), super::state::dock_features().window_picker) {
         open_dash_picker(monitor, index, false);
         return;

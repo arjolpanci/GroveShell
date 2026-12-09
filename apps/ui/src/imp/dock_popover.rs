@@ -62,6 +62,8 @@ const REFRESH_TIMER: usize = 3;
 const REFRESH_MS: u32 = 400;
 /// Runs a hover's pending open once the pointer has rested on the icon.
 const INTENT_TIMER: usize = 4;
+/// Runs work put off with [`run_after`].
+const DEFER_TIMER: usize = 5;
 /// How long the pointer rests on an icon before its picker opens.
 pub(crate) const HOVER_OPEN_MS: u32 = 450;
 const HOVER_POLL_MS: u32 = 100;
@@ -287,6 +289,36 @@ thread_local! {
     /// The icon the last hover-run open was for, so resting on it again
     /// while its panel is up does not open it a second time.
     static HOVER_OPENED: RefCell<Option<HoverKey>> = const { RefCell::new(None) };
+    /// Work put off with [`run_after`].
+    static DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Runs `run` after `delay` on the UI thread, replacing anything already
+/// waiting: how a dock click waits out the double-click time.
+pub(crate) fn run_after(delay: Duration, run: Box<dyn FnOnce()>) {
+    DEFERRED.with(|d| *d.borrow_mut() = Some(run));
+    if let Some((hwnd, _)) = window() {
+        // SAFETY: this module's own window.
+        unsafe {
+            SetTimer(hwnd, DEFER_TIMER, delay.as_millis() as u32, None);
+        }
+    }
+}
+
+/// Drops the work [`run_after`] was holding.
+pub(crate) fn cancel_deferred() {
+    DEFERRED.with(|d| *d.borrow_mut() = None);
+}
+
+/// Whether the panel is showing a `kind` stack from `anchor`'s dock.
+pub(crate) fn is_showing_stack(anchor: &PopoverAnchor, kind: StackKind) -> bool {
+    POPOVER.with(|p| {
+        p.borrow().as_ref().is_some_and(|p| {
+            p.shown
+                && p.anchor.as_ref() == Some(anchor)
+                && matches!(&p.content, PopoverContent::Stack { kind: k, .. } if *k == kind)
+        })
+    })
 }
 
 /// The pointer has come to rest on icon `index` of `anchor`'s dock:
@@ -882,11 +914,18 @@ fn on_click(x: i32, y: i32) {
             }
         }
         Some(Action::Open(path)) => {
+            let dash = POPOVER.with(|p| match p.borrow().as_ref().and_then(|p| p.anchor.clone()) {
+                Some(PopoverAnchor::Dash { monitor }) => Some(monitor),
+                _ => None,
+            });
             close();
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             // SAFETY: `wide` is nul-terminated and outlives the call.
             unsafe {
                 let _ = ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+            if let Some(monitor) = dash {
+                super::overview::close_overview_for_launch(&monitor);
             }
         }
         None => {}
@@ -966,6 +1005,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_POPOVER_CLOSE => {
             close();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == DEFER_TIMER => {
+            let _ = KillTimer(hwnd, DEFER_TIMER);
+            if let Some(run) = DEFERRED.with(|d| d.borrow_mut().take()) {
+                run();
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == INTENT_TIMER => {
