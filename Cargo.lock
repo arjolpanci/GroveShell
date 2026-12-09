@@ -528,6 +528,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

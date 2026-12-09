@@ -21,6 +21,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 windows = "0.58"
+# Named directly only for `#[implement]`, whose expansion refers to it.
+windows-core = "0.58"
 windows-service = "0.7"
 
 groveshell-common = { path = "crates/common" }

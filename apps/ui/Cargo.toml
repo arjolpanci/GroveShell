@@ -22,7 +22,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+windows-core = { workspace = true }
 windows = { workspace = true, features = [
+  "implement",
   "Devices_Radios",
   "Foundation_Collections",
   "Foundation_Numerics",
@@ -56,6 +58,7 @@ windows = { workspace = true, features = [
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_Ole",
   "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_Shutdown",

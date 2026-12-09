@@ -293,6 +293,41 @@ fn on_screen_windows(monitor: RECT) -> Vec<(RECT, bool)> {
     found.windows
 }
 
+/// What a file drag at screen `(x, y)` is over on the desktop dock
+/// `dock`. The icon under it magnifies as if hovered.
+pub(crate) fn drop_slot_at(dock: HWND, x: i32, y: i32) -> super::dock_drop::DropSlot {
+    use super::dock_drop::DropSlot;
+    let mut pt = POINT { x, y };
+    // SAFETY: a plain conversion into a live local.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(dock, &mut pt) };
+    super::state::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let Some(d) = state.as_mut().and_then(|st| st.docks.iter_mut().find(|d| d.hwnd == dock)) else {
+            return DropSlot::Nothing;
+        };
+        d.cursor_x = Some(pt.x);
+        d.wave_x = Some(pt.x);
+        let Some(i) = icon_at(&d.icon_rects(), pt.x) else { return DropSlot::Nothing };
+        if let Some(app) = d.apps.get(i) {
+            return DropSlot::App { index: i, launch: app.launch_path.clone(), windows: app.windows.clone() };
+        }
+        match d.extras.get(i - d.apps.len()) {
+            Some(super::dock_extras::Extra::RecycleBin) => DropSlot::RecycleBin,
+            _ => DropSlot::Nothing,
+        }
+    })
+}
+
+/// A file drag has left the desktop dock `dock`, or dropped: its icons
+/// settle back.
+pub(crate) fn end_drop_hover(dock: HWND) {
+    super::state::STATE.with(|s| {
+        if let Some(d) = s.borrow_mut().as_mut().and_then(|st| st.docks.iter_mut().find(|d| d.hwnd == dock)) {
+            d.cursor_x = None;
+        }
+    });
+}
+
 /// Autohide reveal phases. `Shown`/`Hidden` are the resting states;
 /// `Revealing`/`Hiding` are the sliding transitions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -626,6 +661,7 @@ impl DockWindow {
         }
         dock.reposition(true);
         dock.repaint();
+        super::dock_drop::register(hwnd);
 
         // SAFETY: `hwnd` was just created; `SW_SHOWNA` shows without
         // activating (matching `WS_EX_NOACTIVATE`).
@@ -1347,6 +1383,7 @@ impl DockWindow {
     /// `"overview"` mode on a live config reload.
     pub(crate) fn destroy(&mut self) {
         super::dock_popover::on_anchor_gone(&super::dock_popover::PopoverAnchor::DesktopDock);
+        super::dock_drop::revoke(self.hwnd);
         // Release the reserved strip first — a lingering AppBar reservation
         // strands the desktop even after the window is gone.
         self.remove_appbar();
