@@ -45,6 +45,13 @@ pub fn clear(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// Whether the setting has to be written to become `wanted`. Writing it
+/// broadcasts a settings change to every window, so it is skipped when
+/// it already is; an unreadable setting is written to be sure.
+pub fn needs_change(current: Option<bool>, wanted: bool) -> bool {
+    current != Some(wanted)
+}
+
 /// Whether a record is on disk: the shell has the animation off, or had
 /// it off and never put it back.
 pub fn is_recorded() -> bool {
@@ -95,7 +102,8 @@ mod system {
                 return false;
             }
         }
-        set(false)
+        // Run on every config reload: only touch the setting if needed.
+        !super::needs_change(current(), false) || set(false)
     }
 
     /// Puts the setting back as recorded and forgets the record. `None`
@@ -136,5 +144,12 @@ mod tests {
         assert_eq!(read(&path), None);
         std::fs::write(&path, "maybe").unwrap();
         assert_eq!(read(&path), None);
+    }
+
+    #[test]
+    fn the_setting_is_only_written_when_it_differs() {
+        assert!(!needs_change(Some(false), false), "already off: no system-wide broadcast");
+        assert!(needs_change(Some(true), false));
+        assert!(needs_change(None, false), "unknown: write it to be sure");
     }
 }
