@@ -777,20 +777,33 @@ impl DockWindow {
         wave_icon_rects(&self.geo, self.wave_x, self.wave)
     }
 
-    /// A click at window-local `x` on the icon under it: the window
-    /// picker for an app with several windows (or the next of them, with
-    /// the picker off), else its window, else a launch.
+    /// A click at window-local `x` on the icon under it: see
+    /// `dock::click_action`.
     pub(crate) fn on_click(&mut self, x: i32) {
         let Some(i) = icon_at(&self.icon_rects(), x) else { return };
         let Some(app) = self.apps.get(i) else { return };
-        if super::dock::wants_picker(app.windows.len(), super::state::dock_features().window_picker) {
-            self.open_picker(i, false);
-        } else if app.windows.len() >= 2 {
-            if let Some(hwnd) = super::dock::last_focused_cycle(&app.windows) {
-                super::dock::focus_window_from_dock(hwnd, None);
+        let features = super::state::dock_features();
+        // SAFETY: a plain query.
+        let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+        let action = super::dock::click_action(
+            &app.windows,
+            Some(foreground),
+            super::dock::last_focused(&app.windows),
+            features.window_picker,
+            features.click_minimizes_focused,
+        );
+        match action {
+            super::dock::ClickAction::Picker => self.open_picker(i, false),
+            super::dock::ClickAction::Focus(hwnd) | super::dock::ClickAction::Cycle(hwnd) => {
+                super::dock::focus_window_from_dock(hwnd, None)
             }
-        } else {
-            focus_or_launch(app);
+            super::dock::ClickAction::Minimize(hwnd) => {
+                // SAFETY: minimizing a live top-level window.
+                unsafe {
+                    let _ = ShowWindow(HWND(hwnd as *mut c_void), windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
+                }
+            }
+            super::dock::ClickAction::Launch => focus_or_launch(app),
         }
     }
 

@@ -841,16 +841,46 @@ pub(crate) fn remember_focus(hwnd: isize) {
     });
 }
 
-/// The window a click on an app with `windows` cycles to, recorded as
-/// the new last-focused one.
-pub(crate) fn last_focused_cycle(windows: &[isize]) -> Option<isize> {
+/// The window `windows`' app last had focused through the dock.
+pub(crate) fn last_focused(windows: &[isize]) -> Option<isize> {
     let key = windows.first().map(|&h| focus_key(h)).unwrap_or_default();
-    let last = LAST_FOCUSED.with(|m| m.borrow().get(&key).copied());
-    let next = next_window(windows, last)?;
-    LAST_FOCUSED.with(|m| {
-        m.borrow_mut().insert(key, next);
-    });
-    Some(next)
+    LAST_FOCUSED.with(|m| m.borrow().get(&key).copied())
+}
+
+/// What a click on a desktop dock icon does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClickAction {
+    Focus(isize),
+    Minimize(isize),
+    Picker,
+    Cycle(isize),
+    Launch,
+}
+
+/// Decides a click on an app with `windows`, given the foreground window,
+/// the app's last-focused one, and the picker and click-to-minimize
+/// switches. Clicking the app already in front minimizes it when it has
+/// one window, or when the picker is off; with several windows and the
+/// picker on, the picker opens instead.
+pub(crate) fn click_action(
+    windows: &[isize],
+    foreground: Option<isize>,
+    last: Option<isize>,
+    picker: bool,
+    minimize_focused: bool,
+) -> ClickAction {
+    let Some(&first) = windows.first() else { return ClickAction::Launch };
+    let focused = foreground.filter(|f| windows.contains(f));
+    if windows.len() >= 2 && picker {
+        return ClickAction::Picker;
+    }
+    if let (Some(f), true) = (focused, minimize_focused) {
+        return ClickAction::Minimize(f);
+    }
+    if windows.len() == 1 {
+        return ClickAction::Focus(first);
+    }
+    ClickAction::Cycle(next_window(windows, last).unwrap_or(first))
 }
 
 /// Focuses a window chosen from a dock. From the dash (`dash_monitor`
@@ -1606,5 +1636,41 @@ mod tests {
         assert_eq!(wheel_steps(&mut acc, 60), 1);
         assert_eq!(wheel_steps(&mut acc, -240), -2);
         assert_eq!(acc, 0);
+    }
+
+    #[test]
+    fn click_on_focused_single_window_minimizes() {
+        assert_eq!(click_action(&[5], Some(5), None, true, true), ClickAction::Minimize(5));
+    }
+
+    #[test]
+    fn click_on_focused_with_switch_off_just_focuses() {
+        assert_eq!(click_action(&[5], Some(5), None, true, false), ClickAction::Focus(5));
+    }
+
+    #[test]
+    fn click_on_focused_multi_window_opens_picker() {
+        assert_eq!(click_action(&[5, 6], Some(6), None, true, true), ClickAction::Picker);
+    }
+
+    #[test]
+    fn click_on_focused_multi_window_without_picker_minimizes() {
+        assert_eq!(click_action(&[5, 6], Some(6), None, false, true), ClickAction::Minimize(6));
+    }
+
+    #[test]
+    fn click_with_no_windows_launches() {
+        assert_eq!(click_action(&[], Some(1), None, true, true), ClickAction::Launch);
+    }
+
+    #[test]
+    fn click_unfocused_single_focuses() {
+        assert_eq!(click_action(&[5], Some(9), None, true, true), ClickAction::Focus(5));
+    }
+
+    #[test]
+    fn click_multi_without_picker_cycles() {
+        assert_eq!(click_action(&[5, 6, 7], Some(9), Some(6), false, true), ClickAction::Cycle(7));
+        assert_eq!(click_action(&[5, 6], Some(6), Some(6), false, false), ClickAction::Cycle(5));
     }
 }
