@@ -21,6 +21,8 @@ pub struct Config {
     pub compatibility: CompatibilityConfig,
     #[serde(default)]
     pub window_rules: Vec<WindowRule>,
+    #[serde(default)]
+    pub dock: DockConfig,
 }
 
 impl Default for Config {
@@ -34,6 +36,7 @@ impl Default for Config {
             privacy: PrivacyConfig::default(),
             compatibility: CompatibilityConfig::default(),
             window_rules: Vec::new(),
+            dock: DockConfig::default(),
         }
     }
 }
@@ -123,6 +126,62 @@ impl Default for AppearanceConfig {
             overview_blur: false,
             reduced_motion: false,
             high_contrast: false,
+        }
+    }
+}
+
+/// The dock's optional behaviours. Every one is on by default; Settings
+/// shows the ones that only make sense with a dock on the desktop
+/// (`appearance.dock_mode` `"always"` or `"autohide"`) only in those modes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    /// Clicking an app with several windows shows a preview of each.
+    pub window_picker: bool,
+    /// Resting the pointer on such an app shows the previews too.
+    pub picker_on_hover: bool,
+    /// A click on File Explorer fans out the Quick Access folders; a
+    /// double click opens Explorer.
+    pub explorer_stack: bool,
+    pub scroll_cycles_windows: bool,
+    pub middle_click_new_window: bool,
+    /// Clicking the app in front minimizes it (desktop dock).
+    pub click_minimizes_focused: bool,
+    /// Super+1 to Super+9 open or switch to the dock's apps.
+    pub number_hotkeys: bool,
+    pub magnification: bool,
+    /// Peak scale of the icon under the pointer, 1.0 to 2.0.
+    pub magnification_amount: f32,
+    pub file_drop: bool,
+    /// `"genie"`, `"scale"` or `"off"` (desktop dock).
+    pub minimize_effect: String,
+    pub launch_bounce: bool,
+    pub attention_bounce: bool,
+    /// In autohide, stay up unless a window covers the dock.
+    pub intellihide: bool,
+    pub show_downloads: bool,
+    pub show_recycle_bin: bool,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            window_picker: true,
+            picker_on_hover: true,
+            explorer_stack: true,
+            scroll_cycles_windows: true,
+            middle_click_new_window: true,
+            click_minimizes_focused: true,
+            number_hotkeys: true,
+            magnification: true,
+            magnification_amount: 1.65,
+            file_drop: true,
+            minimize_effect: "genie".to_string(),
+            launch_bounce: true,
+            attention_bounce: true,
+            intellihide: true,
+            show_downloads: true,
+            show_recycle_bin: true,
         }
     }
 }
@@ -248,6 +307,17 @@ impl Config {
                 "appearance.dock_alignment: unknown value '{}'",
                 self.appearance.dock_alignment
             )));
+        }
+        if !matches!(self.dock.minimize_effect.as_str(), "genie" | "scale" | "off") {
+            return Err(Error::InvalidConfig(format!(
+                "dock.minimize_effect: unknown value '{}'",
+                self.dock.minimize_effect
+            )));
+        }
+        if !(1.0..=2.0).contains(&self.dock.magnification_amount) {
+            return Err(Error::InvalidConfig(
+                "dock.magnification_amount must be between 1.0 and 2.0".to_string(),
+            ));
         }
         if !matches!(self.input.overview_modifier.as_str(), "Super" | "Alt" | "CtrlAlt") {
             return Err(Error::InvalidConfig(format!(

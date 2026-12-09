@@ -144,6 +144,7 @@ pub fn main() -> Result<()> {
     tracing::info!(?config, "configuration loaded");
     state::set_animation_config(config.appearance.animation_scale, config.appearance.reduced_motion);
     state::set_dock_config(config.appearance.dock_icon_size as i32, &config.appearance.dock_alignment);
+    state::set_dock_features(&config.dock);
     state::set_bar_height_config(config.appearance.top_bar_height as i32);
     state::set_compat_a11y_config(config.appearance.high_contrast, &config.compatibility.ignore);
     state::set_overview_appearance(config.appearance.overview_blur, &config.appearance.dock_mode);
@@ -1471,6 +1472,7 @@ unsafe extern "system" fn wndproc(
                     new_config.appearance.reduced_motion,
                 );
                 state::set_dock_config(new_config.appearance.dock_icon_size as i32, &new_config.appearance.dock_alignment);
+                state::set_dock_features(&new_config.dock);
                 state::set_bar_height_config(new_config.appearance.top_bar_height as i32);
                 state::set_compat_a11y_config(new_config.appearance.high_contrast, &new_config.compatibility.ignore);
                 state::set_overview_appearance(new_config.appearance.overview_blur, &new_config.appearance.dock_mode);

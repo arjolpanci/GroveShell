@@ -162,6 +162,11 @@ thread_local! {
     static OVERVIEW_BLUR: Cell<bool> = const { Cell::new(false) };
     static DOCK_MODE: RefCell<String> = RefCell::new(String::new());
 
+    /// The `[dock]` feature switches, mirrored for the same reason: the
+    /// dock's input and paint paths read them from inside `STATE` borrows.
+    static DOCK_FEATURES: RefCell<groveshell_config::DockConfig> =
+        RefCell::new(groveshell_config::DockConfig::default());
+
     /// Same idea again for `AppState.config.appearance.top_bar_height`:
     /// `overview::card_layout` (which needs the bar's real current height
     /// to know where the card grid starts) is called from the same
@@ -240,6 +245,19 @@ pub(crate) fn set_dock_config(icon_size: i32, alignment: &str) {
 pub(crate) fn dock_config() -> (i32, String) {
     let alignment = DOCK_ALIGNMENT.with(|c| c.borrow().clone());
     (DOCK_ICON_SIZE.with(|c| c.get()), if alignment.is_empty() { "center".to_string() } else { alignment })
+}
+
+/// Updates the re-entrancy-safe mirror of the `[dock]` feature switches.
+/// Call this every time `AppState.config` is set or replaced.
+pub(crate) fn set_dock_features(features: &groveshell_config::DockConfig) {
+    DOCK_FEATURES.with(|c| *c.borrow_mut() = features.clone());
+}
+
+/// Reads the re-entrancy-safe mirror of the `[dock]` feature switches.
+/// Safe to call from inside an active `STATE.with` borrow.
+#[allow(dead_code)]
+pub(crate) fn dock_features() -> groveshell_config::DockConfig {
+    DOCK_FEATURES.with(|c| c.borrow().clone())
 }
 
 /// Updates the re-entrancy-safe mirror of the overview-appearance config

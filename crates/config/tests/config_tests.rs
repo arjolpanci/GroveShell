@@ -1,5 +1,5 @@
 use std::io::Write;
-use groveshell_config::{load, load_or_default, save, Config, IgnoreRule};
+use groveshell_config::{load, load_or_default, save, Config, DockConfig, IgnoreRule};
 
 const EXAMPLE_TOML: &str = r#"
 schema_version = 1
@@ -283,5 +283,38 @@ fn load_accepts_every_valid_dock_alignment_and_overview_modifier() {
         let toml = format!("schema_version = 1\n[input]\noverview_modifier = \"{modifier}\"\n");
         let file = write_temp_toml(&toml);
         assert!(load(file.path()).is_ok(), "{modifier} should be accepted");
+    }
+}
+
+#[test]
+fn dock_defaults_turn_every_feature_on() {
+    let d = Config::default().dock;
+    assert!(d.window_picker && d.picker_on_hover && d.explorer_stack && d.scroll_cycles_windows);
+    assert!(d.middle_click_new_window && d.click_minimizes_focused && d.number_hotkeys && d.magnification);
+    assert!(d.file_drop && d.launch_bounce && d.attention_bounce && d.intellihide);
+    assert!(d.show_downloads && d.show_recycle_bin);
+    assert_eq!(d.magnification_amount, 1.65);
+    assert_eq!(d.minimize_effect, "genie");
+}
+
+#[test]
+fn old_config_without_dock_table_loads_with_defaults() {
+    let config: Config = toml::from_str("schema_version = 1\n\n[appearance]\ndock_mode = \"always\"\n").unwrap();
+    assert_eq!(config.dock, DockConfig::default());
+}
+
+#[test]
+fn unknown_minimize_effect_is_rejected() {
+    let mut config = Config::default();
+    config.dock.minimize_effect = "swirl".to_string();
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn magnification_amount_out_of_range_is_rejected() {
+    let mut config = Config::default();
+    for (amount, ok) in [(0.9, false), (2.1, false), (1.0, true), (2.0, true)] {
+        config.dock.magnification_amount = amount;
+        assert_eq!(config.validate().is_ok(), ok, "amount {amount}");
     }
 }
