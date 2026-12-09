@@ -351,7 +351,12 @@ mod imp {
     /// start the shell again just to stop it properly.
     fn restore_taskbar() -> Result<()> {
         // The same unclean exit that strands the taskbar leaves Windows'
-        // three- and four-finger swipes switched off.
+        // minimize animation and its three- and four-finger swipes
+        // switched off.
+        match groveshell_common::min_animate::restore() {
+            Some(on) => println!("Minimize animation restored ({}).", if on { "on" } else { "off, as you had it" }),
+            None => println!("Minimize animation: nothing to restore."),
+        }
         match groveshell_common::touchpad_gestures::restore() {
             Some(settings) => println!("Touchpad gestures restored: {settings:?}."),
             None => println!("Touchpad gestures: nothing to restore."),

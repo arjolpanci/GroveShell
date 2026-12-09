@@ -136,6 +136,9 @@ pub fn quit() {
     if let Some(state) = groveshell_common::taskbar_state::restore() {
         tracing::warn!(state, ui_was_killed, "quit: taskbar restored from its record");
     }
+    if let Some(on) = groveshell_common::min_animate::restore() {
+        tracing::warn!(on, "quit: minimize animation restored from its record");
+    }
     if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
         tracing::warn!(?settings, "quit: touchpad gestures restored from their record");
     }
