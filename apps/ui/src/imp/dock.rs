@@ -669,7 +669,38 @@ fn taskbar_pinned_shortcuts() -> Vec<PathBuf> {
 /// registry blob) first, each annotated with any currently-tracked
 /// windows that resolve to the same target executable, followed by one
 /// entry per remaining running app that has no pinned shortcut at all.
+/// `current` (in whatever order it comes, such as window stacking order)
+/// rearranged to keep the order things first appeared in: those already
+/// in `previous` stay in that order, newcomers follow in `current`'s
+/// order, and what is no longer in `current` is dropped.
+pub(crate) fn stable_order<T: PartialEq + Clone>(previous: &[T], current: &[T]) -> Vec<T> {
+    let mut order: Vec<T> = previous.iter().filter(|p| current.contains(p)).cloned().collect();
+    for c in current {
+        if !order.contains(c) {
+            order.push(c.clone());
+        }
+    }
+    order
+}
+
+thread_local! {
+    /// The order running apps (by group key) and windows first appeared
+    /// in. Window stacking order changes with every click, and a dock
+    /// following it would shuffle under the pointer.
+    static APP_ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WINDOW_ORDER: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn build_dock_apps(live: &[groveshell_window_model::WindowRecord]) -> Vec<DockApp> {
+    // Windows in the order they first appeared, not stacking order.
+    let hwnds: Vec<isize> = live.iter().map(|w| w.hwnd).collect();
+    let window_order = WINDOW_ORDER.with(|o| {
+        let order = stable_order(&o.borrow(), &hwnds);
+        *o.borrow_mut() = order.clone();
+        order
+    });
+    let mut live: Vec<&groveshell_window_model::WindowRecord> = live.iter().collect();
+    live.sort_by_key(|w| window_order.iter().position(|&h| h == w.hwnd));
     let mut apps = Vec::new();
     let mut claimed = vec![false; live.len()];
 
@@ -716,21 +747,32 @@ pub(crate) fn build_dock_apps(live: &[groveshell_window_model::WindowRecord]) ->
         .iter()
         .map(|w| super::app_identity::group_key(&w.class, w.exe_name.as_deref(), w.hwnd))
         .collect();
-    let mut seen_keys: Vec<&str> = Vec::new();
-    for (i, window) in live.iter().enumerate() {
+    // Running apps in the order they first appeared.
+    let running: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !claimed[*i])
+        .filter_map(|(_, k)| k.clone())
+        .fold(Vec::new(), |mut acc, k| {
+            if !acc.contains(&k) {
+                acc.push(k);
+            }
+            acc
+        });
+    let app_order = APP_ORDER.with(|o| {
+        let order = stable_order(&o.borrow(), &running);
+        *o.borrow_mut() = order.clone();
+        order
+    });
+    for key in &app_order {
         if apps.len() >= DOCK_MAX_APPS {
             break;
         }
-        if claimed[i] {
-            continue;
-        }
-        let Some(key) = keys[i].as_deref() else {
+        let key = key.as_str();
+        let Some(i) = (0..live.len()).find(|&i| !claimed[i] && keys[i].as_deref() == Some(key)) else {
             continue;
         };
-        if seen_keys.contains(&key) {
-            continue;
-        }
-        seen_keys.push(key);
+        let window = live[i];
         let windows: Vec<isize> = live
             .iter()
             .enumerate()
@@ -1926,5 +1968,16 @@ mod tests {
         for class in ["Progman", "WorkerW", "GroveShellOverview"] {
             assert!(!hotkey_blocked(true, class), "{class}");
         }
+    }
+
+    #[test]
+    fn running_apps_keep_their_place_when_focused() {
+        // Stacking order puts the app just focused first; the dock keeps
+        // the order apps first appeared in, and adds new ones at the end.
+        let order = stable_order(&["b", "a"], &["a", "c", "b"]);
+        assert_eq!(order, vec!["b", "a", "c"]);
+        // An app that has gone drops out.
+        assert_eq!(stable_order(&["b", "a"], &["a"]), vec!["a"]);
+        assert_eq!(stable_order::<&str>(&[], &["x", "y"]), vec!["x", "y"]);
     }
 }
