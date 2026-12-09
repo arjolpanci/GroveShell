@@ -211,19 +211,24 @@ mod imp {
     /// place with no UI left to undo them.
     fn desktop_is_orphaned() -> bool {
         let taken = groveshell_common::taskbar_state::is_recorded()
-            || groveshell_common::touchpad_gestures::is_recorded();
+            || groveshell_common::touchpad_gestures::is_recorded()
+            || groveshell_common::min_animate::is_recorded();
         taken && groveshell_common::processes::find("groveshell-ui.exe").is_none()
     }
 
     /// Undoes what the UI does to the user's own settings while it runs:
-    /// the taskbar's auto-hide and hidden windows, and Windows' three-
-    /// and four-finger swipes. Each is a no-op with nothing recorded.
+    /// the taskbar's auto-hide and hidden windows, Windows' minimize
+    /// animation, and its three- and four-finger swipes. Each is a no-op
+    /// with nothing recorded.
     ///
     /// Left undone, a killed shell leaves the taskbar auto-hiding until
     /// the user finds the switch in Settings and turns it off by hand.
     fn give_desktop_back() {
         if let Some(state) = groveshell_common::taskbar_state::restore() {
             tracing::info!(state, "taskbar restored");
+        }
+        if let Some(on) = groveshell_common::min_animate::restore() {
+            tracing::info!(on, "minimize animation restored");
         }
         if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
             tracing::info!(?settings, "touchpad gestures restored");

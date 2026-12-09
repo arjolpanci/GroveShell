@@ -1,0 +1,574 @@
+//! The dock's minimize effect: windows pour into their dock icon (the
+//! genie) or shrink into it (scale), and come back out of it when the
+//! dock restores them.
+//!
+//! Windows plays its own minimize animation from inside DWM, where no
+//! other process can reach it, and announces a minimize only once the
+//! window is already iconic. So the system animation is switched off
+//! while the effect is on (recorded first, see
+//! `groveshell_common::min_animate`, and put back on quit, by the
+//! watchdog after a crash, and by the recovery tool), and the shell
+//! draws its own on a click-through overlay over the monitor, from the
+//! last picture `last_seen` took of the window.
+//!
+//! Every minimize animates, whatever started it. On the dock's monitor
+//! it goes into the app's icon; on another monitor it shrinks to the
+//! bottom of that screen instead of flying across. Restores animate only
+//! when the dock starts them, since only then can the window be held
+//! back until the effect has played; a window restored from Alt+Tab or a
+//! notification simply appears.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::time::Instant;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_INTERPOLATION_MODE_LINEAR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, KillTimer, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HTTRANSPARENT,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use super::app_icons::AppIcon;
+use super::design::motion;
+use super::gpu::{self, GpuSurface};
+
+/// How long the effect takes at normal speed.
+const DURATION_MS: u32 = 400;
+/// Bands the picture is cut into for the genie.
+const STRIPS: usize = 48;
+/// Side of the square a window shrinks into away from the dock (96-DPI).
+const AWAY_SIZE: i32 = 64;
+const FRAME_TIMER: usize = 1;
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The genie at `t` (0 = the window, 1 = inside the icon), as the
+/// `strips + 1` row edges of a picture cut into `strips` horizontal
+/// bands, top to bottom: each row's y and its left and right ends.
+///
+/// The sides bend in toward the icon first, the way a cloth is drawn
+/// into a lamp; then the picture slides down into it, the bottom
+/// leading, so it pours rather than shrinks. Written for an icon below
+/// the window, which is where the dock is.
+pub(crate) fn genie_strips(from: RECT, to: RECT, t: f32, strips: usize) -> Vec<(f32, f32, f32)> {
+    let (fl, ft, fr, fb) = (from.left as f32, from.top as f32, from.right as f32, from.bottom as f32);
+    let (tl, tt, tr, tb) = (to.left as f32, to.top as f32, to.right as f32, to.bottom as f32);
+    let bend = smoothstep(0.0, 0.4, t);
+    let slide = smoothstep(0.3, 1.0, t);
+    let reach = (tb - ft).max(1.0);
+    (0..=strips)
+        .map(|i| {
+            let v = i as f32 / strips.max(1) as f32;
+            // The bottom rows travel first: a lower power of the same
+            // progress.
+            let s = slide.powf(2.0 - v);
+            let y = lerp(ft + v * (fb - ft), tt + v * (tb - tt), s);
+            // How far down the path this row is sets how tightly it is
+            // drawn in; by the end every row is the icon's width.
+            let curve = ((y - ft) / reach).clamp(0.0, 1.0);
+            let k = (bend * (curve * curve * (3.0 - 2.0 * curve))).max(s);
+            (y, lerp(fl, tl, k), lerp(fr, tr, k))
+        })
+        .collect()
+}
+
+/// `from` moved and resized toward `to` by `t`.
+pub(crate) fn scale_rect(from: RECT, to: RECT, t: f32) -> RECT {
+    let at = |a: i32, b: i32| lerp(a as f32, b as f32, t).round() as i32;
+    RECT {
+        left: at(from.left, to.left),
+        top: at(from.top, to.top),
+        right: at(from.right, to.right),
+        bottom: at(from.bottom, to.bottom),
+    }
+}
+
+/// Where a window minimizing on `monitor` goes, and whether that is its
+/// dock icon. Only a window on the dock's own monitor flies into its
+/// icon; elsewhere it shrinks to a `size` square at the bottom centre of
+/// its own screen rather than crossing to another one.
+pub(crate) fn minimize_target(on_dock_monitor: bool, icon: Option<RECT>, monitor: RECT, size: i32) -> (RECT, bool) {
+    match icon {
+        Some(icon) if on_dock_monitor => (icon, true),
+        _ => {
+            let cx = (monitor.left + monitor.right) / 2;
+            (RECT { left: cx - size / 2, top: monitor.bottom - size, right: cx + size / 2, bottom: monitor.bottom }, false)
+        }
+    }
+}
+
+/// What the effect shows.
+enum Source {
+    /// The window's last picture: its size and a GDI bitmap this module
+    /// owns, turned into a Direct2D bitmap on the first frame.
+    Picture { width: i32, height: i32, bitmap: isize, d2d: Option<ID2D1Bitmap> },
+    /// No picture was ever taken: the app's icon stands in, and only
+    /// scales.
+    Icon(Rc<AppIcon>),
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Source::Picture { bitmap, .. } = self {
+            // SAFETY: the bitmap is a copy this module owns.
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HBITMAP(
+                    *bitmap as *mut c_void,
+                ));
+            }
+        }
+    }
+}
+
+struct Run {
+    source: Source,
+    /// The window's rect and the target's, in screen coordinates.
+    window: RECT,
+    target: RECT,
+    genie: bool,
+    /// Coming out of the icon rather than going in.
+    reverse: bool,
+    started: Instant,
+    duration_ms: u32,
+    then: Option<Box<dyn FnOnce()>>,
+}
+
+impl Run {
+    fn progress(&self) -> f32 {
+        (self.started.elapsed().as_millis() as f32 / self.duration_ms.max(1) as f32).min(1.0)
+    }
+}
+
+/// The click-through window over one monitor that the effect plays on.
+struct Overlay {
+    hwnd: HWND,
+    gpu: Option<GpuSurface>,
+    monitor: RECT,
+    runs: Vec<Run>,
+}
+
+thread_local! {
+    static OVERLAYS: RefCell<Vec<Overlay>> = const { RefCell::new(Vec::new()) };
+}
+
+fn create_overlay(monitor: RECT) -> Option<Overlay> {
+    if !gpu::is_enabled() {
+        return None;
+    }
+    let (w, h) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+    // SAFETY: registers a class and creates a hidden pop-up on this
+    // thread; every pointer passed is a static or a live local.
+    unsafe {
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+        let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(overlay_proc),
+            hInstance: hinstance,
+            lpszClassName: w!("GroveShellGenie"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+            w!("GroveShellGenie"),
+            w!(""),
+            WS_POPUP,
+            monitor.left,
+            monitor.top,
+            w,
+            h,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .ok()?;
+        let gpu = gpu::create_surface(hwnd, w, h);
+        if gpu.is_none() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            return None;
+        }
+        Some(Overlay { hwnd, gpu, monitor, runs: Vec::new() })
+    }
+}
+
+/// Plays `run` on `monitor`'s overlay, or hands it back when there is no
+/// overlay to play it on.
+fn play(monitor: RECT, run: Run) -> Result<(), Run> {
+    let hwnd = OVERLAYS.with(|o| {
+        let mut overlays = o.borrow_mut();
+        if !overlays.iter().any(|ov| ov.monitor == monitor) {
+            overlays.push(create_overlay(monitor)?);
+        }
+        Some(overlays.iter().find(|ov| ov.monitor == monitor)?.hwnd)
+    });
+    let Some(hwnd) = hwnd else { return Err(run) };
+    OVERLAYS.with(|o| {
+        if let Some(overlay) = o.borrow_mut().iter_mut().find(|ov| ov.hwnd == hwnd) {
+            overlay.runs.push(run);
+        }
+    });
+    // SAFETY: this module's own window, shown without activating.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            monitor.left,
+            monitor.top,
+            monitor.right - monitor.left,
+            monitor.bottom - monitor.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetTimer(hwnd, FRAME_TIMER, motion::FRAME_INTERVAL_MS, None);
+    }
+    frame(hwnd);
+    Ok(())
+}
+
+fn d2d(r: RECT, origin: RECT) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: (r.left - origin.left) as f32,
+        top: (r.top - origin.top) as f32,
+        right: (r.right - origin.left) as f32,
+        bottom: (r.bottom - origin.top) as f32,
+    }
+}
+
+/// One frame on overlay `hwnd`: draws every run where it is now, and
+/// finishes the runs that are done.
+fn frame(hwnd: HWND) {
+    let finished: Vec<Run> = OVERLAYS.with(|o| {
+        let mut overlays = o.borrow_mut();
+        let Some(overlay) = overlays.iter_mut().find(|ov| ov.hwnd == hwnd) else { return Vec::new() };
+        let origin = overlay.monitor;
+        if let Some(surface) = overlay.gpu.as_ref() {
+            let runs = &mut overlay.runs;
+            gpu::redraw(surface, |ctx| {
+                gpu::clear_transparent(ctx);
+                for run in runs.iter_mut() {
+                    let p = run.progress();
+                    let t = motion::ease_in_out_cubic(if run.reverse { 1.0 - p } else { p });
+                    match &mut run.source {
+                        Source::Icon(icon) => {
+                            icon.draw(ctx, d2d(scale_rect(run.window, run.target, t), origin));
+                        }
+                        Source::Picture { width, height, bitmap, d2d: made } => {
+                            if made.is_none() {
+                                *made = gpu::bitmap_from_hbitmap(
+                                    ctx,
+                                    windows::Win32::Graphics::Gdi::HBITMAP(*bitmap as *mut c_void),
+                                );
+                            }
+                            let Some(picture) = made.as_ref() else { continue };
+                            let (pw, ph) = (*width as f32, *height as f32);
+                            if run.genie {
+                                let rows = genie_strips(run.window, run.target, t, STRIPS);
+                                for (i, pair) in rows.windows(2).enumerate() {
+                                    let (top, bottom) = (pair[0], pair[1]);
+                                    let dest = D2D_RECT_F {
+                                        left: (top.1 + bottom.1) / 2.0 - origin.left as f32,
+                                        top: top.0 - origin.top as f32,
+                                        right: (top.2 + bottom.2) / 2.0 - origin.left as f32,
+                                        // A hair of overlap keeps seams from showing.
+                                        bottom: bottom.0 - origin.top as f32 + 0.5,
+                                    };
+                                    let band = ph / STRIPS as f32;
+                                    let src = D2D_RECT_F { left: 0.0, top: i as f32 * band, right: pw, bottom: (i + 1) as f32 * band };
+                                    // SAFETY: drawing between BeginDraw/EndDraw with
+                                    // a bitmap made on this context.
+                                    unsafe {
+                                        ctx.DrawBitmap(picture, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                                    }
+                                }
+                            } else {
+                                let dest = d2d(scale_rect(run.window, run.target, t), origin);
+                                // SAFETY: as above.
+                                unsafe {
+                                    ctx.DrawBitmap(picture, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let (done, going): (Vec<Run>, Vec<Run>) =
+            std::mem::take(&mut overlay.runs).into_iter().partition(|r| r.progress() >= 1.0);
+        overlay.runs = going;
+        if overlay.runs.is_empty() {
+            // SAFETY: this module's own window.
+            unsafe {
+                let _ = KillTimer(hwnd, FRAME_TIMER);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        done
+    });
+    // Outside the borrow: restoring a window re-enters window procedures.
+    for mut run in finished {
+        if let Some(then) = run.then.take() {
+            then();
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_TIMER if wparam.0 == FRAME_TIMER => {
+            frame(hwnd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Whether the dock's own effect is wanted now: a dock on the desktop,
+/// and an effect chosen.
+pub(crate) fn effect_wanted() -> bool {
+    matches!(super::state::dock_mode().as_str(), "always" | "autohide")
+        && super::state::dock_features().minimize_effect != "off"
+}
+
+/// Turns Windows' own minimize animation off while the dock's effect is
+/// wanted, and back to the user's setting when it is not. Run at start
+/// and on every config reload; a record left by a crashed session is put
+/// back here too when the effect is no longer wanted.
+pub(crate) fn sync_system_animation() {
+    if effect_wanted() {
+        if !groveshell_common::min_animate::suppress() {
+            tracing::warn!("could not turn off Windows' minimize animation; both will play");
+        }
+    } else if groveshell_common::min_animate::is_recorded() {
+        groveshell_common::min_animate::restore();
+    }
+}
+
+/// Puts Windows' minimize animation back as the user had it. Run on quit.
+pub(crate) fn give_back_system_animation() {
+    groveshell_common::min_animate::restore();
+}
+
+/// The rect a window minimized from `hwnd` had when it was last shown,
+/// in screen coordinates.
+fn normal_rect(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED};
+    let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // SAFETY: plain queries into live locals.
+    unsafe {
+        GetWindowPlacement(hwnd, &mut placement).ok()?;
+        // The placement is in work-area coordinates of its monitor.
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let monitor = MonitorFromRect(&placement.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        if placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
+            return Some(info.rcWork);
+        }
+        let dx = info.rcWork.left - info.rcMonitor.left;
+        let dy = info.rcWork.top - info.rcMonitor.top;
+        let r = placement.rcNormalPosition;
+        Some(RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy })
+    }
+}
+
+fn monitor_of(rect: RECT) -> RECT {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries into live locals.
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut info);
+    }
+    info.rcMonitor
+}
+
+fn source_for(hwnd: isize, icon: Option<Rc<AppIcon>>) -> Option<Source> {
+    match super::last_seen::copy_of(hwnd) {
+        Some((width, height, bitmap)) => Some(Source::Picture { width, height, bitmap, d2d: None }),
+        None => icon.map(Source::Icon),
+    }
+}
+
+fn duration() -> u32 {
+    motion::effective_ms(DURATION_MS)
+}
+
+/// A window has begun minimizing: plays it into its dock icon (or down
+/// to the bottom of its screen, off the dock's monitor).
+pub(crate) fn on_minimize_start(hwnd: isize) {
+    if !effect_wanted() || duration() == 0 {
+        return;
+    }
+    let handle = HWND(hwnd as *mut c_void);
+    let Some(window) = normal_rect(handle) else { return };
+    let monitor = monitor_of(window);
+    let dock = super::desktop_dock::icon_for_window(hwnd);
+    let on_dock_monitor = dock.as_ref().is_some_and(|d| d.monitor == monitor);
+    let dpi = super::dock::screen_context(handle).2;
+    let size = super::state::scaled(AWAY_SIZE, dpi);
+    let (target, toward_icon) = minimize_target(on_dock_monitor, dock.as_ref().map(|d| d.rect), monitor, size);
+    let icon = dock.and_then(|d| d.icon);
+    let Some(source) = source_for(hwnd, icon) else { return };
+    let genie = toward_icon
+        && matches!(source, Source::Picture { .. })
+        && super::state::dock_features().minimize_effect == "genie";
+    let _ = play(
+        monitor,
+        Run { source, window, target, genie, reverse: false, started: Instant::now(), duration_ms: duration(), then: None },
+    );
+}
+
+/// The dock is restoring minimized window `hwnd`: plays it out of its
+/// icon and then runs `finish` (which restores it). `false`, with
+/// `finish` untouched, when there is nothing to play; the caller then
+/// restores it at once.
+pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Result<(), Box<dyn FnOnce()>> {
+    if !effect_wanted() || duration() == 0 {
+        return Err(finish);
+    }
+    let handle = HWND(hwnd as *mut c_void);
+    let (Some(window), Some(dock)) = (normal_rect(handle), super::desktop_dock::icon_for_window(hwnd)) else {
+        return Err(finish);
+    };
+    let monitor = monitor_of(window);
+    if dock.monitor != monitor {
+        return Err(finish);
+    }
+    let Some(source) = source_for(hwnd, dock.icon) else { return Err(finish) };
+    let genie = matches!(source, Source::Picture { .. }) && super::state::dock_features().minimize_effect == "genie";
+    play(
+        monitor,
+        Run {
+            source,
+            window,
+            target: dock.rect,
+            genie,
+            reverse: true,
+            started: Instant::now(),
+            duration_ms: duration(),
+            then: Some(finish),
+        },
+    )
+    .map_err(|mut run| run.then.take().unwrap_or_else(|| Box::new(|| {})))
+}
+
+thread_local! {
+    static HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Listens for windows starting to minimize.
+pub(crate) fn install_hook() {
+    use windows::Win32::UI::Accessibility::SetWinEventHook;
+    const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+    // SAFETY: `minimize_proc` is valid for the process lifetime;
+    // out-of-context events arrive on this thread's message loop.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZESTART,
+            None,
+            Some(minimize_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    HOOK.with(|h| h.set(hook.0 as isize));
+}
+
+pub(crate) fn uninstall_hook() {
+    let hook = HOOK.with(|h| h.replace(0));
+    if hook != 0 {
+        // SAFETY: the handle came from `SetWinEventHook` above.
+        unsafe {
+            let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(windows::Win32::UI::Accessibility::HWINEVENTHOOK(
+                hook as *mut c_void,
+            ));
+        }
+    }
+}
+
+unsafe extern "system" fn minimize_proc(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    const OBJID_WINDOW: i32 = 0;
+    if id_object == OBJID_WINDOW && !hwnd.is_invalid() {
+        on_minimize_start(hwnd.0 as isize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FROM: RECT = RECT { left: 200, top: 100, right: 1000, bottom: 700 };
+    const TO: RECT = RECT { left: 900, top: 1000, right: 948, bottom: 1048 };
+
+    #[test]
+    fn genie_starts_as_the_window() {
+        let rows = genie_strips(FROM, TO, 0.0, 48);
+        assert_eq!(rows.len(), 49);
+        assert!((rows[0].0 - FROM.top as f32).abs() < 0.01);
+        assert!((rows[48].0 - FROM.bottom as f32).abs() < 0.01);
+        for (_, l, r) in &rows {
+            assert!((l - FROM.left as f32).abs() < 0.01 && (r - FROM.right as f32).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn genie_ends_in_the_icon() {
+        for (y, l, r) in genie_strips(FROM, TO, 1.0, 48) {
+            assert!(y >= TO.top as f32 - 0.01 && y <= TO.bottom as f32 + 0.01, "y {y}");
+            assert!(l >= TO.left as f32 - 0.01 && r <= TO.right as f32 + 0.01, "{l}..{r}");
+        }
+    }
+
+    #[test]
+    fn genie_bottom_arrives_first() {
+        let rows = genie_strips(FROM, TO, 0.5, 48);
+        let width = |row: &(f32, f32, f32)| row.2 - row.1;
+        let target = (TO.right - TO.left) as f32;
+        assert!((width(&rows[48]) - target).abs() < (width(&rows[0]) - target).abs());
+        // The bottom edge has travelled further down than the top.
+        assert!(rows[48].0 - FROM.bottom as f32 > rows[0].0 - FROM.top as f32);
+    }
+
+    #[test]
+    fn scale_rect_interpolates_linearly() {
+        assert_eq!(scale_rect(FROM, TO, 0.0), FROM);
+        assert_eq!(scale_rect(FROM, TO, 1.0), TO);
+        assert_eq!(scale_rect(FROM, TO, 0.5), RECT { left: 550, top: 550, right: 974, bottom: 874 });
+    }
+
+    #[test]
+    fn minimize_off_dock_monitor_shrinks_to_bottom_center() {
+        let monitor = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let (target, toward_icon) = minimize_target(false, Some(TO), monitor, 64);
+        assert_eq!(target, RECT { left: 2848, top: 1016, right: 2912, bottom: 1080 });
+        assert!(!toward_icon);
+        let (target, toward_icon) = minimize_target(true, Some(TO), monitor, 64);
+        assert_eq!(target, TO);
+        assert!(toward_icon);
+        assert!(!minimize_target(true, None, monitor, 64).1, "no icon to aim at");
+    }
+}

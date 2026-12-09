@@ -1020,17 +1020,28 @@ pub(crate) fn focus_window_from_dock(hwnd: isize, dash_monitor: Option<&str>) {
     if let Some((monitor, page)) = switch {
         super::workspaces::commit_workspace_switch(&monitor, page);
     }
-    // SAFETY: restoring and foregrounding a live top-level window; the
-    // click that led here is user input, so the foreground change is
-    // allowed.
-    unsafe {
-        if windows::Win32::UI::WindowsAndMessaging::IsIconic(handle).as_bool() {
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                handle,
-                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-            );
+    let bring_forward = move || {
+        // SAFETY: restoring and foregrounding a live top-level window;
+        // the click that led here is user input, so the foreground
+        // change is allowed.
+        unsafe {
+            if windows::Win32::UI::WindowsAndMessaging::IsIconic(handle).as_bool() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    handle,
+                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                );
+            }
+            let _ = SetForegroundWindow(handle);
         }
-        let _ = SetForegroundWindow(handle);
+    };
+    // A minimized window comes out of its icon first.
+    // SAFETY: a plain query.
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(handle) }.as_bool() {
+        if let Err(now) = super::genie::restore_from_dock(hwnd, Box::new(bring_forward)) {
+            now();
+        }
+    } else {
+        bring_forward();
     }
 }
 

@@ -34,6 +34,7 @@ mod monitor_workspaces;
 mod movesize;
 mod overview;
 mod gestures;
+mod genie;
 mod overview_layout;
 mod overview_gpu;
 mod pending_launch;
@@ -599,6 +600,8 @@ pub fn main() -> Result<()> {
 
         state::set_primary_bar_hwnd(primary_bar_hwnd);
         dock_bounce::install_shell_hook();
+        genie::sync_system_animation();
+        genie::install_hook();
         STATE.with(|s| {
             *s.borrow_mut() = Some(AppState {
                 bars,
@@ -1598,6 +1601,7 @@ unsafe extern "system" fn wndproc(
                 // Reconcile the persistent desktop dock with the (possibly
                 // changed) dock_mode / icon size.
                 sync_desktop_dock();
+                genie::sync_system_animation();
             }
             LRESULT(0)
         }
@@ -1757,6 +1761,8 @@ unsafe extern "system" fn wndproc(
                         unpark_window(HWND(tracked_hwnd as *mut c_void));
                     }
                     restore_work_areas();
+                    genie::uninstall_hook();
+                    genie::give_back_system_animation();
                     tracing::info!(ms = started.elapsed().as_millis() as u64, "shutdown: desktop given back");
 
                     tray_icons::shutdown();

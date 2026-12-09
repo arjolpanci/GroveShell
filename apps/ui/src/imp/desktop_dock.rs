@@ -318,6 +318,50 @@ pub(crate) fn drop_slot_at(dock: HWND, x: i32, y: i32) -> super::dock_drop::Drop
     })
 }
 
+/// Where a window's app sits on the desktop dock, for the genie.
+pub(crate) struct DockIcon {
+    /// The icon at rest, with the dock shown, in screen coordinates.
+    pub(crate) rect: RECT,
+    /// The monitor the dock is on.
+    pub(crate) monitor: RECT,
+    pub(crate) icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
+}
+
+/// The desktop dock's icons at rest, published whenever its contents
+/// change, so the genie can find a window's icon without reaching into
+/// `STATE`: a dock click runs with the dock taken out of it.
+struct Layout {
+    monitor: RECT,
+    /// Each app's windows, its icon, and its icon's rect on screen.
+    apps: Vec<(Vec<isize>, Option<String>, Option<std::rc::Rc<super::app_icons::AppIcon>>, RECT)>,
+}
+
+thread_local! {
+    static LAYOUT: std::cell::RefCell<Option<Layout>> = const { std::cell::RefCell::new(None) };
+    /// An autohide dock stays up until then: a window is being played
+    /// into it.
+    static HOLD_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The desktop dock icon of `hwnd`'s app (matched by window, else by
+/// executable). An autohidden dock comes up for the length of the effect
+/// so the window has somewhere to land.
+pub(crate) fn icon_for_window(hwnd: isize) -> Option<DockIcon> {
+    let exe = groveshell_window_model::describe(hwnd).and_then(|w| w.exe_name).map(|e| e.to_lowercase());
+    let found = LAYOUT.with(|l| {
+        let l = l.borrow();
+        let layout = l.as_ref()?;
+        let app = layout
+            .apps
+            .iter()
+            .find(|a| a.0.contains(&hwnd))
+            .or_else(|| layout.apps.iter().find(|a| exe.is_some() && a.1 == exe))?;
+        Some(DockIcon { rect: app.3, monitor: layout.monitor, icon: app.2.clone() })
+    })?;
+    HOLD_UNTIL.with(|h| h.set(Some(Instant::now() + Duration::from_millis(900))));
+    Some(found)
+}
+
 /// A file drag has left the desktop dock `dock`, or dropped: its icons
 /// settle back.
 pub(crate) fn end_drop_hover(dock: HWND) {
@@ -661,6 +705,7 @@ impl DockWindow {
         }
         dock.reposition(true);
         dock.repaint();
+        dock.publish_layout();
         super::dock_drop::register(hwnd);
 
         // SAFETY: `hwnd` was just created; `SW_SHOWNA` shows without
@@ -711,9 +756,36 @@ impl DockWindow {
                 tracing::warn!("dock surface recreate failed after resize; will retry on tick");
             }
         }
+        self.publish_layout();
         // Force a reposition next tick (window moved/resized).
         self.last_offset = -1;
         true
+    }
+
+    /// Publishes where each app's icon rests on screen, for the genie.
+    fn publish_layout(&self) {
+        let slots = wave_icon_rects(&self.geo, None, 0.0);
+        let apps = self
+            .apps
+            .iter()
+            .zip(&slots)
+            .map(|(app, slot)| {
+                let exe = app
+                    .windows
+                    .first()
+                    .and_then(|&w| groveshell_window_model::describe(w))
+                    .and_then(|w| w.exe_name)
+                    .map(|e| e.to_lowercase());
+                let rect = RECT {
+                    left: self.base_left + slot.left.round() as i32,
+                    top: self.base_top + slot.top.round() as i32,
+                    right: self.base_left + slot.right.round() as i32,
+                    bottom: self.base_top + slot.bottom.round() as i32,
+                };
+                (app.windows.clone(), exe, app.icon.clone(), rect)
+            })
+            .collect();
+        LAYOUT.with(|l| *l.borrow_mut() = Some(Layout { monitor: self.work, apps }));
     }
 
     /// Re-acquires the DirectComposition surface if it is missing.
@@ -1345,13 +1417,14 @@ impl DockWindow {
         // A panel open above an icon keeps the dock up: the pointer is on
         // its way to (or in) the panel, not leaving the dock.
         let over_footprint = (in_x && pt.y >= self.base_top)
-            || super::dock_popover::is_open_for(&super::dock_popover::PopoverAnchor::DesktopDock);
+            || super::dock_popover::is_open_for(&super::dock_popover::PopoverAnchor::DesktopDock)
+            || HOLD_UNTIL.with(|h| h.get()).is_some_and(|t| Instant::now() < t);
         let at_edge =
             in_x && pt.y >= self.work.bottom - super::state::scaled(REVEAL_BAND, self.dpi);
         // Intellihide looks at the windows a few times a second, not every
         // frame: enumerating them is the costly part.
         if super::state::dock_features().intellihide {
-            if self.ticks % 8 == 0 {
+            if self.ticks.is_multiple_of(8) {
                 let revealed = RECT {
                     left: self.base_left + self.geo.panel_rect.left,
                     top: self.base_top + self.geo.panel_rect.top,
@@ -1366,7 +1439,8 @@ impl DockWindow {
 
         match self.autohide.phase {
             RevealPhase::Hidden | RevealPhase::Hiding => {
-                if at_edge || self.uncovered {
+                let held = HOLD_UNTIL.with(|h| h.get()).is_some_and(|t| Instant::now() < t);
+                if at_edge || self.uncovered || held {
                     self.autohide.on_hot_edge();
                 }
             }
@@ -1384,6 +1458,7 @@ impl DockWindow {
     pub(crate) fn destroy(&mut self) {
         super::dock_popover::on_anchor_gone(&super::dock_popover::PopoverAnchor::DesktopDock);
         super::dock_drop::revoke(self.hwnd);
+        LAYOUT.with(|l| *l.borrow_mut() = None);
         // Release the reserved strip first — a lingering AppBar reservation
         // strands the desktop even after the window is gone.
         self.remove_appbar();

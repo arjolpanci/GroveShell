@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
-use crate::{explorer, processes, taskbar_state, touchpad_gestures};
+use crate::{explorer, min_animate, processes, taskbar_state, touchpad_gestures};
 
 /// How far the shell moves a window down to park it on another
 /// workspace. A window this far below the screen is one it parked.
@@ -47,11 +47,19 @@ pub enum Item {
     TaskbarAutoHide,
     WorkAreas,
     OffscreenWindows,
+    MinimizeAnimation,
     Touchpad,
 }
 
-pub const ITEMS: [Item; 6] =
-    [Item::Explorer, Item::TaskbarVisible, Item::TaskbarAutoHide, Item::WorkAreas, Item::OffscreenWindows, Item::Touchpad];
+pub const ITEMS: [Item; 7] = [
+    Item::Explorer,
+    Item::TaskbarVisible,
+    Item::TaskbarAutoHide,
+    Item::WorkAreas,
+    Item::OffscreenWindows,
+    Item::MinimizeAnimation,
+    Item::Touchpad,
+];
 
 impl Item {
     pub fn title(self) -> &'static str {
@@ -61,6 +69,7 @@ impl Item {
             Item::TaskbarAutoHide => "Taskbar auto-hide",
             Item::WorkAreas => "Screen space for windows",
             Item::OffscreenWindows => "Windows on other workspaces",
+            Item::MinimizeAnimation => "Minimize animation",
             Item::Touchpad => "Touchpad swipes",
         }
     }
@@ -73,6 +82,7 @@ impl Item {
             Item::TaskbarAutoHide => "Put auto-hide back as it was",
             Item::WorkAreas => "Give maximized windows the whole screen again",
             Item::OffscreenWindows => "Bring the windows back on screen",
+            Item::MinimizeAnimation => "Turn Windows' minimize animation back on",
             Item::Touchpad => "Turn Windows' swipes back on and restart Explorer",
         }
     }
@@ -212,6 +222,18 @@ pub fn auto_hide_verdict(recorded: Option<u32>, now: u32) -> (Verdict, String) {
     }
 }
 
+/// The verdict on Windows' minimize animation: changed only when
+/// GroveShell's record says it was on and it is off now.
+pub fn minimize_animation_verdict(recorded: Option<bool>, current: Option<bool>) -> (Verdict, String) {
+    match (recorded, current) {
+        (Some(true), Some(false)) => {
+            (Verdict::Changed, "Turned off by GroveShell for the dock's genie; you had it on".to_string())
+        }
+        (_, Some(false)) => (Verdict::Fine, "Off, as you had it".to_string()),
+        _ => (Verdict::Fine, "On".to_string()),
+    }
+}
+
 /// The verdict on Windows' touchpad swipes.
 pub fn touchpad_verdict(
     recorded: Option<&[touchpad_gestures::Setting]>,
@@ -289,6 +311,10 @@ fn inspect_one(item: Item) -> Finding {
                     )
                 }
             }
+        }
+        Item::MinimizeAnimation => {
+            let recorded = min_animate::path().ok().as_deref().and_then(min_animate::read);
+            minimize_animation_verdict(recorded, min_animate::current())
         }
         Item::Touchpad => {
             let recorded = touchpad_gestures::path().ok().as_deref().and_then(touchpad_gestures::read);
@@ -376,6 +402,11 @@ pub fn restore(item: Item) -> Result<String, String> {
             }
             Ok(format!("{} window{} brought back", parked.len(), if parked.len() == 1 { "" } else { "s" }))
         }
+        Item::MinimizeAnimation => Ok(match min_animate::restore() {
+            Some(true) => "Minimize animation turned back on".to_string(),
+            Some(false) => "Minimize animation left off, as you had it".to_string(),
+            None => "Minimize animation was already as you had it".to_string(),
+        }),
         Item::Touchpad => {
             if touchpad_gestures::restore().is_none() && !touchpad_gestures::reload_pending() {
                 touchpad_gestures::set_windows_default();
@@ -472,5 +503,19 @@ mod tests {
         // Off, and the record says they were off before too.
         assert_eq!(touchpad_verdict(Some(&off), Some(&off), false).0, Verdict::Fine);
         assert_eq!(touchpad_verdict(None, Some(&on), false).0, Verdict::Fine);
+    }
+
+    #[test]
+    fn only_recorded_change_is_changed() {
+        assert_eq!(minimize_animation_verdict(Some(true), Some(false)).0, Verdict::Changed);
+        assert_eq!(minimize_animation_verdict(None, Some(false)).0, Verdict::Fine, "off with no record is the user's choice");
+        assert_eq!(minimize_animation_verdict(Some(false), Some(false)).0, Verdict::Fine, "it was off before, too");
+        assert_eq!(minimize_animation_verdict(Some(true), Some(true)).0, Verdict::Fine);
+    }
+
+    #[test]
+    fn the_minimize_animation_comes_back_before_the_touchpad() {
+        let at = |item| ITEMS.iter().position(|i| *i == item).unwrap();
+        assert!(at(Item::MinimizeAnimation) < at(Item::Touchpad));
     }
 }
