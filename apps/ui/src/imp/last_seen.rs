@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromWindow,
     ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, HALFTONE, HBITMAP, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -40,6 +41,10 @@ const REFRESH: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(250);
 /// The longest side a kept picture may have; a preview slot is smaller.
 const MAX_SIDE: i32 = 960;
+/// The longest side of a picture taken as a window minimizes: the dock's
+/// effect plays it at the window's own size, where a 960px picture of a
+/// large window looked soft.
+const MINIMIZE_MAX_SIDE: i32 = 2048;
 /// `PW_RENDERFULLCONTENT`: captures DirectX/DComp-drawn windows too.
 const PW_RENDERFULLCONTENT: u32 = 2;
 
@@ -48,11 +53,16 @@ pub(crate) struct Captured {
     width: i32,
     height: i32,
     bitmap: isize,
+    insets: RECT,
 }
 
+/// A kept picture: its size, its GDI bitmap, and how far the window's
+/// rect reached past the visible frame the picture shows, per side.
+type Kept = (i32, i32, isize, RECT);
+
 thread_local! {
-    /// window -> its latest picture: (width, height, HBITMAP). UI thread only.
-    static STORE: RefCell<HashMap<isize, (i32, i32, isize)>> = RefCell::new(HashMap::new());
+    /// window -> its latest picture. UI thread only.
+    static STORE: RefCell<HashMap<isize, Kept>> = RefCell::new(HashMap::new());
 }
 
 /// Whether the window in front should be captured now, `since_focus`
@@ -67,16 +77,16 @@ pub(crate) fn is_fullscreen(window: RECT, monitor: RECT) -> bool {
 }
 
 /// The size a `width` x `height` capture is kept at: shrunk to fit
-/// [`MAX_SIDE`], never enlarged.
-pub(crate) fn fit(width: i32, height: i32) -> (i32, i32) {
+/// `max_side`, never enlarged.
+pub(crate) fn fit_within(width: i32, height: i32, max_side: i32) -> (i32, i32) {
     if width <= 0 || height <= 0 {
         return (0, 0);
     }
     let longest = width.max(height);
-    if longest <= MAX_SIDE {
+    if longest <= max_side {
         return (width, height);
     }
-    let scale = MAX_SIDE as f64 / longest as f64;
+    let scale = max_side as f64 / longest as f64;
     (((width as f64) * scale).round() as i32, ((height as f64) * scale).round() as i32)
 }
 
@@ -110,7 +120,7 @@ fn worker() {
         if !eligible(foreground, own_pid) {
             continue;
         }
-        if let Some(captured) = capture(foreground) {
+        if let Some(captured) = capture(foreground, MAX_SIDE) {
             post(captured);
         }
     }
@@ -143,16 +153,50 @@ fn eligible(hwnd: HWND, own_pid: u32) -> bool {
     }
 }
 
-/// `hwnd`'s picture, shrunk to fit [`MAX_SIDE`].
-fn capture(hwnd: HWND) -> Option<Captured> {
+/// The part of a window's rect (`window`, on screen) its visible frame
+/// (`frame`, on screen) covers, in the window's own coordinates.
+///
+/// Since Windows 10 most windows' rects reach a few pixels past what is
+/// drawn, on the left, right and bottom: invisible borders to grab when
+/// resizing. A capture of the whole rect has those strips filled with
+/// whatever the capture left there, black or worse, and the dock's
+/// effect showed them as dark bars down its sides and a dark fringe
+/// around a window coming back. Without a sensible frame, the whole rect.
+pub(crate) fn visible_part(window: RECT, frame: RECT) -> RECT {
+    let (w, h) = (window.right - window.left, window.bottom - window.top);
+    let part = RECT {
+        left: (frame.left - window.left).clamp(0, w),
+        top: (frame.top - window.top).clamp(0, h),
+        right: (frame.right - window.left).clamp(0, w),
+        bottom: (frame.bottom - window.top).clamp(0, h),
+    };
+    if part.right - part.left <= 0 || part.bottom - part.top <= 0 {
+        RECT { left: 0, top: 0, right: w, bottom: h }
+    } else {
+        part
+    }
+}
+
+/// `hwnd`'s visible frame, shrunk to fit `max_side`.
+fn capture(hwnd: HWND, max_side: i32) -> Option<Captured> {
     // SAFETY: create-select-draw-restore on locally created GDI objects;
     // the full-size bitmap is freed here, the shrunk one is returned.
     unsafe {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).ok()?;
+        let mut frame = RECT::default();
+        let framed = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut RECT as *mut std::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        let (sw, sh) = fit(w, h);
-        if sw == 0 {
+        let part = visible_part(rect, if framed { frame } else { rect });
+        let (pw, ph) = (part.right - part.left, part.bottom - part.top);
+        let (sw, sh) = fit_within(pw, ph, max_side);
+        if sw == 0 || w <= 0 || h <= 0 {
             return None;
         }
         let screen = GetDC(None);
@@ -165,7 +209,7 @@ fn capture(hwnd: HWND) -> Option<Captured> {
         let old_small = SelectObject(small_dc, small);
         if printed {
             SetStretchBltMode(small_dc, HALFTONE);
-            let _ = StretchBlt(small_dc, 0, 0, sw, sh, full_dc, 0, 0, w, h, SRCCOPY);
+            let _ = StretchBlt(small_dc, 0, 0, sw, sh, full_dc, part.left, part.top, pw, ph, SRCCOPY);
         }
         SelectObject(small_dc, old_small);
         SelectObject(full_dc, old_full);
@@ -179,7 +223,8 @@ fn capture(hwnd: HWND) -> Option<Captured> {
             let _ = DeleteObject(small);
             return None;
         }
-        Some(Captured { hwnd: hwnd.0 as isize, width: sw, height: sh, bitmap: small.0 as isize })
+        let insets = RECT { left: part.left, top: part.top, right: w - part.right, bottom: h - part.bottom };
+        Some(Captured { hwnd: hwnd.0 as isize, width: sw, height: sh, bitmap: small.0 as isize, insets })
     }
 }
 
@@ -207,9 +252,9 @@ pub(crate) fn on_message(lparam: LPARAM) {
     // SAFETY: `lparam` carries a `Box<Captured>` from `post`, received once.
     let captured = unsafe { Box::from_raw(lparam.0 as *mut Captured) };
     let previous = STORE.with(|s| {
-        s.borrow_mut().insert(captured.hwnd, (captured.width, captured.height, captured.bitmap))
+        s.borrow_mut().insert(captured.hwnd, (captured.width, captured.height, captured.bitmap, captured.insets))
     });
-    if let Some((_, _, old)) = previous {
+    if let Some((_, _, old, _)) = previous {
         // SAFETY: the replaced bitmap was this store's alone.
         unsafe {
             let _ = DeleteObject(HBITMAP(old as *mut _));
@@ -219,7 +264,7 @@ pub(crate) fn on_message(lparam: LPARAM) {
 
 /// A copy of `hwnd`'s kept picture, owned by the caller.
 pub(crate) fn copy_of(hwnd: isize) -> Option<(i32, i32, isize)> {
-    let (w, h, bitmap) = STORE.with(|s| s.borrow().get(&hwnd).copied())?;
+    let (w, h, bitmap, _) = STORE.with(|s| s.borrow().get(&hwnd).copied())?;
     // SAFETY: `bitmap` is a live bitmap owned by the store; the copy is new.
     let copy = unsafe {
         CopyImage(windows::Win32::Foundation::HANDLE(bitmap as *mut _), IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0)).ok()?
@@ -232,9 +277,10 @@ pub(crate) fn copy_of(hwnd: isize) -> Option<(i32, i32, isize)> {
 /// effect shows it as it was then rather than seconds earlier. Costs
 /// tens of milliseconds, so only for that moment.
 pub(crate) fn capture_now(hwnd: isize) {
-    let Some(captured) = capture(HWND(hwnd as *mut _)) else { return };
-    let previous = STORE.with(|s| s.borrow_mut().insert(hwnd, (captured.width, captured.height, captured.bitmap)));
-    if let Some((_, _, old)) = previous {
+    let Some(captured) = capture(HWND(hwnd as *mut _), MINIMIZE_MAX_SIDE) else { return };
+    let previous =
+        STORE.with(|s| s.borrow_mut().insert(hwnd, (captured.width, captured.height, captured.bitmap, captured.insets)));
+    if let Some((_, _, old, _)) = previous {
         // SAFETY: the replaced bitmap was this store's alone.
         unsafe {
             let _ = DeleteObject(HBITMAP(old as *mut _));
@@ -242,10 +288,16 @@ pub(crate) fn capture_now(hwnd: isize) {
     }
 }
 
+/// How far `hwnd`'s rect reached past the visible frame its kept picture
+/// shows, per side, when the picture was taken.
+pub(crate) fn frame_insets(hwnd: isize) -> Option<RECT> {
+    STORE.with(|s| s.borrow().get(&hwnd).map(|kept| kept.3))
+}
+
 /// Forgets pictures of windows that no longer exist.
 pub(crate) fn drop_closed() {
     STORE.with(|s| {
-        s.borrow_mut().retain(|&hwnd, &mut (_, _, bitmap)| {
+        s.borrow_mut().retain(|&hwnd, &mut (_, _, bitmap, _)| {
             // SAFETY: plain query; the bitmap is ours to free.
             let alive = unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() };
             if !alive {
@@ -284,9 +336,21 @@ mod tests {
 
     #[test]
     fn pictures_are_kept_small() {
-        assert_eq!(fit(3840, 2160), (960, 540));
-        assert_eq!(fit(1000, 2000), (480, 960));
-        assert_eq!(fit(800, 600), (800, 600), "never enlarged");
-        assert_eq!(fit(0, 10), (0, 0));
+        assert_eq!(fit_within(3840, 2160, MAX_SIDE), (960, 540));
+        assert_eq!(fit_within(1000, 2000, MAX_SIDE), (480, 960));
+        assert_eq!(fit_within(800, 600, MAX_SIDE), (800, 600), "never enlarged");
+        assert_eq!(fit_within(0, 10, MAX_SIDE), (0, 0));
+        assert_eq!(fit_within(3840, 2160, MINIMIZE_MAX_SIDE), (2048, 1152), "sharper as it minimizes");
+    }
+
+    #[test]
+    fn only_the_visible_frame_is_captured() {
+        // A Windows 11 window at 100%: 7px invisible borders left, right
+        // and bottom, none on top.
+        let window = RECT { left: 93, top: 100, right: 907, bottom: 707 };
+        let frame = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        assert_eq!(visible_part(window, frame), RECT { left: 7, top: 0, right: 807, bottom: 600 });
+        // No frame to go by: the whole rect.
+        assert_eq!(visible_part(window, RECT::default()), RECT { left: 0, top: 0, right: 814, bottom: 607 });
     }
 }

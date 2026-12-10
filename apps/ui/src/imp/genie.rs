@@ -39,8 +39,18 @@ use super::gpu::{self, GpuSurface};
 
 /// How long the effect takes at normal speed.
 const DURATION_MS: u32 = 400;
-/// Bands the picture is cut into for the genie.
-const STRIPS: usize = 48;
+/// Bands the picture is cut into for the genie: one per this many pixels
+/// of window height, within the bounds below. Each band maps its slice
+/// of the picture straight across while its sides slant, so few, tall
+/// bands showed as steps down the curved sides.
+const STRIP_PX: i32 = 6;
+const MIN_STRIPS: usize = 48;
+const MAX_STRIPS: usize = 200;
+
+/// How many bands a window `height` pixels tall is cut into.
+pub(crate) fn strips_for(height: i32) -> usize {
+    ((height.max(0) / STRIP_PX) as usize).clamp(MIN_STRIPS, MAX_STRIPS)
+}
 /// Side of the square a window shrinks into away from the dock (96-DPI).
 const AWAY_SIZE: i32 = 64;
 const FRAME_TIMER: usize = 1;
@@ -352,7 +362,8 @@ fn frame(hwnd: HWND) {
                             let Some(picture) = made.as_ref() else { continue };
                             let (pw, ph) = (*width as f32, *height as f32);
                             if run.genie {
-                                let rows = genie_strips(run.window, run.target, t, STRIPS);
+                                let strips = strips_for(run.window.bottom - run.window.top);
+                                let rows = genie_strips(run.window, run.target, t, strips);
                                 draw_genie(ctx, picture, pw, ph, &rows, origin);
                             } else {
                                 let dest = d2d(scale_rect(run.window, run.target, t), origin);
@@ -455,7 +466,16 @@ fn normal_rect(hwnd: HWND) -> Option<RECT> {
         let dx = info.rcWork.left - info.rcMonitor.left;
         let dy = info.rcWork.top - info.rcMonitor.top;
         let r = placement.rcNormalPosition;
-        Some(RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy })
+        // The picture shows only the visible frame (see
+        // `last_seen::visible_part`), so the effect plays over that too,
+        // and hands over exactly where the restored window is drawn.
+        let inset = super::last_seen::frame_insets(hwnd.0 as isize).unwrap_or_default();
+        Some(RECT {
+            left: r.left + dx + inset.left,
+            top: r.top + dy + inset.top,
+            right: r.right + dx - inset.right,
+            bottom: r.bottom + dy - inset.bottom,
+        })
     }
 }
 
@@ -668,6 +688,13 @@ mod tests {
         assert!((width(&rows[48]) - target).abs() < (width(&rows[0]) - target).abs());
         // The bottom edge has travelled further down than the top.
         assert!(rows[48].0 - FROM.bottom as f32 > rows[0].0 - FROM.top as f32);
+    }
+
+    #[test]
+    fn tall_windows_get_fine_bands() {
+        assert_eq!(strips_for(100), MIN_STRIPS, "a short window still gets a smooth curve");
+        assert_eq!(strips_for(900), 150, "one band per 6px");
+        assert_eq!(strips_for(4000), MAX_STRIPS);
     }
 
     #[test]

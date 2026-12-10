@@ -230,6 +230,8 @@ thread_local! {
     /// The window's root layer, which the items hang from. Made once with
     /// the window: a window holds one composition target for its life.
     static ROOT: RefCell<Option<GpuSurface>> = const { RefCell::new(None) };
+    /// When the fan was last sent back.
+    static CLOSED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn device() -> Option<IDCompositionDesktopDevice> {
@@ -286,6 +288,24 @@ fn window() -> Option<HWND> {
 
 pub(crate) fn is_open() -> bool {
     FAN.with(|f| f.borrow().as_ref().is_some_and(|f| !f.closing))
+}
+
+/// Whether any of the fan is on screen, on its way back included.
+pub(crate) fn is_showing() -> bool {
+    FAN.with(|f| f.borrow().is_some())
+}
+
+/// How long after the fan was sent back a click on the Downloads icon
+/// still counts as the click that sent it back.
+const TOGGLE_GRACE_MS: u128 = 500;
+
+/// Whether a click on the Downloads icon should put the fan away rather
+/// than open it: it is open, or that very click already sent it back.
+/// Pressing on the dock takes the foreground from the fan, which closes
+/// it before the click itself arrives, so by then it no longer looks
+/// open and the click opened it straight back up.
+pub(crate) fn click_closes() -> bool {
+    is_open() || CLOSED_AT.with(|c| c.get()).is_some_and(|at| at.elapsed().as_millis() < TOGGLE_GRACE_MS)
 }
 
 /// The size of an item's layer, and where its icon's centre sits in it.
@@ -624,6 +644,7 @@ pub(crate) fn close() {
         Some((f.hwnd, total_ms(count, true)))
     });
     let Some((hwnd, total)) = hwnd else { return };
+    CLOSED_AT.with(|c| c.set(Some(Instant::now())));
     gpu::commit();
     super::tooltips::update(hwnd, "");
     // SAFETY: this module's own window.

@@ -1128,7 +1128,7 @@ impl DockWindow {
         let Some(rect) = self.icon_rects().get(self.apps.len() + extra).copied() else { return };
         match kind {
             super::dock_extras::Extra::Downloads => {
-                if super::dock_fan::is_open() {
+                if super::dock_fan::click_closes() {
                     super::dock_fan::close();
                     return;
                 }
@@ -1446,6 +1446,9 @@ impl DockWindow {
         // its way to (or in) the panel, not leaving the dock.
         let over_footprint = (in_x && pt.y >= self.base_top)
             || super::dock_popover::is_open_for(&super::dock_popover::PopoverAnchor::DesktopDock)
+            // The fan stands on the dock: while any of it shows, on its
+            // way back too, the dock stays up under it.
+            || super::dock_fan::is_showing()
             || held(self.work);
         let at_edge =
             in_x && pt.y >= self.work.bottom - super::state::scaled(REVEAL_BAND, self.dpi);
