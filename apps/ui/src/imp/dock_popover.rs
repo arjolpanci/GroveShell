@@ -19,6 +19,7 @@
 //! that borrow.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::{DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
@@ -297,6 +299,20 @@ struct Popover {
     /// or parked on another workspace), the last picture taken of it:
     /// width, height and a GDI bitmap this panel owns.
     stills: Vec<Option<(i32, i32, isize)>>,
+    /// The stills as Direct2D bitmaps, by GDI bitmap, made on first paint.
+    /// Converting a window-sized picture on every frame of the grow and
+    /// of every hover glow was most of each frame's time.
+    still_bitmaps: RefCell<HashMap<isize, ID2D1Bitmap>>,
+}
+
+/// Whether two pickers show the same windows, in the same order.
+fn same_windows(a: &PopoverContent, b: &PopoverContent) -> bool {
+    match (a, b) {
+        (PopoverContent::Windows(a), PopoverContent::Windows(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.hwnd == b.hwnd)
+        }
+        _ => false,
+    }
 }
 
 /// A dock icon the pointer is resting on: which dock, which icon.
@@ -493,6 +509,32 @@ fn sync_previews() {
 
 pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, content: PopoverContent, by_hover: bool) {
     let Some((hwnd, backdrop)) = window() else { return };
+    // Already up for these very windows (the pointer came back to the
+    // icon, or the icon was clicked while its hover panel showed): leave
+    // it be. Opening it again collapsed it into the icon, regrew it and
+    // dropped its live previews until the grow had finished.
+    let already = POPOVER.with(|p| {
+        p.borrow().as_ref().is_some_and(|p| {
+            p.shown && p.anchor.as_ref() == Some(&anchor) && same_windows(&p.content, &content)
+        })
+    });
+    if already {
+        if !by_hover {
+            // A click makes it a clicked-open panel: it takes the
+            // foreground and no longer closes when the pointer leaves.
+            POPOVER.with(|p| {
+                if let Some(p) = p.borrow_mut().as_mut() {
+                    p.by_hover = false;
+                }
+            });
+            // SAFETY: this module's own window.
+            unsafe {
+                let _ = KillTimer(hwnd, HOVER_TIMER);
+            }
+            super::util::force_foreground(hwnd);
+        }
+        return;
+    }
     let (size, rects) = layout(&content, dpi, work);
     let rect = popover_rect(icon, size, work, scaled(ANCHOR_GAP, dpi), scaled(EDGE_MARGIN, dpi));
     // SAFETY: a plain query.
@@ -535,6 +577,7 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             closing_at: None,
             previews_synced: false,
             stills,
+            still_bitmaps: RefCell::new(HashMap::new()),
         })
     });
 
@@ -596,6 +639,8 @@ fn refresh_picker() {
             }
         }
         p.stills = kept_stills;
+        // A freed bitmap's handle can come back for a different picture.
+        p.still_bitmaps.borrow_mut().clear();
         Some((before, items.len()))
     });
     let Some((_, remaining)) = changed else { return };
@@ -682,6 +727,7 @@ fn hide(hwnd: HWND) {
             p.closing_at = None;
             p.glows.clear();
             free_stills(&mut p.stills);
+            p.still_bitmaps.borrow_mut().clear();
         }
     });
     // SAFETY: this module's own window.
@@ -816,8 +862,14 @@ fn paint() {
                         // The last picture of a window DWM cannot show live;
                         // failing that, the app's icon, which also sits under
                         // a live preview until DWM's first frame.
-                        let still = p.stills.get(i).copied().flatten().and_then(|(w, h, bitmap)| {
-                            let bitmap = gpu::bitmap_from_hbitmap_opaque(ctx, windows::Win32::Graphics::Gdi::HBITMAP(bitmap as *mut c_void))?;
+                        let still = p.stills.get(i).copied().flatten().and_then(|(w, h, handle)| {
+                            let mut cache = p.still_bitmaps.borrow_mut();
+                            let bitmap = match cache.entry(handle) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                                std::collections::hash_map::Entry::Vacant(e) => e
+                                    .insert(gpu::bitmap_from_hbitmap_opaque(ctx, windows::Win32::Graphics::Gdi::HBITMAP(handle as *mut c_void))?)
+                                    .clone(),
+                            };
                             Some((w, h, bitmap))
                         });
                         if let Some((w, h, bitmap)) = still {
