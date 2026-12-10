@@ -53,7 +53,10 @@ pub(crate) fn strips_for(height: i32) -> usize {
 }
 /// Side of the square a window shrinks into away from the dock (96-DPI).
 const AWAY_SIZE: i32 = 64;
+/// The fallback frame source, when the display-paced clock is unavailable.
 const FRAME_TIMER: usize = 1;
+/// A frame from `frame_clock`.
+const WM_GENIE_FRAME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 /// How long a window coming back out of the dock stays covered by the
 /// effect's last frame after it has been restored, so it has painted
 /// itself by the time the overlay goes and nothing flickers through.
@@ -252,7 +255,13 @@ fn play(monitor: RECT, run: Run) -> Result<(), Run> {
             monitor.bottom - monitor.top,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        SetTimer(hwnd, FRAME_TIMER, motion::FRAME_INTERVAL_MS, None);
+    }
+    // Frames in step with the display; a timer only if that cannot start.
+    if !super::frame_clock::subscribe(hwnd, WM_GENIE_FRAME) {
+        // SAFETY: this module's own window.
+        unsafe {
+            SetTimer(hwnd, FRAME_TIMER, motion::FRAME_INTERVAL_MS, None);
+        }
     }
     Ok(())
 }
@@ -399,6 +408,7 @@ fn frame(hwnd: HWND) {
             // SAFETY: this module's own window.
             unsafe {
                 let _ = KillTimer(hwnd, FRAME_TIMER);
+                super::frame_clock::unsubscribe(hwnd);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -414,6 +424,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_TIMER if wparam.0 == FRAME_TIMER => {
+            frame(hwnd);
+            LRESULT(0)
+        }
+        WM_GENIE_FRAME => {
+            super::frame_clock::ack(hwnd);
             frame(hwnd);
             LRESULT(0)
         }

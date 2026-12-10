@@ -24,6 +24,7 @@ mod dock_extras;
 mod dock_fan;
 mod dock_popover;
 mod flyout;
+mod frame_clock;
 pub(crate) use groveshell_ui_kit::{canvas, gpu};
 mod hotplug;
 mod last_seen;
