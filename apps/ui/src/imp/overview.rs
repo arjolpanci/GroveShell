@@ -195,6 +195,13 @@ pub(crate) struct OverviewInstance {
     /// A page rebuild was asked for while something was moving, and is
     /// owed once it settles; see `rebuild_open_overview_pages`.
     pub(crate) rebuild_deferred: bool,
+    /// Whether the frame timer is running, as far as gesture input
+    /// knows. `SetTimer` on a running timer restarts its countdown, so
+    /// arming it on every touchpad report (one each ~8ms against a 15ms
+    /// timer) kept it from ever firing: the fingers moved and nothing was
+    /// drawn. Gesture input arms it only when this is clear; the tick
+    /// clears it when it stops the timer.
+    pub(crate) anim_armed: bool,
     pub(crate) window_drag: Option<WindowDrag>,
     pub(crate) dock_drag: Option<super::dock::DockDrag>,
     pub(crate) window_pop_anim: Option<WindowPopAnim>,
@@ -245,6 +252,7 @@ impl OverviewInstance {
             close_on_carousel_land: false,
             yield_focus: false,
             rebuild_deferred: false,
+            anim_armed: false,
             window_drag: None,
             dock_drag: None,
             window_pop_anim: None,
@@ -1206,6 +1214,7 @@ fn is_moving(ov: &OverviewInstance) -> bool {
     ov.adjustment.is_transitioning()
         || ov.adjustment.gesture_in_progress()
         || ov.carousel.is_transitioning()
+        || ov.carousel.gesture_in_progress()
         || ov.close_on_carousel_land
 }
 
@@ -3779,10 +3788,16 @@ pub(crate) fn on_animation_tick(monitor: &str) {
             || waiting_to_reveal
             || carousel_running
             || ov.adjustment.gesture_in_progress()
+            // Fingers on the carousel set its value directly, so it is
+            // never `transitioning` while they move.
+            || ov.carousel.gesture_in_progress()
             || pop_active
             || card_hover_easing
             || thumb_hover_easing
             || dock_hover_easing;
+        if !keep_timer {
+            ov.anim_armed = false;
+        }
         Some((
             ov.hwnd,
             fade_alpha,

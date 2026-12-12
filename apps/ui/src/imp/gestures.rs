@@ -265,16 +265,10 @@ fn update_swipe(delta_mm: f64) {
             let overview_hwnd = STATE.with(|s| {
                 let mut state_ref = s.borrow_mut();
                 let ov = state_ref.as_mut()?.overviews.get_mut(&monitor)?;
-                match target {
-                    Target::Overview => {
-                        ov.adjustment.set_gesture_in_progress(true);
-                        ov.adjustment.set_value(value);
-                    }
-                    Target::Carousel => ov.carousel.set_value(value),
-                }
-                Some(ov.hwnd)
+                drive(ov, target, value);
+                Some((ov.hwnd, !std::mem::replace(&mut ov.anim_armed, true)))
             });
-            if let Some(overview_hwnd) = overview_hwnd {
+            if let Some((overview_hwnd, true)) = overview_hwnd {
                 // No idle timer: the fingers lifting ends this, however
                 // long they rest first.
                 // SAFETY: a valid, process-lifetime window.
@@ -284,6 +278,21 @@ fn update_swipe(delta_mm: f64) {
             }
         }
         None => {}
+    }
+}
+
+/// Moves `target` to where the gesture has it. The frame timer keeps
+/// running for as long as the gesture flag is set.
+fn drive(ov: &mut super::overview::OverviewInstance, target: Target, value: f64) {
+    match target {
+        Target::Overview => {
+            ov.adjustment.set_gesture_in_progress(true);
+            ov.adjustment.set_value(value);
+        }
+        Target::Carousel => {
+            ov.carousel.set_gesture_in_progress(true);
+            ov.carousel.set_value(value);
+        }
     }
 }
 
@@ -492,7 +501,7 @@ pub(crate) fn on_scroll(wheel_delta: i16, horizontal: bool, time_ms: u64, monito
         release_gesture(&stale_monitor);
     }
 
-    GESTURE.with(|g| {
+    let arm = GESTURE.with(|g| {
         let mut slot = g.borrow_mut();
         let fresh = match slot.as_ref() {
             Some((m, t, tracker)) => m != monitor || *t != target || !tracker.is_scrolling(),
@@ -524,27 +533,24 @@ pub(crate) fn on_scroll(wheel_delta: i16, horizontal: bool, time_ms: u64, monito
             *slot = Some((monitor.to_string(), target, tracker));
         }
 
-        let Some((_, _, tracker)) = slot.as_mut() else { return };
+        let Some((_, _, tracker)) = slot.as_mut() else { return false };
         let value = tracker.append_event(time_ms, signed);
 
         STATE.with(|s| {
-            if let Some(state) = s.borrow_mut().as_mut() {
-                if let Some(ov) = state.overviews.get_mut(monitor) {
-                    match target {
-                        Target::Overview => {
-                            ov.adjustment.set_gesture_in_progress(true);
-                            ov.adjustment.set_value(value);
-                        }
-                        Target::Carousel => ov.carousel.set_value(value),
-                    }
-                }
-            }
-        });
+            let mut state_ref = s.borrow_mut();
+            let ov = state_ref.as_mut()?.overviews.get_mut(monitor)?;
+            drive(ov, target, value);
+            Some(!std::mem::replace(&mut ov.anim_armed, true))
+        })
+        .unwrap_or(false)
     });
 
     // SAFETY: `overview_hwnd` is a valid, process-lifetime window.
     unsafe {
-        SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None);
+        if arm {
+            SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None);
+        }
+        // This one is meant to restart: it fires once the scrolling stops.
         SetTimer(overview_hwnd, GESTURE_IDLE_TIMER_ID, GESTURE_END_IDLE_MS, None);
     }
 }
@@ -576,6 +582,7 @@ fn release_gesture(monitor: &str) {
         let state = state_ref.as_mut()?;
         let ov = state.overviews.get_mut(monitor)?;
         ov.adjustment.set_gesture_in_progress(false);
+        ov.carousel.set_gesture_in_progress(false);
         Some(ov.hwnd)
     });
     if let Some(hwnd) = hwnd {
@@ -668,6 +675,7 @@ fn finish_gesture(monitor: &str) {
                 }
             }
             Target::Carousel => {
+                ov.carousel.set_gesture_in_progress(false);
                 ov.carousel
                     .ease_to_at(end.end_progress, end.duration_ms, end.easing, now);
                 ov.carousel_close_after = None;
