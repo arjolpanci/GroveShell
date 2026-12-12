@@ -1315,23 +1315,26 @@ impl DockWindow {
         let tick_count = self.ticks;
         let now = Instant::now();
 
+        // The dock gets no `WM_MOUSELEAVE` plumbing; poll the global
+        // pointer so the wave recedes once it leaves the window. Autohide
+        // needs this too: intellihide can keep the dock up after the
+        // pointer has gone, and the wave stayed raised over the last icon.
+        let mut pt = POINT::default();
+        // SAFETY: `GetCursorPos` writes a plain out-param.
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            let over = pt.x >= self.base_left
+                && pt.x < self.base_left + self.geo.window_w
+                && pt.y >= self.base_top
+                // Down to the screen edge: under an autohide dock's
+                // floating gap is still the dock, not leaving it.
+                && pt.y < (self.base_top + self.geo.window_h).max(self.work.bottom);
+            if !over {
+                self.cursor_x = None;
+            }
+        }
         // Autohide reveal/hide driven by the global pointer position.
         if self.autohidden {
             self.update_autohide();
-        } else {
-            // Always-shown mode gets no `WM_MOUSELEAVE` plumbing; poll the
-            // global pointer so the wave recedes once it leaves the window.
-            let mut pt = POINT::default();
-            // SAFETY: `GetCursorPos` writes a plain out-param.
-            if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                let over = pt.x >= self.base_left
-                    && pt.x < self.base_left + self.geo.window_w
-                    && pt.y >= self.base_top
-                    && pt.y < self.base_top + self.geo.window_h;
-                if !over {
-                    self.cursor_x = None;
-                }
-            }
         }
         self.update_hover_picker();
         let slide_p = self.autohide.tick(now);
