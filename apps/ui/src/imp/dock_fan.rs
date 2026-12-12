@@ -502,8 +502,8 @@ pub(crate) fn open(icon: RECT, work: RECT, dpi: u32, mut items: Vec<StackItem>) 
     let Some(device) = device() else { return };
     // Never taller than the room above the icon: the stack closes up,
     // and past that the oldest downloads give way (the folder, last,
-    // always stays).
-    let max_rise = (icon.top - work.top - scaled(PAD + ICON / 2, dpi)) as f32;
+    // always stays). The top item's tilted plate must fit as well.
+    let max_rise = (icon.top - work.top - scaled(PAD, dpi)) as f32 - top_overhang(dpi);
     let keep = fitting(items.len(), dpi, max_rise);
     if items.len() > keep {
         let folder = items.pop();
@@ -511,14 +511,15 @@ pub(crate) fn open(icon: RECT, work: RECT, dpi: u32, mut items: Vec<StackItem>) 
         items.extend(folder);
     }
     let slots = fan_slots(items.len(), dpi, max_rise);
-    let (pad, label_room) = (scaled(PAD, dpi), scaled(LABEL_W + LABEL_GAP + ICON / 2, dpi));
+    let pad = scaled(PAD, dpi);
     let cx = (icon.left + icon.right) / 2;
-    let top_rise = slots.last().map_or(0.0, |s| s.rise) as i32 + scaled(ICON / 2, dpi);
-    let right_room = scaled(ICON / 2, dpi) + slots.last().map_or(0.0, |s| s.dx) as i32;
+    // Sized to the items as tilted, not as laid out: the top plate's far
+    // end climbs well above its icon and was cut off.
+    let (left, top, right) = fan_bounds(&slots, dpi);
     let rect = RECT {
-        left: (cx - label_room - pad).max(work.left),
-        top: (icon.top - top_rise - pad).max(work.top),
-        right: (cx + right_room + pad).min(work.right),
+        left: (cx + left.floor() as i32 - pad).max(work.left),
+        top: (icon.top + top.floor() as i32 - pad).max(work.top),
+        right: (cx + right.ceil() as i32 + pad).min(work.right),
         bottom: icon.top,
     };
     let origin = ((cx - rect.left) as f32, (icon.top - rect.top) as f32);
@@ -667,18 +668,49 @@ pub(crate) fn on_anchor_gone() {
     }
 }
 
-/// The corners of item `i`'s icon and plate at rest, tilted as it rests,
-/// grown by `grow` all round.
-fn resting_outline(f: &Fan, i: usize, grow: f32) -> [(f32, f32); 4] {
-    let slot = f.slots[i];
-    let (rx, ry) = (f.origin.0 + slot.dx, f.origin.1 - slot.rise);
-    let (icon, label) = item_rects(f.dpi, rx, ry);
+/// The corners of an item's icon and plate with its icon centred on
+/// `(rx, ry)`, tilted by `angle` about that centre as the compositor
+/// tilts it, grown by `grow` all round.
+fn outline(dpi: u32, (rx, ry): (f32, f32), angle: f32, grow: f32) -> [(f32, f32); 4] {
+    let (icon, label) = item_rects(dpi, rx, ry);
     let (l, t, r, b) = (label.left - grow, icon.top - grow, icon.right + grow, icon.bottom + grow);
-    let (sin, cos) = slot.angle.to_radians().sin_cos();
+    let (sin, cos) = angle.to_radians().sin_cos();
     [(l, t), (r, t), (r, b), (l, b)].map(|(x, y)| {
         let (dx, dy) = (x - rx, y - ry);
         (rx + dx * cos - dy * sin, ry + dx * sin + dy * cos)
     })
+}
+
+/// The corners of item `i`'s icon and plate at rest, tilted as it rests,
+/// grown by `grow` all round.
+fn resting_outline(f: &Fan, i: usize, grow: f32) -> [(f32, f32); 4] {
+    let slot = f.slots[i];
+    outline(f.dpi, (f.origin.0 + slot.dx, f.origin.1 - slot.rise), slot.angle, grow)
+}
+
+/// How far a hovered item reaches past its resting outline, which is
+/// furthest at the plate's far end.
+fn hover_grow(dpi: u32) -> f32 {
+    scaled(LABEL_W + LABEL_GAP + ICON, dpi) as f32 * (HOVER_SCALE - 1.0) + scaled(4, dpi) as f32
+}
+
+/// How far above its icon's centre the most tilted item reaches. The
+/// plate swings up as the item tilts, its far end well above the icon.
+fn top_overhang(dpi: u32) -> f32 {
+    outline(dpi, (0.0, 0.0), MAX_TILT_DEG, hover_grow(dpi)).iter().fold(0.0, |m, p| m.max(-p.1))
+}
+
+/// The box every item at `slots` covers at rest, hovered or not, as
+/// `(left, top, right)` relative to the top-centre of the dock icon.
+fn fan_bounds(slots: &[Slot], dpi: u32) -> (f32, f32, f32) {
+    let grow = hover_grow(dpi);
+    let mut b = (0.0f32, 0.0f32, 0.0f32);
+    for slot in slots {
+        for (x, y) in outline(dpi, (slot.dx, -slot.rise), slot.angle, grow) {
+            b = (b.0.min(x), b.1.min(y), b.2.max(x));
+        }
+    }
+    b
 }
 
 /// The items have arrived: they take the pointer, and the window shrinks
@@ -691,9 +723,7 @@ fn on_settled(hwnd: HWND) {
             return None;
         }
         f.settled = true;
-        // Room for the hover growth, which reaches furthest at the
-        // plate's far end.
-        let grow = scaled(LABEL_W + LABEL_GAP + ICON, f.dpi) as f32 * (HOVER_SCALE - 1.0) + scaled(4, f.dpi) as f32;
+        let grow = hover_grow(f.dpi);
         // SAFETY: GDI regions made and combined here; `all` goes to the
         // window, which owns it from then on, and the rest are deleted.
         unsafe {
@@ -894,6 +924,32 @@ mod tests {
         let top = slots.last().unwrap().rise;
         assert!(top <= room, "the top item's centre ({top}) stays inside the room ({room})");
         assert!(slots[1].rise - slots[0].rise >= ICON as f32, "items never overlap");
+    }
+
+    #[test]
+    fn the_top_items_tilted_plate_is_inside_the_window() {
+        for dpi in [96, 144, 192] {
+            let slots = fan_slots(6, dpi, f32::MAX);
+            let (left, top, right) = fan_bounds(&slots, dpi);
+            let last = *slots.last().unwrap();
+            let plate_tip = outline(dpi, (last.dx, -last.rise), last.angle, 0.0)[0];
+            assert!(plate_tip.1 >= top && plate_tip.0 >= left, "the plate's far end ({plate_tip:?}) is inside");
+            assert!(
+                -plate_tip.1 > last.rise + scaled(ICON / 2, dpi) as f32 + scaled(PAD, dpi) as f32,
+                "and it does climb past the icon's top and the padding, which is what was cut off"
+            );
+            assert!(right >= last.dx + scaled(ICON / 2, dpi) as f32);
+        }
+    }
+
+    #[test]
+    fn a_tilted_top_item_still_fits_on_a_short_screen() {
+        let dpi = 96;
+        let room = 400.0;
+        let max_rise = room - scaled(PAD, dpi) as f32 - top_overhang(dpi);
+        let slots = fan_slots(fitting(11, dpi, max_rise), dpi, max_rise);
+        let (_, top, _) = fan_bounds(&slots, dpi);
+        assert!(-top + scaled(PAD, dpi) as f32 <= room + 0.5, "the fan ({}) fits the room ({room})", -top);
     }
 
     #[test]
