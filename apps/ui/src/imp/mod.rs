@@ -40,6 +40,7 @@ mod genie;
 mod overview_layout;
 mod overview_gpu;
 mod pending_launch;
+mod placement;
 mod quick_access;
 mod quick_settings;
 mod qs_layout;
@@ -575,7 +576,9 @@ pub fn main() -> Result<()> {
                 WorkspaceTracker::with_monitor_workspaces(1, 0),
             );
         }
+        let mut window_registry = WindowRegistry::new();
         for window in state::filter_ignored(groveshell_window_model::snapshot()) {
+            window_registry.observe(window.hwnd, window.pid);
             let center_x = (window.rect.left + window.rect.right) / 2;
             let center_y = (window.rect.top + window.rect.bottom) / 2;
             let target_monitor = monitor_index_for_center(&monitors, center_x, center_y)
@@ -613,7 +616,7 @@ pub fn main() -> Result<()> {
                 previous_foreground: HWND(std::ptr::null_mut()),
                 workspaces,
                 overviews,
-                window_registry: WindowRegistry::new(),
+                window_registry,
                 window_rects: std::collections::HashMap::new(),
                 hovered_bar_region: None,
                 docks: Vec::new(),

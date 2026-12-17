@@ -31,6 +31,9 @@ pub(crate) const HOTKEY_MOVE_WIN_NEXT: i32 = 3004;
 /// teardown cascade) collapse into a single `sync_workspaces` pass.
 pub(crate) const SYNC_TIMER_ID: usize = 3;
 const SYNC_DEBOUNCE_MS: u32 = 250;
+thread_local! {
+    static FAST_SYNC: Cell<isize> = const { Cell::new(0) };
+}
 
 /// How far below its real position a window is moved when its
 /// workspace stops being current. Parked off-screen rather than
@@ -391,20 +394,20 @@ unsafe extern "system" fn win_event_proc(
     if event == 0x0003 {
         on_foreground_changed(hwnd);
     } else {
-        schedule_window_sync();
+        schedule_window_sync(event == EVENT_OBJECT_SHOW && super::placement::shown(hwnd));
     }
 }
 
-/// Marks the window model dirty; the actual re-sync runs once the
-/// event burst quiets down (`SYNC_TIMER_ID` in `wndproc` — re-setting
-/// an existing timer restarts it, which is the debounce).
-fn schedule_window_sync() {
-    let primary = STATE.with(|s| s.borrow().as_ref().map(|st| st.primary_bar_hwnd));
-    if let Some(primary) = primary {
-        // SAFETY: `primary` is a valid, process-lifetime window.
-        unsafe {
-            SetTimer(primary, SYNC_TIMER_ID, SYNC_DEBOUNCE_MS, None);
-        }
+/// A first show gets the next frame. Subsequent title changes and other
+/// events must not keep pushing the placement deadline back.
+fn schedule_window_sync(fast: bool) {
+    let primary = STATE.with(|s| s.try_borrow().ok()?.as_ref().map(|st| st.primary_bar_hwnd));
+    let Some(primary) = primary else { return };
+    if FAST_SYNC.with(|a| a.get()) == primary.0 as isize { return; }
+    let delay = if fast { 16 } else { SYNC_DEBOUNCE_MS };
+    // SAFETY: the current primary bar owns this timer.
+    if unsafe { SetTimer(primary, SYNC_TIMER_ID, delay, None) } != 0 && fast {
+        FAST_SYNC.with(|a| a.set(primary.0 as isize));
     }
 }
 
@@ -416,6 +419,7 @@ pub(crate) fn on_window_sync_timer(bar_hwnd: HWND) {
     unsafe {
         let _ = KillTimer(bar_hwnd, SYNC_TIMER_ID);
     }
+    FAST_SYNC.with(|a| a.set(0));
     sync_workspaces();
     super::last_seen::drop_closed();
     refresh_bar_indicator();
@@ -487,37 +491,39 @@ fn on_foreground_changed(hwnd: HWND) {
 /// actions still re-sync inline first so they never act on a stale
 /// model, even mid-debounce.
 ///
-/// Assignment rule: a new window belongs to the workspace the user is
-/// actually looking at. When the current workspace is a dynamic one,
-/// that's simply "current" — matching it against monitor position
-/// instead would pull it onto the monitor's pinned workspace, which is
-/// exactly the bug where a window opened on workspace 2 "jumped" back
-/// to workspace 0 at the next sync. Only when the current workspace is
-/// pinned (so every visible workspace is a real monitor) does screen
-/// position decide *which* monitor's workspace it belongs to.
+/// A new window follows its launch destination or the cursor. Existing
+/// windows follow physical moves, including user drags across displays.
 /// Returns the live snapshot taken to do this, for callers that also
 /// need it (building overview pages).
 pub(crate) fn sync_workspaces() -> Vec<groveshell_window_model::WindowRecord> {
-    let live = super::state::filter_ignored(groveshell_window_model::snapshot());
+    let mut live = super::state::filter_ignored(groveshell_window_model::snapshot());
     let monitors = monitors_sorted_by_x();
+    let mut park = Vec::new();
+    // Never hold the AppState borrow across a cross-process move.
+    let mut destinations = std::collections::HashMap::new();
+    for window in &mut live {
+        let fresh = STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let st = state.as_mut()?;
+            let known = st.window_registry.id_of(window.hwnd).is_some();
+            let (_, reused) = st.window_registry.observe(window.hwnd, window.pid);
+            if reused {
+                for name in st.workspaces.device_names().map(str::to_string).collect::<Vec<_>>() {
+                    if let Some(t) = st.workspaces.get_mut(&name) { t.forget(window.hwnd); }
+                }
+                drop_window_snapshot(window.hwnd);
+            }
+            Some(reused || (!known && st.workspaces.monitor_of_window(window.hwnd).is_none()))
+        });
+        if fresh == Some(true) {
+            if let Some(dest) = super::placement::place(window, &monitors) {
+                destinations.insert(window.hwnd, dest);
+            }
+        }
+    }
     STATE.with(|s| {
         if let Some(state) = s.borrow_mut().as_mut() {
             for window in &live {
-                // Identity first: a recycled HWND (same handle, new
-                // process) must not inherit the dead window's
-                // assignment or park-time snapshot.
-                let (_, reused) = state.window_registry.observe(window.hwnd, window.pid);
-                if reused {
-                    // A recycled hwnd may have belonged to any monitor's
-                    // tracker; `forget` on a tracker that never had it
-                    // assigned is a documented no-op.
-                    for name in state.workspaces.device_names().map(str::to_string).collect::<Vec<_>>() {
-                        if let Some(tracker) = state.workspaces.get_mut(&name) {
-                            tracker.forget(window.hwnd);
-                        }
-                    }
-                    drop_window_snapshot(window.hwnd);
-                }
                 let center_x = (window.rect.left + window.rect.right) / 2;
                 let center_y = (window.rect.top + window.rect.bottom) / 2;
                 let real_monitor = super::monitors::monitor_index_for_center(&monitors, center_x, center_y)
@@ -578,9 +584,10 @@ pub(crate) fn sync_workspaces() -> Vec<groveshell_window_model::WindowRecord> {
                         }
                     }
                     (None, real) => {
-                        if let Some((target_monitor, index)) = super::pending_launch::take_match(window.pid) {
+                        if let Some((target_monitor, index)) = destinations.remove(&window.hwnd) {
                             if let Some(tracker) = state.workspaces.get_mut(&target_monitor) {
                                 tracker.assign_to_index(window.hwnd, index);
+                                if index != tracker.current_index() { park.push(window.hwnd); }
                             }
                         } else {
                             let target_monitor = real.unwrap_or_else(|| state.primary_monitor.clone());
@@ -606,7 +613,21 @@ pub(crate) fn sync_workspaces() -> Vec<groveshell_window_model::WindowRecord> {
             retain_window_snapshots(&tracked);
         }
     });
+    for hwnd in park {
+        park_window(HWND(hwnd as *mut c_void));
+    }
     live
+}
+
+/// Include minimized windows hidden by parking, but not apps hidden to tray.
+pub(crate) fn for_dock(mut live: Vec<groveshell_window_model::WindowRecord>) -> Vec<groveshell_window_model::WindowRecord> {
+    let hidden = HIDDEN_BY_PARK.with(|h| h.borrow().clone());
+    for hwnd in hidden {
+        if !live.iter().any(|w| w.hwnd == hwnd) {
+            live.extend(groveshell_window_model::describe(hwnd));
+        }
+    }
+    super::state::filter_ignored(live)
 }
 
 /// Shifts every corner of `rect` by `(dx, dy)` — used to translate an

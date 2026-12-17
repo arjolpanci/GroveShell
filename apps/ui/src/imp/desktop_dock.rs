@@ -16,7 +16,6 @@
 //! duplicating icon logic.
 
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
@@ -30,7 +29,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, IsIconic, KillTimer,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, HWND_TOPMOST,
-    MF_STRING, SWP_NOACTIVATE, SW_RESTORE, SW_SHOWNA, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
+    MF_STRING, SWP_NOACTIVATE, SW_SHOWNA, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_TOPALIGN, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -600,7 +599,7 @@ impl DockWindow {
         icon_size_ref: i32,
         mode: &str,
     ) -> Option<DockWindow> {
-        let live = super::state::filter_ignored(groveshell_window_model::snapshot());
+        let live = super::workspaces::for_dock(groveshell_window_model::snapshot());
         let sig = contents_signature(&live, super::dock::pinned_paths().len());
         let apps = super::dock::build_dock_apps(&live);
         let extras = super::dock_extras::extras(&super::state::dock_features(), true);
@@ -743,7 +742,7 @@ impl DockWindow {
     /// surface if the window resized (a different app count). Returns
     /// whether anything changed (so the caller repaints/repositions).
     fn refresh(&mut self, icon_size_ref: i32) -> bool {
-        let live = super::state::filter_ignored(groveshell_window_model::snapshot());
+        let live = super::workspaces::for_dock(groveshell_window_model::snapshot());
         let sig = contents_signature(&live, super::dock::pinned_paths().len());
         if icon_size_ref == self.icon_size_ref && sig == self.last_sig {
             return false;
@@ -1069,7 +1068,10 @@ impl DockWindow {
         let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
         let action = super::dock::click_action(
             &app.windows,
-            Some(foreground),
+            // Clicking across displays should locate the active window,
+            // even when that app already owns keyboard focus.
+            Some(foreground).filter(|&h| super::monitors::monitor_key_of_window(HWND(h as _))
+                == super::monitors::monitor_key_of_window(self.hwnd)),
             super::dock::last_focused(&app.windows),
             features.window_picker,
             features.click_minimizes_focused,
@@ -1088,7 +1090,9 @@ impl DockWindow {
             }
             super::dock::ClickAction::Launch => {
                 super::dock_bounce::start_launch(super::dock::bounce_key(app));
-                focus_or_launch(app);
+                if let Some(path) = &app.launch_path {
+                    super::dock::launch_new_instance(path);
+                }
             }
         }
     }
@@ -1498,36 +1502,6 @@ impl DockWindow {
         unsafe {
             let _ = KillTimer(self.hwnd, DOCK_TIMER_ID);
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
-        }
-    }
-}
-
-/// Focuses an app's window (restoring it if minimized) or, if it has none,
-/// launches its pinned shortcut.
-fn focus_or_launch(app: &DockApp) {
-    if let Some(&hwnd) = app.windows.first() {
-        let h = HWND(hwnd as *mut c_void);
-        // SAFETY: `h` is a tracked top-level window handle; restoring and
-        // foregrounding it are standard, precondition-free calls.
-        unsafe {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(h);
-        }
-    } else if let Some(path) = &app.launch_path {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` is nul-terminated and outlives the fire-and-forget
-        // call — same launch path the overview dock uses.
-        unsafe {
-            let _ = ShellExecuteW(
-                HWND(std::ptr::null_mut()),
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
         }
     }
 }

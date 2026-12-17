@@ -187,6 +187,7 @@ struct Overlay {
     gpu: Option<GpuSurface>,
     monitor: RECT,
     runs: Vec<Run>,
+    ping: Option<(HWND, Instant, u32)>,
 }
 
 thread_local! {
@@ -230,41 +231,29 @@ fn create_overlay(monitor: RECT) -> Option<Overlay> {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             return None;
         }
-        Some(Overlay { hwnd, gpu, monitor, runs: Vec::new() })
+        Some(Overlay { hwnd, gpu, monitor, runs: Vec::new(), ping: None })
     }
 }
 
-/// Plays `run` on `monitor`'s overlay, or hands it back when there is no
-/// overlay to play it on.
-fn play(monitor: RECT, mut run: Run) -> Result<(), Run> {
-    let hwnd = OVERLAYS.with(|o| {
+fn overlay_for(monitor: RECT) -> Option<HWND> {
+    OVERLAYS.with(|o| {
         let mut overlays = o.borrow_mut();
         if !overlays.iter().any(|ov| ov.monitor == monitor) {
             overlays.push(create_overlay(monitor)?);
         }
         Some(overlays.iter().find(|ov| ov.monitor == monitor)?.hwnd)
-    });
-    let Some(hwnd) = hwnd else { return Err(run) };
-    OVERLAYS.with(|o| {
-        if let Some(overlay) = o.borrow_mut().iter_mut().find(|ov| ov.hwnd == hwnd) {
-            // A second dock click must not leave a second copy of the
-            // same window playing over the first.
-            if let Some(index) = overlay.runs.iter().position(|old| old.owner == run.owner) {
-                let old = overlay.runs.remove(index);
-                if old.finished_at.is_none() && old.genie == run.genie {
-                    let p = old.progress(Instant::now());
-                    run.initial_progress = if old.reverse == run.reverse { p } else { 1.0 - p };
-                    run.source = old.source;
-                    run.target = old.target;
-                    run.window = old.window;
-                }
-            }
-            overlay.runs.push(run);
-        }
-    });
+    })
+}
+
+fn present(hwnd: HWND, monitor: RECT) {
     // The first frame goes in before the window shows, so it never
     // appears with nothing (or an old frame) on it.
     frame(hwnd);
+    // Focus can change between selecting the window and drawing the first
+    // frame. Do not reshow an overlay that frame() just retired.
+    if !OVERLAYS.with(|o| o.borrow().iter().any(|ov| {
+        ov.hwnd == hwnd && (!ov.runs.is_empty() || ov.ping.is_some())
+    })) { return; }
     // SAFETY: this module's own window, shown without activating.
     unsafe {
         let _ = SetWindowPos(
@@ -284,6 +273,48 @@ fn play(monitor: RECT, mut run: Run) -> Result<(), Run> {
             SetTimer(hwnd, FRAME_TIMER, motion::FRAME_INTERVAL_MS, None);
         }
     }
+}
+
+/// Brief, non-activating accent outline on the destination display.
+pub(crate) fn ping(target: HWND) {
+    let duration = motion::effective_ms(260);
+    if duration == 0 { return; }
+    let mut rect = RECT::default();
+    // SAFETY: query only. A window closed during the slide gets no cue.
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(target, &mut rect) }.is_err() { return; }
+    let monitor = monitor_of(rect);
+    let Some(hwnd) = overlay_for(monitor) else { return };
+    OVERLAYS.with(|o| {
+        if let Some(ov) = o.borrow_mut().iter_mut().find(|ov| ov.hwnd == hwnd) {
+            ov.ping = Some((target, Instant::now(), duration));
+        }
+    });
+    present(hwnd, monitor);
+}
+
+/// Plays `run` on `monitor`'s overlay, or hands it back when there is no
+/// overlay to play it on.
+fn play(monitor: RECT, mut run: Run) -> Result<(), Run> {
+    let hwnd = overlay_for(monitor);
+    let Some(hwnd) = hwnd else { return Err(run) };
+    OVERLAYS.with(|o| {
+        if let Some(overlay) = o.borrow_mut().iter_mut().find(|ov| ov.hwnd == hwnd) {
+            // A second dock click must not leave a second copy of the
+            // same window playing over the first.
+            if let Some(index) = overlay.runs.iter().position(|old| old.owner == run.owner) {
+                let old = overlay.runs.remove(index);
+                if old.finished_at.is_none() && old.genie == run.genie {
+                    let p = old.progress(Instant::now());
+                    run.initial_progress = if old.reverse == run.reverse { p } else { 1.0 - p };
+                    run.source = old.source;
+                    run.target = old.target;
+                    run.window = old.window;
+                }
+            }
+            overlay.runs.push(run);
+        }
+    });
+    present(hwnd, monitor);
     Ok(())
 }
 
@@ -380,12 +411,27 @@ fn frame(hwnd: HWND) {
     let finished: Vec<Box<dyn FnOnce()>> = OVERLAYS.with(|o| {
         let mut overlays = o.borrow_mut();
         let Some(overlay) = overlays.iter_mut().find(|ov| ov.hwnd == hwnd) else { return Vec::new() };
-        if overlay.runs.is_empty() {
+        if overlay.runs.is_empty() && overlay.ping.is_none() {
             return Vec::new();
         }
         // Sample once so a slow draw cannot skip the final frame.
         let now = Instant::now();
         let origin = overlay.monitor;
+        let ring = overlay.ping.and_then(|(target, start, duration)| {
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetForegroundWindow};
+            let t = now.duration_since(start).as_secs_f32() * 1000.0 / duration as f32;
+            let mut r = RECT::default();
+            // SAFETY: query only. Stop on focus loss or destruction.
+            if t >= 1.0 || unsafe { GetForegroundWindow() != target || GetWindowRect(target, &mut r).is_err() } {
+                return None;
+            }
+            r.left = r.left.max(origin.left) + 3;
+            r.top = r.top.max(origin.top) + 3;
+            r.right = r.right.min(origin.right) - 3;
+            r.bottom = r.bottom.min(origin.bottom) - 3;
+            Some((d2d(r, origin), (std::f32::consts::PI * t).sin()))
+        });
+        if ring.is_none() { overlay.ping = None; }
         if let Some(surface) = overlay.gpu.as_ref() {
             let runs = &mut overlay.runs;
             gpu::redraw(surface, |ctx| {
@@ -422,6 +468,11 @@ fn frame(hwnd: HWND) {
                         }
                     }
                 }
+                if let Some((rect, strength)) = ring {
+                    let accent = super::design::color::accent();
+                    gpu::stroke_rounded_rect(ctx, rect, 8.0, accent, 0.14 * strength, 7.0);
+                    gpu::stroke_rounded_rect(ctx, rect, 8.0, accent, 0.85 * strength, 2.5);
+                }
             });
         }
         // Runs that have just reached their end hand over (a restore
@@ -442,7 +493,7 @@ fn frame(hwnd: HWND) {
         overlay
             .runs
             .retain(|r| r.finished_at.is_none_or(|at| now.saturating_duration_since(at).as_millis() < r.linger_ms as u128));
-        if overlay.runs.is_empty() {
+        if overlay.runs.is_empty() && overlay.ping.is_none() {
             // The final picture is already transparent. Avoid a second
             // compositor commit on the same tick.
             // SAFETY: this module's own window.

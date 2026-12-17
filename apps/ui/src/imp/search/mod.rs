@@ -214,28 +214,7 @@ pub(crate) fn activate(monitor: &str, overview_hwnd: HWND, target: &Target, open
 }
 
 fn shell_open(file: &str, args: Option<&str>, as_admin: bool) {
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let file_w = wide(file);
-    let args_w = args.map(wide);
-    // SAFETY: every string is nul-terminated and outlives the call;
-    // ShellExecuteW is fire-and-forget here.
-    let result = unsafe {
-        ShellExecuteW(
-            HWND(std::ptr::null_mut()),
-            if as_admin { w!("runas") } else { w!("open") },
-            PCWSTR(file_w.as_ptr()),
-            args_w.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    // ShellExecute reports success as a value above 32.
-    if result.0 as isize <= 32 {
-        tracing::warn!(code = result.0 as isize, "search could not open its result");
-    }
+    super::pending_launch::open(std::path::Path::new(file), args, as_admin, super::pending_launch::cursor_target());
 }
 
 /// Everything but files, for `query`. Must run outside any `STATE`

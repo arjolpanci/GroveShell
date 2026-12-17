@@ -822,12 +822,6 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
         .unwrap_or_default();
     let mut cards = Vec::new();
     let mut thumbs = Vec::new();
-    // Every tracked window across every workspace, parked or not — the
-    // dock needs the full set (`live` alone only covers what's actually
-    // on screen right now) to know what's running regardless of which
-    // page it's parked on.
-    let mut all_windows: Vec<groveshell_window_model::WindowRecord> = Vec::new();
-
     for (page, &ws_id) in workspace_ids.iter().enumerate() {
         cards.push(CardAnim { page, rect: card_rect });
 
@@ -854,7 +848,6 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
                     .or_else(|| groveshell_window_model::describe(hwnd))
             })
             .collect();
-        all_windows.extend(windows.iter().cloned());
 
         for (slot_rect, icon_rect, window) in layout_grid(card_rect, windows) {
             let source = HWND(window.hwnd as *mut c_void);
@@ -905,7 +898,7 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
     // windows do, so the order has to be the windows' own.
     stack_bottom_first(&mut thumbs, &z_order());
 
-    let dock_apps = super::dock::build_dock_apps(&all_windows);
+    let dock_apps = super::dock::build_dock_apps(&super::workspaces::for_dock(live));
     (cards, thumbs, current_pos, dock_apps)
 }
 
@@ -2546,6 +2539,10 @@ pub(crate) fn focus_window_from_search(monitor: &str, handle: HWND) {
         Some((page, tracker.current_index()))
     });
     match target {
+        Some((page, current)) if page != current && super::design::motion::effective_ms(CAROUSEL_SNAP_MS) == 0 => {
+            commit_workspace_switch(monitor, page);
+            close_overview(monitor, Some(handle));
+        }
         Some((page, current)) if page != current => snap_carousel_to(monitor, page, Some(handle)),
         _ => close_overview(monitor, Some(handle)),
     }
@@ -4030,6 +4027,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                     // another workspace), and the window may have been
                     // activated away from in between.
                     raise_and_activate(target);
+                    super::dock::finish_navigation(target);
                 } else {
                     // Nothing on the workspace we're closing onto to
                     // focus — hand focus to the desktop itself rather
@@ -4049,15 +4047,12 @@ pub(crate) fn on_animation_tick(monitor: &str) {
     // one of its thumbnails (`snap_carousel_to(_, Some(hwnd))`) closes
     // the overview onto that window, same as clicking a current-page
     // thumbnail does directly.
-    if let Some(hwnd) = carousel_close_after {
-        close_overview(monitor, Some(hwnd));
-    } else if close_on_land {
-        // A sideways swipe on the desktop has landed. Switch now (see
-        // `snap_carousel_over`); the overview was only ever there at
-        // rest, so this then takes it straight down onto the workspace
-        // it slid to.
+    if close_on_land {
+        // Both swipes and dock navigation defer parking until the slide lands.
         commit_workspace_switch(monitor, carousel_offset.round().max(0.0) as usize);
-        close_overview(monitor, None);
+        close_overview(monitor, carousel_close_after);
+    } else if let Some(hwnd) = carousel_close_after {
+        close_overview(monitor, Some(hwnd));
     } else if !keep_timer {
         // Settled: whatever rebuild was held back while it moved.
         let owed = STATE.with(|s| {

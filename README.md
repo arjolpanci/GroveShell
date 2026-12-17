@@ -69,6 +69,15 @@ mode, intellihide can keep the dock up until a window covers it.
 
 Every one of these can be switched off under Settings > Dock.
 
+New app windows open on the current workspace of the display under the
+pointer. GroveShell remembers that destination for launches from the dock
+and search. Dragging a shortcut onto a workspace overrides it. An app that
+reuses an existing window keeps its position.
+
+Choosing a running window from the dock switches workspaces on the display
+that owns it. A brief accent outline identifies the window when focus moves
+across displays or workspaces. Reduced motion skips the slide and outline.
+
 ## Top bar
 
 Every monitor's bar has an Activities button and workspace indicators. The

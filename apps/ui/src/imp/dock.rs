@@ -33,14 +33,11 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, IPersistFile, STGM_READ};
-use windows::Win32::UI::Shell::{ShellExecuteW, IShellLinkW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
     MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
 };
-use windows::Win32::System::Threading::GetProcessId;
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS};
 
 use super::state::scaled;
 
@@ -1015,11 +1012,12 @@ pub(crate) fn run_dock_hotkey(index: usize) {
     if hotkey_blocked(fullscreen, &String::from_utf16_lossy(&class[..len])) {
         return;
     }
-    let live = super::state::filter_ignored(groveshell_window_model::snapshot());
+    let live = super::workspaces::for_dock(groveshell_window_model::snapshot());
     let apps = build_dock_apps(&live);
     let app = apps.get(index);
     let last = app.and_then(|a| last_focused(&a.windows));
-    let Some(action) = hotkey_action(app, Some(foreground.0 as isize), last) else { return };
+    let local = super::monitors::monitor_key_of_window(foreground) == super::monitors::monitor_under_cursor();
+    let Some(action) = hotkey_action(app, local.then_some(foreground.0 as isize), last) else { return };
     // With Activities open, a window is reached through it, as from the dash.
     let dash = super::monitors::monitors_sorted_by_x()
         .into_iter()
@@ -1047,6 +1045,40 @@ pub(crate) fn run_dock_hotkey(index: usize) {
     }
 }
 
+thread_local! {
+    static NAVIGATION: std::cell::Cell<Option<(HWND, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Only draw the cue after the target is unparked, restored and uncovered.
+pub(crate) fn finish_navigation(handle: HWND) {
+    if let Some((target, started)) = NAVIGATION.with(|n| n.get()) {
+        if target == handle {
+            NAVIGATION.with(|n| n.set(None));
+            if started.elapsed() < std::time::Duration::from_secs(3) {
+                super::genie::ping(handle);
+            }
+        }
+    }
+}
+
+const DOCK_SLIDE_MS: u32 = 240;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Route { Direct, Switch, Slide, Overview }
+
+fn navigation(page: usize, current: usize, remote: bool, overview_live: bool, animate: bool) -> (Route, bool) {
+    let route = if overview_live {
+        Route::Overview
+    } else if page == current {
+        Route::Direct
+    } else if animate {
+        Route::Slide
+    } else {
+        Route::Switch
+    };
+    (route, animate && (remote || page != current))
+}
+
 /// Focuses a window chosen from a dock. From the dash (`dash_monitor`
 /// set) the overview switches to its workspace if need be and closes
 /// onto it, as a search result does; from the desktop dock its
@@ -1058,34 +1090,49 @@ pub(crate) fn focus_window_from_dock(hwnd: isize, dash_monitor: Option<&str>) {
         return;
     }
     remember_focus(hwnd);
-    if let Some(monitor) = dash_monitor {
-        super::overview::focus_window_from_search(monitor, handle);
-        return;
-    }
-    let switch = super::state::STATE.with(|s| {
+    NAVIGATION.with(|n| n.set(None));
+    let source = dash_monitor.map(str::to_owned).or_else(super::monitors::monitor_under_cursor);
+    let route = super::state::STATE.with(|s| {
         let state = s.borrow();
         let st = state.as_ref()?;
         let monitor = st.workspaces.monitor_of_window(hwnd)?;
         let tracker = st.workspaces.get(&monitor)?;
         let page = tracker.index_of(tracker.workspace_of(hwnd)?)?;
-        (page != tracker.current_index()).then_some((monitor, page))
+        let overview = st.overviews.get(&monitor);
+        let live = overview.is_some_and(|ov| matches!(ov.mode, super::overview::OverviewMode::Live { .. }));
+        let remote = source.as_deref().is_some_and(|m| m != monitor);
+        let animate = overview.is_some() && super::design::motion::effective_ms(DOCK_SLIDE_MS) > 0;
+        let (route, ping) = navigation(page, tracker.current_index(), remote, live, animate);
+        Some((monitor, page, route, ping))
     });
-    if let Some((monitor, page)) = switch {
-        super::workspaces::commit_workspace_switch(&monitor, page);
+    if let Some((monitor, page, route, ping)) = route {
+        if ping {
+            NAVIGATION.with(|n| n.set(Some((handle, std::time::Instant::now()))));
+        }
+        if let Some(origin) = dash_monitor.filter(|m| *m != monitor) {
+            super::overview::close_overview_for_launch(origin);
+        }
+        match route {
+            Route::Overview => {
+                super::overview::focus_window_from_search(&monitor, handle);
+                return;
+            }
+            Route::Slide => {
+                super::overview::open_overview_at(&monitor, 0.0);
+                super::overview::set_close_on_carousel_land(&monitor, true);
+                super::overview::snap_carousel_over(&monitor, page, Some(handle), DOCK_SLIDE_MS);
+                return;
+            }
+            Route::Switch => super::workspaces::commit_workspace_switch(&monitor, page),
+            Route::Direct => {}
+        }
+    } else if let Some(monitor) = dash_monitor {
+        super::overview::focus_window_from_search(monitor, handle);
+        return;
     }
     let bring_forward = move || {
-        // SAFETY: restoring and foregrounding a live top-level window;
-        // the click that led here is user input, so the foreground
-        // change is allowed.
-        unsafe {
-            if windows::Win32::UI::WindowsAndMessaging::IsIconic(handle).as_bool() {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    handle,
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
-            }
-            let _ = SetForegroundWindow(handle);
-        }
+        super::util::raise_and_activate(handle);
+        finish_navigation(handle);
     };
     // A minimized window comes out of its icon first.
     // SAFETY: a plain query.
@@ -1351,62 +1398,25 @@ pub(crate) fn activate_dock_app(monitor: &str, index: usize) {
             LAST_FOCUSED.with(|m| {
                 m.borrow_mut().insert(exe_key, hwnd);
             });
-            let tracker = st.workspaces.get(monitor);
-            let id = tracker.and_then(|t| t.workspace_of(hwnd));
-            let page = id.and_then(|id| tracker.and_then(|t| t.index_of(id)));
-            let current = tracker.map(|t| t.current_index()).unwrap_or(0);
-            Some((Some(hwnd), page, current, None))
+            Some(HotkeyAction::Focus(hwnd))
         } else {
-            app.launch_path.clone().map(|path| (None, None, 0, Some(path)))
+            app.launch_path.clone().map(HotkeyAction::Launch)
         }
     });
-    let Some((hwnd, page, current, launch_path)) = target else {
-        return;
-    };
-
-    if let Some(hwnd) = hwnd {
-        let handle = HWND(hwnd as *mut c_void);
-        match page {
-            Some(page) if page != current => super::overview::snap_carousel_to(monitor, page, Some(handle)),
-            _ => super::overview::close_overview(monitor, Some(handle)),
+    match target {
+        Some(HotkeyAction::Focus(hwnd)) => focus_window_from_dock(hwnd, Some(monitor)),
+        Some(HotkeyAction::Launch(path)) => {
+            launch_new_instance(&path);
+            super::overview::close_overview_for_launch(monitor);
         }
-        return;
-    }
-
-    if let Some(path) = launch_path {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` is nul-terminated and outlives the call;
-        // ShellExecuteW is fire-and-forget here, same as search's app
-        // launch path.
-        unsafe {
-            let _ = ShellExecuteW(
-                HWND(std::ptr::null_mut()),
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-        super::overview::close_overview_for_launch(monitor);
+        _ => {}
     }
 }
 
 /// Starts another instance of the app pinned as `launch_path`, the way
 /// "Open new window" and a middle-click do.
 pub(crate) fn launch_new_instance(launch_path: &Path) {
-    let wide: Vec<u16> = launch_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide` is nul-terminated and outlives the fire-and-forget call.
-    unsafe {
-        let _ = ShellExecuteW(
-            HWND(std::ptr::null_mut()),
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    super::pending_launch::open(launch_path, None, false, super::pending_launch::cursor_target());
 }
 
 /// A middle-click at window-local `(x, y)` in the overview: over a pinned
@@ -1567,37 +1577,22 @@ pub(crate) fn on_dock_drag_end(monitor: &str, drag: DockDrag, x: i32, y: i32) {
     }
 
     let Some(launch_path) = pins.get(drag.from_index).cloned() else { return };
-    let wide: Vec<u16> = launch_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut info = windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<windows::Win32::UI::Shell::SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(wide.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` is a local, fully-initialized struct valid for the
-    // duration of this call; `wide` outlives it. `info.hProcess`, on
-    // success with `SEE_MASK_NOCLOSEPROCESS`, is a process handle this
-    // call site owns and must close.
-    unsafe {
-        if ShellExecuteExW(&mut info).is_ok() && !info.hProcess.is_invalid() {
-            let pid = GetProcessId(info.hProcess);
-            super::pending_launch::register(super::pending_launch::PendingLaunch {
-                process_id: pid,
-                monitor: monitor.to_string(),
-                workspace_index: target_page,
-                expires_at: std::time::Instant::now() + super::pending_launch::PENDING_LAUNCH_TIMEOUT,
-            });
-            let _ = windows::Win32::Foundation::CloseHandle(info.hProcess);
-        }
-    }
+    super::pending_launch::open(&launch_path, None, false, Some((monitor.to_string(), target_page)));
     super::overview::close_overview_for_launch(monitor);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_routes_to_the_owning_display_and_only_pings_on_travel() {
+        assert_eq!(navigation(1, 1, false, false, true), (Route::Direct, false));
+        assert_eq!(navigation(1, 1, true, false, true), (Route::Direct, true));
+        assert_eq!(navigation(2, 1, false, false, true), (Route::Slide, true));
+        assert_eq!(navigation(2, 1, true, true, true), (Route::Overview, true));
+        assert_eq!(navigation(2, 1, true, false, false), (Route::Switch, false));
+    }
 
     #[test]
     fn next_window_with_no_last_focused_returns_the_first() {
