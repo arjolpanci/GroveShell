@@ -75,7 +75,7 @@ pub(super) const QS_PILL_RADIUS: i32 = 10;
 const QS_PILL_RIGHT_MARGIN: i32 = 10;
 
 /// Opacity of the bar's hover plate on the Direct2D path. The GDI painter
-/// draws it opaque because it has no choice; over the Mica backdrop a
+/// draws it opaque because it has no choice; over the Acrylic backdrop a
 /// translucent plate reads as a highlight rather than a patch.
 pub(super) const BAR_HOVER_ALPHA: f32 = 0.9;
 
@@ -400,7 +400,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
         // thing that clears the previous frame's hover highlight, which is
         // why the class is now registered with a null brush.
         //
-        // This fill is also why the Mica backdrop set in
+        // This fill is also why the Acrylic backdrop set in
         // `design::material` is not visible on the bar: GDI has no alpha
         // channel, so every painted pixel is opaque and DWM's material
         // never shows through. Verified live. Making the material visible

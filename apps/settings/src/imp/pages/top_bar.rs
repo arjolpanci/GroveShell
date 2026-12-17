@@ -1,13 +1,22 @@
-//! Top Bar settings: height and blur.
-
+//! Shared shell material and per-panel overrides.
+use groveshell_config::{AppearanceConfig, Glass, GlassTheme};
 use groveshell_ui_kit::glyph;
 use groveshell_ui_kit::rows::{Card, Control, Row};
 
 use super::Page;
 use crate::imp::config_store;
 
-const ROW_HEIGHT: u32 = 1;
-const ROW_BLUR: u32 = 2;
+const HEIGHT: u32 = 1;
+const BAR_BLUR: u32 = 2;
+const FLYOUT_BLUR: u32 = 3;
+const AERO: u32 = 4;
+const RESET: u32 = 5;
+// Each group reserves its base for the override switch and +1/+2 for sliders.
+const SHARED: u32 = 10;
+const BAR: u32 = 20;
+const CONTROL: u32 = 30;
+const CALENDAR: u32 = 40;
+const DOCK: u32 = 50;
 
 pub(crate) struct TopBarPage;
 
@@ -17,36 +26,172 @@ impl TopBarPage {
     }
 }
 
+fn toggle(id: u32, title: &str, on: bool) -> Row {
+    Row::new(id, title)
+        .with_glyph(glyph::BACKDROP)
+        .with_control(Control::Toggle { on })
+}
+
+fn sliders(base: u32, glass: Glass) -> [Row; 2] {
+    [
+        (1, "Transparency", glass.transparency),
+        (2, "Gloss", glass.gloss),
+    ]
+    .map(|(offset, title, value)| {
+        Row::new(base + offset, title)
+            .with_glyph(glyph::BACKDROP)
+            .with_control(Control::Slider {
+                value: value.min(100) as f32,
+                min: 0.0,
+                max: 100.0,
+                unit: "%",
+            })
+    })
+}
+
+fn cards_for(a: &AppearanceConfig) -> Vec<Card> {
+    let g = a.glass;
+    let mut shared = vec![
+        Row::new(AERO, "Aero glass")
+            .with_description("Enable blur and add an accent tint and highlights")
+            .with_control(Control::Action { label: "Apply" }),
+        Row::new(RESET, "Default glass")
+            .with_description("Restore shared settings and clear panel overrides")
+            .with_control(Control::Action { label: "Reset" }),
+    ];
+    shared.extend(sliders(SHARED, g.shared));
+    shared.push(toggle(
+        FLYOUT_BLUR,
+        "Blur Control Center and calendar",
+        !g.disable_flyout_blur,
+    ));
+    let mut cards = vec![Card::with_caption("Shared appearance", shared)];
+    for (id, name, custom) in [
+        (BAR, "Top bar", g.bar),
+        (CONTROL, "Control Center", g.control_center),
+        (CALENDAR, "Calendar", g.calendar),
+        (DOCK, "Dock", g.dock),
+    ] {
+        let mut rows = Vec::new();
+        if id == BAR {
+            rows.push(
+                Row::new(HEIGHT, "Height")
+                    .with_glyph(glyph::RESIZE)
+                    .with_control(Control::Slider {
+                        value: a.top_bar_height as f32,
+                        min: 24.0,
+                        max: 48.0,
+                        unit: "px",
+                    }),
+            );
+            rows.push(
+                toggle(BAR_BLUR, "Blur behind the bar", a.top_bar_blur).with_description(
+                    "Use Acrylic behind the tint. Raise transparency to see more blur.",
+                ),
+            );
+        }
+        rows.push(toggle(
+            id,
+            "Customize transparency and gloss",
+            custom.is_some(),
+        ));
+        if let Some(style) = custom {
+            rows.extend(sliders(id, style));
+        }
+        cards.push(Card::with_caption(name, rows));
+    }
+    cards
+}
+
+fn panel(g: &mut GlassTheme, id: u32) -> Option<&mut Option<Glass>> {
+    match id {
+        BAR => Some(&mut g.bar),
+        CONTROL => Some(&mut g.control_center),
+        CALENDAR => Some(&mut g.calendar),
+        DOCK => Some(&mut g.dock),
+        _ => None,
+    }
+}
+
+fn activate(a: &mut AppearanceConfig, id: u32) {
+    let g = &mut a.glass;
+    match id {
+        BAR_BLUR => a.top_bar_blur = !a.top_bar_blur,
+        FLYOUT_BLUR => g.disable_flyout_blur = !g.disable_flyout_blur,
+        AERO => {
+            g.shared = Glass {
+                transparency: 65,
+                gloss: 80,
+            };
+            a.top_bar_blur = true;
+            g.disable_flyout_blur = false;
+        }
+        RESET => {
+            *g = GlassTheme::default();
+            a.top_bar_blur = AppearanceConfig::default().top_bar_blur;
+        }
+        _ => {
+            let shared = g.shared;
+            if let Some(slot) = panel(g, id) {
+                *slot = slot.is_none().then_some(shared);
+            }
+        }
+    }
+}
+
+fn set_value(a: &mut AppearanceConfig, id: u32, value: f32) {
+    if id == HEIGHT {
+        a.top_bar_height = value.round() as u32;
+        return;
+    }
+    let base = id / 10 * 10;
+    let g = &mut a.glass;
+    let style = if base == SHARED {
+        &mut g.shared
+    } else if let Some(Some(style)) = panel(g, base) {
+        style
+    } else {
+        return;
+    };
+    let percent = value.round().clamp(0.0, 100.0) as u8;
+    match id - base {
+        1 => style.transparency = percent,
+        2 => style.gloss = percent,
+        _ => {}
+    }
+}
+
 impl Page for TopBarPage {
     fn cards(&self) -> Vec<Card> {
-        let config = config_store::current();
-        vec![Card::new(vec![
-            Row::new(ROW_HEIGHT, "Height")
-                .with_description("How tall the top bar is")
-                .with_glyph(glyph::RESIZE)
-                .with_control(Control::Slider {
-                    value: config.appearance.top_bar_height as f32,
-                    min: 24.0,
-                    max: 48.0,
-                    unit: "px",
-                }),
-            Row::new(ROW_BLUR, "Blur")
-                .with_description("Let the desktop show through the bar")
-                .with_glyph(glyph::BACKDROP)
-                .with_control(Control::Toggle { on: config.appearance.top_bar_blur }),
-        ])]
+        cards_for(&config_store::current().appearance)
     }
-
     fn on_activate(&mut self, id: u32) {
-        if id == ROW_BLUR {
-            let current = config_store::current().appearance.top_bar_blur;
-            config_store::update(|c| c.appearance.top_bar_blur = !current);
-        }
+        config_store::update(|c| activate(&mut c.appearance, id));
     }
-
     fn on_value(&mut self, id: u32, value: f32) {
-        if id == ROW_HEIGHT {
-            config_store::update(|c| c.appearance.top_bar_height = value.round() as u32);
-        }
+        config_store::update(|c| set_value(&mut c.appearance, id, value));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn aero_preserves_custom_panels_and_reset_leaves_layout_alone() {
+        let mut a = AppearanceConfig::default();
+        set_value(&mut a, HEIGHT, 40.0);
+        activate(&mut a, CONTROL);
+        set_value(&mut a, CONTROL + 1, 12.0);
+        activate(&mut a, AERO);
+        assert!(a.top_bar_blur);
+        assert_eq!(a.glass.shared.transparency, 65);
+        assert_eq!(a.glass.control_center.unwrap().transparency, 12);
+        activate(&mut a, CONTROL);
+        assert_eq!(a.glass.control_center, None);
+        activate(&mut a, DOCK);
+        assert_eq!(a.glass.dock, Some(a.glass.shared));
+        activate(&mut a, RESET);
+        assert_eq!(a.glass, GlassTheme::default());
+        assert_eq!(a.top_bar_height, 40);
     }
 }

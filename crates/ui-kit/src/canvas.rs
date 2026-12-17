@@ -53,6 +53,10 @@ pub trait Canvas {
     /// Direct2D one exists.
     fn fill_round_rect_alpha(&mut self, rect: RECT, radius: i32, color: COLORREF, alpha: f32);
 
+    /// Optional glass reflection. Opaque backends keep the flat base fill.
+    fn glass_reflection(&mut self, _rect: RECT, _radius: i32, _strength: f32) {}
+
+
     /// Strokes a rounded rectangle just inside `rect`.
     fn stroke_round_rect(&mut self, rect: RECT, radius: i32, color: COLORREF, width: f32);
 
@@ -442,6 +446,10 @@ impl Canvas for D2DCanvas<'_> {
 
     fn fill_round_rect_alpha(&mut self, rect: RECT, radius: i32, color: COLORREF, alpha: f32) {
         crate::gpu::fill_rounded_rect_alpha(self.ctx, Self::rect(rect), radius as f32, color.0, alpha);
+    }
+
+    fn glass_reflection(&mut self, rect: RECT, radius: i32, strength: f32) {
+        crate::gpu::glass_reflection(self.ctx, Self::rect(rect), radius as f32, strength);
     }
 
     fn stroke_round_rect(&mut self, rect: RECT, radius: i32, color: COLORREF, width: f32) {

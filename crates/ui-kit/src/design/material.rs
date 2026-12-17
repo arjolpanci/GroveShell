@@ -1,11 +1,11 @@
 //! Windows 11 backdrop material for the shell's own windows (spec §3.1):
-//! Mica behind the bar, Acrylic behind the flyouts, DWM-drawn round corners
+//! Optional Acrylic behind the bar and flyouts, DWM-drawn round corners
 //! and shadow on the flyouts, and the immersive dark-mode flag that tints
 //! all of it to match the active theme.
 
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
@@ -25,12 +25,11 @@ pub enum Surface {
     Window,
 }
 
-/// Mica for the bar, Acrylic for flyouts — matching what Windows itself
-/// puts behind its own equivalents.
-pub fn backdrop_for(surface: Surface) -> DWM_SYSTEMBACKDROP_TYPE {
+pub fn backdrop_for(surface: Surface, blur: bool) -> DWM_SYSTEMBACKDROP_TYPE {
     match surface {
-        Surface::Bar | Surface::Window => DWMSBT_MAINWINDOW,
-        Surface::Flyout => DWMSBT_TRANSIENTWINDOW,
+        Surface::Window => DWMSBT_MAINWINDOW,
+        Surface::Bar | Surface::Flyout if blur => DWMSBT_TRANSIENTWINDOW,
+        _ => DWMSBT_NONE,
     }
 }
 
@@ -58,8 +57,12 @@ pub fn dark_mode_flag(light: bool) -> BOOL {
 /// (spec §3.3). A `false` return tells the caller to fall back to the
 /// legacy blur-behind path and keep painting its own rounded corners.
 pub fn apply(hwnd: HWND, surface: Surface) -> bool {
+    apply_with_blur(hwnd, surface, true)
+}
+
+pub fn apply_with_blur(hwnd: HWND, surface: Surface, blur: bool) -> bool {
     let dark = dark_mode_flag(state::light_theme());
-    let backdrop = backdrop_for(surface);
+    let backdrop = backdrop_for(surface, blur);
     let corner = corner_for(surface);
 
     // SAFETY: each call passes a pointer to a live local of exactly the
@@ -94,19 +97,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bar_gets_mica_and_flyouts_get_acrylic() {
-        // Mica (DWMSBT_MAINWINDOW = 2) is for long-lived chrome tied to
-        // the desktop; Acrylic (DWMSBT_TRANSIENTWINDOW = 3) is what
-        // Windows 11 uses behind its own transient flyouts.
-        assert_eq!(backdrop_for(Surface::Bar).0, 2);
-        assert_eq!(backdrop_for(Surface::Flyout).0, 3);
+    fn blur_switches_both_shell_surfaces_between_acrylic_and_none() {
+        for surface in [Surface::Bar, Surface::Flyout] {
+            assert_eq!(backdrop_for(surface, true), DWMSBT_TRANSIENTWINDOW);
+            assert_eq!(backdrop_for(surface, false), DWMSBT_NONE);
+        }
     }
 
     #[test]
     fn an_app_window_gets_mica_and_rounded_corners() {
-        // The settings window is ordinary desktop chrome: the same Mica
-        // the bar gets, but rounded like every other app window.
-        assert_eq!(backdrop_for(Surface::Window).0, 2);
+        assert_eq!(backdrop_for(Surface::Window, true).0, 2);
         assert_eq!(corner_for(Surface::Window).0, 2);
     }
 

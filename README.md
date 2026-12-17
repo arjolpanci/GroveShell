@@ -116,6 +116,18 @@ runs. The Home page shows whether the shell's processes are running and has a
 Quit button that stops the shell and restores the Windows taskbar and Start
 menu. About shows the version, checks for updates, and links to the project.
 
+In **Settings > Appearance**, choose **Aero glass** for a glossy Windows
+accent tint with Acrylic blur, or adjust transparency and gloss separately.
+The top bar, Control Center, calendar, and dock share these values. Turn on
+**Customize transparency and gloss** in any panel to give it its own values.
+Turn it off to follow the shared settings again. Applying Aero preserves
+custom values. **Reset** clears them and restores the default blur switches.
+
+Transparency controls the panel tint. At 100% the tint disappears, while
+gloss and Windows Acrylic can still show. Turn off blur for a clear view of
+the desktop. The dock uses tint and gloss only. High contrast and the GDI
+fallback keep backgrounds opaque. Activities has its own wallpaper blur.
+
 GroveShell follows the Windows accent color and supports high contrast,
 reduced motion, and per-monitor DPI scaling. Compatibility rules can exclude
 apps from workspace management; the

@@ -3,7 +3,7 @@
 //! `bar.rs` owns the bar's layout, hit-testing, and the GDI painter that
 //! remains the fallback on machines without the GPU path. This module is
 //! the second painter, and it exists for one reason: GDI has no alpha
-//! channel, so every pixel it writes is opaque and the Mica backdrop
+//! channel, so every pixel it writes is opaque and the configured backdrop
 //! behind the bar can never show through. Painting the same bar into a
 //! DirectComposition surface — which is premultiplied-alpha — lets the bar
 //! clear itself to transparent and let the system material *be* its
@@ -122,10 +122,12 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
     let surface = unsafe { &*surface };
 
     super::gpu::redraw(surface, |ctx| {
-        // Clear to alpha 0 rather than filling a background: this is what
-        // lets the Mica backdrop be the bar's background. The GDI painter
-        // has to fill, which is exactly why it cannot be translucent.
         super::gpu::clear_transparent(ctx);
+        super::glass::paint(
+            &mut super::canvas::D2DCanvas::new(ctx, dpi),
+            RECT { left: 0, top: 0, right: snapshot.width, bottom: bar_h },
+            0, super::glass::Panel::Bar,
+        );
 
         let text = super::design::color::text();
         // Text stays at the shell's body size whatever the bar height, as
@@ -267,7 +269,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
 }
 
 /// Creates one bar window, with a composition surface when the GPU path
-/// is available, and applies the Mica backdrop.
+/// is available, and applies the configured backdrop.
 ///
 /// `WS_EX_NOREDIRECTIONBITMAP` is what makes the backdrop visible: it
 /// drops the window's opaque GDI redirection bitmap, which DWM would
@@ -332,8 +334,8 @@ pub(crate) fn create_bar_window(
         surface = None;
     }
 
-    // Mica, plus the immersive dark-mode tint. Harmless when the window
+    // The backdrop and immersive dark-mode tint are harmless when the window
     // is opaque: the attribute is simply not visible there.
-    super::design::material::apply(hwnd, super::design::material::Surface::Bar);
+    super::apply_surface_material(hwnd, super::design::material::Surface::Bar);
     Ok((hwnd, surface))
 }

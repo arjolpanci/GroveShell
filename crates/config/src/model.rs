@@ -103,6 +103,7 @@ pub struct AppearanceConfig {
     pub animation_scale: f32,
     pub dock_icon_size: u32,
     pub dock_alignment: String,
+    pub glass: GlassTheme,
     pub top_bar_blur: bool,
     pub overview_blur: bool,
     pub reduced_motion: bool,
@@ -122,6 +123,7 @@ impl Default for AppearanceConfig {
             animation_scale: 1.0,
             dock_icon_size: 44,
             dock_alignment: "center".to_string(),
+            glass: GlassTheme::default(),
             top_bar_blur: false,
             overview_blur: false,
             reduced_motion: false,
@@ -334,4 +336,29 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Percentages affect the background only. An absent override follows shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glass {
+    pub transparency: u8,
+    pub gloss: u8,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Self { transparency: 22, gloss: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlassTheme {
+    pub shared: Glass,
+    pub bar: Option<Glass>,
+    pub control_center: Option<Glass>,
+    pub calendar: Option<Glass>,
+    pub dock: Option<Glass>,
+    pub disable_flyout_blur: bool,
 }

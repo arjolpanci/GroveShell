@@ -50,7 +50,7 @@ pub(crate) struct BarWindow {
     pub(crate) monitor: String,
     /// The bar's DirectComposition surface, when the GPU path is
     /// available. `None` means this bar paints through the GDI fallback
-    /// in `bar::paint_bar` and is opaque — the Mica backdrop can only
+    /// in `bar::paint_bar` and is opaque — the Acrylic backdrop can only
     /// show through the Direct2D painter (`bar_gpu`), because GDI has no
     /// alpha channel.
     pub(crate) gpu: Option<GpuSurface>,

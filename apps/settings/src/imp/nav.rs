@@ -14,7 +14,7 @@ pub(crate) struct NavItem {
 pub(crate) const NAV_ITEMS: &[NavItem] = &[
     NavItem { label: "Home", glyph: glyph::HOME },
     NavItem { label: "Dock", glyph: glyph::DOCK },
-    NavItem { label: "Top Bar", glyph: glyph::RESIZE },
+    NavItem { label: "Appearance", glyph: glyph::BACKDROP },
     NavItem { label: "Activities", glyph: glyph::OVERVIEW },
     NavItem { label: "Input", glyph: glyph::INPUT },
     NavItem { label: "Accessibility", glyph: glyph::ACCESSIBILITY },
@@ -26,6 +26,7 @@ pub(crate) const NAV_ITEMS: &[NavItem] = &[
 /// The nav index of the page called `page` (`"search"`), as named by
 /// `--page` or a `settings.show` request.
 pub(crate) fn nav_index_for(page: &str) -> Option<usize> {
+    let page = if page.eq_ignore_ascii_case("Top Bar") { "Appearance" } else { page };
     NAV_ITEMS.iter().position(|item| item.label.eq_ignore_ascii_case(page))
 }
 

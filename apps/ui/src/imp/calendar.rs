@@ -33,9 +33,6 @@ const CAL_CHEVRON_SIZE: i32 = 20;
 const CAL_WEEKDAY_HEIGHT: i32 = 20;
 /// The "Notifications" caption above the notification area.
 const CAL_NOTIF_HEADER_HEIGHT: i32 = 28;
-/// Opacity of the card on the Direct2D backend — the same value Quick
-/// Settings uses, so the two flyouts read as one material.
-const CAL_CARD_ALPHA: f32 = 0.78;
 
 /// Every rectangle the calendar draws, at one DPI.
 ///
@@ -289,12 +286,7 @@ fn render_calendar(c: &mut dyn Canvas, dpi: u32) {
     // The card itself. On the Direct2D backend the surface was cleared to
     // alpha 0, so this translucent fill is what lets the Acrylic behind
     // the window show through; on GDI it is simply opaque.
-    c.fill_round_rect_alpha(
-        l.card,
-        scaled(super::design::metrics::RADIUS_CARD, dpi),
-        COLORREF(super::design::color::surface_base()),
-        CAL_CARD_ALPHA,
-    );
+    super::glass::paint(c, l.card, scaled(super::design::metrics::RADIUS_CARD, dpi), super::glass::Panel::Calendar);
 
     // Month and year, with a chevron either side.
     c.set_text_color(COLORREF(super::design::color::text()));

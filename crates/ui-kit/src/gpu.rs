@@ -750,6 +750,36 @@ pub fn fill_rounded_rect_alpha(
     }
 }
 
+/// A bright inner edge and a smooth reflection with a sharp horizon.
+pub(crate) fn glass_reflection(ctx: &ID2D1DeviceContext, rect: D2D_RECT_F, radius: f32, strength: f32) {
+    use windows::Win32::Graphics::Direct2D::{
+        Common::{D2D1_GRADIENT_STOP, D2D_POINT_2F}, ID2D1RenderTarget, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    };
+    let rim = 1.0 / (rect.bottom - rect.top).max(4.0);
+    let stops = [(0.0, 0.65), (rim, 0.26), (0.46, 0.10), (0.465, 0.0), (0.82, 0.0), (1.0, 0.07)]
+        .map(|(position, alpha)| {
+            let mut color = colorref_to_d2d(0xFFFFFF);
+            color.a = alpha * strength;
+            D2D1_GRADIENT_STOP { position, color }
+        });
+    let properties = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: rect.left, y: rect.top },
+        endPoint: D2D_POINT_2F { x: rect.left, y: rect.bottom },
+    };
+    // SAFETY: the target is inside BeginDraw/EndDraw. All input arrays and
+    // brush properties live through the synchronous Direct2D calls.
+    unsafe {
+        let target: &ID2D1RenderTarget = ctx;
+        let Ok(collection) = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+            return;
+        };
+        if let Ok(brush) = target.CreateLinearGradientBrush(&properties, None, &collection) {
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, &brush);
+        }
+    }
+}
+
 pub fn fill_rounded_rect(ctx: &ID2D1DeviceContext, rect: D2D_RECT_F, radius: f32, colorref: u32) {
     // SAFETY: `ctx` is a live device context between `BeginDraw`/`EndDraw`.
     unsafe {

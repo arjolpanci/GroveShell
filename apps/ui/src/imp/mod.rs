@@ -51,6 +51,7 @@ mod state;
 mod taskbar;
 mod thumbnails;
 mod theme;
+mod glass;
 mod tray;
 mod tray_icons;
 mod tray_overflow;
@@ -154,6 +155,7 @@ pub fn main() -> Result<()> {
     state::set_dock_config(config.appearance.dock_icon_size as i32, &config.appearance.dock_alignment);
     state::set_dock_features(&config.dock);
     state::set_bar_height_config(config.appearance.top_bar_height as i32);
+    glass::configure(&config.appearance);
     state::set_compat_a11y_config(config.appearance.high_contrast, &config.compatibility.ignore);
     state::set_overview_appearance(config.appearance.overview_blur, &config.appearance.dock_mode);
     design::color::refresh_accent();
@@ -275,7 +277,6 @@ pub fn main() -> Result<()> {
                 bar_height,
             )
             .map_err(Error::Windows)?;
-            let bar_gpu_is_none = bar_gpu.is_none();
 
             // Register this bar as a top-edge AppBar (the same
             // mechanism the Windows taskbar uses) so it reserves its
@@ -305,14 +306,6 @@ pub fn main() -> Result<()> {
             CombineRgn(region, region, top_square, RGN_OR);
             let _ = DeleteObject(top_square);
             SetWindowRgn(bar_hwnd, region, true);
-
-            // The backdrop is applied by `create_bar_window`. The legacy
-            // blur-behind stays only as the pre-22621 fallback, and only
-            // for a bar that never got a composition surface — with one,
-            // the Direct2D painter plus Mica supersede it entirely.
-            if bar_gpu_is_none {
-                set_blur_behind(bar_hwnd, config.appearance.top_bar_blur);
-            }
 
             bars.push(BarWindow {
                 hwnd: bar_hwnd,
@@ -564,8 +557,8 @@ pub fn main() -> Result<()> {
         // (spec §3). No legacy fallback here: before this, flyouts had no
         // material at all, so an older Windows simply keeps the painted
         // card and the software corner/shadow it already had.
-        design::material::apply(calendar_hwnd, design::material::Surface::Flyout);
-        design::material::apply(quick_settings_hwnd, design::material::Surface::Flyout);
+        apply_surface_material(calendar_hwnd, design::material::Surface::Flyout);
+        apply_surface_material(quick_settings_hwnd, design::material::Surface::Flyout);
 
         let bar_hwnds: Vec<HWND> = bars.iter().map(|b| b.hwnd).collect();
 
@@ -918,7 +911,7 @@ fn invalidate_all_shell_windows() {
 /// `DWMWA_USE_IMMERSIVE_DARK_MODE` is a per-window attribute that has to be
 /// set again for DWM to re-tint the material.
 ///
-/// The bar takes Mica; the two flyouts take Acrylic. Overviews are left
+/// The bar and flyouts can use Acrylic. Overviews are left
 /// alone — they are full-screen surfaces that paint their own dimmed
 /// backdrop and are out of this pass's scope.
 fn reapply_shell_materials() {
@@ -938,24 +931,11 @@ fn reapply_shell_materials() {
     }
 }
 
-/// Applies the Windows 11 material to one shell window, falling back to the
-/// legacy blur-behind path when the backdrop attribute is unsupported
-/// (spec §3.1).
-///
-/// When the system backdrop *is* applied it supersedes
-/// `appearance.top_bar_blur`: the material already provides the
-/// translucency that setting used to ask for.
 fn apply_surface_material(hwnd: HWND, surface: design::material::Surface) {
-    if design::material::apply(hwnd, surface) {
-        return;
+    let blur = glass::blur(surface);
+    if !design::material::apply_with_blur(hwnd, surface, blur) {
+        set_blur_behind(hwnd, blur);
     }
-    let blur = STATE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .map(|st| st.config.appearance.top_bar_blur)
-            .unwrap_or(false)
-    });
-    set_blur_behind(hwnd, blur);
 }
 
 /// Binds the `groveshell-ui` pipe and, on each `config.reload` message,
@@ -1044,7 +1024,7 @@ unsafe extern "system" fn wndproc(
         WM_PAINT => match role {
             Role::Bar { is_primary, monitor } => {
                 // A bar with a composition surface paints through
-                // `bar_gpu`, which can be translucent over Mica; one
+                // `bar_gpu`, which can be translucent over Acrylic; one
                 // without falls back to the opaque GDI painter. The paint
                 // still has to be validated either way, or Windows would
                 // keep resending WM_PAINT forever.
@@ -1537,6 +1517,7 @@ unsafe extern "system" fn wndproc(
                 state::set_dock_config(new_config.appearance.dock_icon_size as i32, &new_config.appearance.dock_alignment);
                 state::set_dock_features(&new_config.dock);
                 state::set_bar_height_config(new_config.appearance.top_bar_height as i32);
+                glass::configure(&new_config.appearance);
                 state::set_compat_a11y_config(new_config.appearance.high_contrast, &new_config.compatibility.ignore);
                 state::set_overview_appearance(new_config.appearance.overview_blur, &new_config.appearance.dock_mode);
                 let touchpad_gestures = new_config.input.touchpad_gestures;
@@ -1550,21 +1531,18 @@ unsafe extern "system" fn wndproc(
                 if touchpad_was.is_some_and(|was| was != touchpad_gestures) {
                     apply_touchpad_gestures(hwnd, touchpad_gestures);
                 }
-                // Re-run blur (idempotent: re-enabling an already-enabled
-                // blur, or "enabling" with fEnable now false via a second
-                // DwmEnableBlurBehindWindow call, both work correctly).
-                let (bars_snapshot, overviews_snapshot, blur_bar, new_bar_height) = STATE.with(|s| {
+                reapply_shell_materials();
+                invalidate_all_shell_windows();
+                let (bars_snapshot, overviews_snapshot, new_bar_height) = STATE.with(|s| {
                     let state = s.borrow();
                     let st = state.as_ref();
                     (
                         st.map(|st| st.bars.iter().map(|b| (b.hwnd, b.rect)).collect::<Vec<_>>()).unwrap_or_default(),
                         st.map(|st| st.overviews.values().map(|o| o.hwnd).collect::<Vec<_>>()).unwrap_or_default(),
-                        st.map(|st| st.config.appearance.top_bar_blur).unwrap_or(false),
                         st.map(|st| st.config.appearance.top_bar_height).unwrap_or(BAR_HEIGHT as u32),
                     )
                 });
                 for (bar_hwnd, bar_rect) in &bars_snapshot {
-                    set_blur_behind(*bar_hwnd, blur_bar);
 
                     // Resize the live bar window to the new height: keep
                     // its existing x/y/width (the AppBar-assigned rect

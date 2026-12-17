@@ -48,9 +48,6 @@ const DOCK_TIMER_INTERVAL_MS: u32 = motion::FRAME_INTERVAL_MS;
 /// autohidden dock (96-DPI band).
 const REVEAL_BAND: i32 = 3;
 
-/// Opacity of the dock panel's fill. Translucent enough to read as glass
-/// over the wallpaper, opaque enough to keep icon contrast.
-const DOCK_PANEL_ALPHA: f32 = 0.72;
 
 /// Custom AppBar callback message the shell registers with `ABM_NEW` for an
 /// `"always"` dock, so Windows can notify it of edge/position recalculation
@@ -682,7 +679,7 @@ impl DockWindow {
         // rect, and this window is much larger than the visible panel
         // (headroom for the wave), so the material would paint a large
         // rectangle around the dock. The panel paints its own translucent
-        // fill instead — see `DOCK_PANEL_ALPHA`.
+        // fill instead — see `glass::paint_dock`.
 
         let mut autohide = AutoHide::new();
         autohide.force(if autohidden { RevealPhase::Hidden } else { RevealPhase::Shown });
@@ -976,14 +973,7 @@ impl DockWindow {
             // this window's whole rect, and the window is much larger than
             // the panel to leave headroom for the wave, so the material
             // would show as a big rectangle around the dock.
-            gpu::fill_rounded_rect_alpha(
-                ctx,
-                panel_rect,
-                radius,
-                super::design::color::surface_raised(),
-                DOCK_PANEL_ALPHA,
-            );
-            gpu::stroke_rounded_rect(ctx, panel_rect, radius, super::design::color::stroke(), 0.6, 1.0);
+            super::glass::paint_dock(ctx, self.dpi, panel_rect, radius);
 
             // No hover plate behind the icon: the magnification itself is
             // the hover feedback (macOS-style). A plate drawn at the

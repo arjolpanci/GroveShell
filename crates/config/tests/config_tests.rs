@@ -117,6 +117,8 @@ fn save_then_load_round_trips_exactly() {
     let mut config = Config::default();
     config.general.start_with_windows = true;
     config.appearance.animation_scale = 0.5;
+    config.appearance.glass.shared.gloss = 80;
+    config.appearance.glass.bar = Some(groveshell_config::Glass { transparency: 65, gloss: 20 });
 
     save(&path, &config).expect("save should succeed");
     let loaded = load(&path).expect("load should succeed");

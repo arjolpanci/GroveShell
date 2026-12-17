@@ -703,7 +703,7 @@ pub(crate) fn paint_dash(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
         // against this same geometry (`dock::dash_hit`), so the ring and
         // the click always land on the icon drawn under the pointer.
         let geo = super::dock::dash_geometry(monitor, &ov.dock_apps, &ov.dock_wave);
-        gpu::fill_rounded_rect(ctx, geo.bar, dock_radius, super::design::color::surface_raised());
+        super::glass::paint_dock(ctx, dpi, geo.bar, dock_radius);
 
         // GNOME/macOS-dash-style divider between the pinned section
         // (left) and the running-but-unpinned section (right), if

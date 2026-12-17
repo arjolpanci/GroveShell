@@ -216,10 +216,6 @@ fn retarget_height(hwnd: HWND) {
     }
 }
 
-/// Opacity of the card on the Direct2D backend. Opaque enough to keep
-/// text and toggles legible over a busy wallpaper, sheer enough that the
-/// Acrylic behind it is clearly doing something.
-const QS_CARD_ALPHA: f32 = 0.78;
 const QS_CARD_RADIUS: i32 = 8;
 const QS_ICON_SIZE: i32 = 20;
 
@@ -365,7 +361,7 @@ fn current_layout(dpi: u32) -> PanelLayout {
 /// Same `render_panel` as the GDI path — only the `Canvas` differs. The
 /// surface is cleared to alpha 0 first so the DWM Acrylic behind the
 /// window shows through wherever the card does not paint, and the card
-/// itself is drawn at `QS_CARD_ALPHA`.
+/// itself is drawn with the shared glass theme.
 pub(crate) fn paint_quick_settings_gpu(hwnd: HWND) {
     // SAFETY: plain query on a live window.
     let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
@@ -446,12 +442,7 @@ fn render_panel(c: &mut dyn Canvas, dpi: u32) {
     // ignores the alpha and fills opaque. Mid-transition it covers both
     // pages; the window, easing between their heights, clips the rest.
     let card = leaving.as_ref().map_or(l.card, |(_, old)| union(l.card, old.card));
-    c.fill_round_rect_alpha(
-        card,
-        scaled(QS_CARD_RADIUS, dpi),
-        COLORREF(super::design::color::surface_raised()),
-        QS_CARD_ALPHA,
-    );
+    super::glass::paint(c, card, scaled(QS_CARD_RADIUS, dpi), super::glass::Panel::ControlCenter);
     c.set_font_size(super::design::typography::BODY_PX * 7 / 6);
 
     match leaving {
