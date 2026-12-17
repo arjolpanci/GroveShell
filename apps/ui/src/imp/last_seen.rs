@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    CopyImage, GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, PostMessageW, GA_ROOT, IMAGE_BITMAP, IMAGE_FLAGS, WM_APP,
 };
 
@@ -49,6 +49,8 @@ const MINIMIZE_MAX_SIDE: i32 = 2048;
 const PW_RENDERFULLCONTENT: u32 = 2;
 
 pub(crate) struct Captured {
+    pid: u32,
+    started: Instant,
     hwnd: isize,
     width: i32,
     height: i32,
@@ -56,13 +58,25 @@ pub(crate) struct Captured {
     insets: RECT,
 }
 
-/// A kept picture: its size, its GDI bitmap, and how far the window's
-/// rect reached past the visible frame the picture shows, per side.
-type Kept = (i32, i32, isize, RECT);
+impl Drop for Captured {
+    fn drop(&mut self) {
+        // SAFETY: this capture owns its bitmap. Consumers get a copy.
+        unsafe {
+            let _ = DeleteObject(HBITMAP(self.bitmap as *mut _));
+        }
+    }
+}
+
+fn owner(hwnd: isize) -> u32 {
+    let mut pid = 0;
+    // SAFETY: plain query. A closed window leaves pid zero.
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
+    pid
+}
 
 thread_local! {
     /// window -> its latest picture. UI thread only.
-    static STORE: RefCell<HashMap<isize, Kept>> = RefCell::new(HashMap::new());
+    static STORE: RefCell<HashMap<isize, Captured>> = RefCell::new(HashMap::new());
 }
 
 /// Whether the window in front should be captured now, `since_focus`
@@ -179,6 +193,11 @@ pub(crate) fn visible_part(window: RECT, frame: RECT) -> RECT {
 
 /// `hwnd`'s visible frame, shrunk to fit `max_side`.
 fn capture(hwnd: HWND, max_side: i32) -> Option<Captured> {
+    let started = Instant::now();
+    let pid = owner(hwnd.0 as isize);
+    if pid == 0 {
+        return None;
+    }
     // SAFETY: create-select-draw-restore on locally created GDI objects;
     // the full-size bitmap is freed here, the shrunk one is returned.
     unsafe {
@@ -196,7 +215,7 @@ fn capture(hwnd: HWND, max_side: i32) -> Option<Captured> {
         let part = visible_part(rect, if framed { frame } else { rect });
         let (pw, ph) = (part.right - part.left, part.bottom - part.top);
         let (sw, sh) = fit_within(pw, ph, max_side);
-        if sw == 0 || w <= 0 || h <= 0 {
+        if sw == 0 || sh == 0 || w <= 0 || h <= 0 {
             return None;
         }
         let screen = GetDC(None);
@@ -207,10 +226,12 @@ fn capture(hwnd: HWND, max_side: i32) -> Option<Captured> {
         let small_dc = CreateCompatibleDC(screen);
         let small = CreateCompatibleBitmap(screen, sw, sh);
         let old_small = SelectObject(small_dc, small);
-        if printed {
+        let copied = if printed && !small.is_invalid() && !full.is_invalid() {
             SetStretchBltMode(small_dc, HALFTONE);
-            let _ = StretchBlt(small_dc, 0, 0, sw, sh, full_dc, part.left, part.top, pw, ph, SRCCOPY);
-        }
+            StretchBlt(small_dc, 0, 0, sw, sh, full_dc, part.left, part.top, pw, ph, SRCCOPY).as_bool()
+        } else {
+            false
+        };
         SelectObject(small_dc, old_small);
         SelectObject(full_dc, old_full);
         let _ = DeleteDC(small_dc);
@@ -219,21 +240,17 @@ fn capture(hwnd: HWND, max_side: i32) -> Option<Captured> {
         ReleaseDC(None, screen);
         // The window may have been minimized while it was being captured,
         // which leaves a blank picture: better none than a blank one.
-        if !printed || IsIconic(hwnd).as_bool() {
+        if !copied || IsIconic(hwnd).as_bool() {
             let _ = DeleteObject(small);
             return None;
         }
         let insets = RECT { left: part.left, top: part.top, right: w - part.right, bottom: h - part.bottom };
-        Some(Captured { hwnd: hwnd.0 as isize, width: sw, height: sh, bitmap: small.0 as isize, insets })
+        Some(Captured { pid, started, hwnd: hwnd.0 as isize, width: sw, height: sh, bitmap: small.0 as isize, insets })
     }
 }
 
 fn post(captured: Captured) {
     let Some(bar) = super::state::primary_bar_hwnd() else {
-        // SAFETY: not handed to anyone; ours to free.
-        unsafe {
-            let _ = DeleteObject(HBITMAP(captured.bitmap as *mut _));
-        }
         return;
     };
     let boxed = Box::into_raw(Box::new(captured));
@@ -241,8 +258,7 @@ fn post(captured: Captured) {
     // posting fails.
     unsafe {
         if PostMessageW(bar, WM_LAST_SEEN, WPARAM(0), LPARAM(boxed as isize)).is_err() {
-            let captured = Box::from_raw(boxed);
-            let _ = DeleteObject(HBITMAP(captured.bitmap as *mut _));
+            drop(Box::from_raw(boxed));
         }
     }
 }
@@ -251,20 +267,31 @@ fn post(captured: Captured) {
 pub(crate) fn on_message(lparam: LPARAM) {
     // SAFETY: `lparam` carries a `Box<Captured>` from `post`, received once.
     let captured = unsafe { Box::from_raw(lparam.0 as *mut Captured) };
-    let previous = STORE.with(|s| {
-        s.borrow_mut().insert(captured.hwnd, (captured.width, captured.height, captured.bitmap, captured.insets))
-    });
-    if let Some((_, _, old, _)) = previous {
-        // SAFETY: the replaced bitmap was this store's alone.
-        unsafe {
-            let _ = DeleteObject(HBITMAP(old as *mut _));
-        }
+    keep(*captured);
+}
+
+fn keep(captured: Captured) {
+    if owner(captured.hwnd) != captured.pid {
+        return;
     }
+    STORE.with(|s| {
+        let mut store = s.borrow_mut();
+        // A queued preview can arrive after a newer minimize capture.
+        if store.get(&captured.hwnd).is_some_and(|old| {
+            old.pid == captured.pid && old.started >= captured.started
+        }) {
+            return;
+        }
+        store.insert(captured.hwnd, captured);
+    });
 }
 
 /// A copy of `hwnd`'s kept picture, owned by the caller.
 pub(crate) fn copy_of(hwnd: isize) -> Option<(i32, i32, isize)> {
-    let (w, h, bitmap, _) = STORE.with(|s| s.borrow().get(&hwnd).copied())?;
+    let pid = owner(hwnd);
+    let (w, h, bitmap) = STORE.with(|s| {
+        s.borrow().get(&hwnd).filter(|c| c.pid == pid).map(|c| (c.width, c.height, c.bitmap))
+    })?;
     // SAFETY: `bitmap` is a live bitmap owned by the store; the copy is new.
     let copy = unsafe {
         CopyImage(windows::Win32::Foundation::HANDLE(bitmap as *mut _), IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0)).ok()?
@@ -278,42 +305,44 @@ pub(crate) fn copy_of(hwnd: isize) -> Option<(i32, i32, isize)> {
 /// tens of milliseconds, so only for that moment.
 pub(crate) fn capture_now(hwnd: isize) {
     let Some(captured) = capture(HWND(hwnd as *mut _), MINIMIZE_MAX_SIDE) else { return };
-    let previous =
-        STORE.with(|s| s.borrow_mut().insert(hwnd, (captured.width, captured.height, captured.bitmap, captured.insets)));
-    if let Some((_, _, old, _)) = previous {
-        // SAFETY: the replaced bitmap was this store's alone.
-        unsafe {
-            let _ = DeleteObject(HBITMAP(old as *mut _));
-        }
-    }
+    keep(captured);
 }
 
-/// How far `hwnd`'s rect reached past the visible frame its kept picture
-/// shows, per side, when the picture was taken.
+/// Insets from the same window that supplied the snapshot.
 pub(crate) fn frame_insets(hwnd: isize) -> Option<RECT> {
-    STORE.with(|s| s.borrow().get(&hwnd).map(|kept| kept.3))
+    let pid = owner(hwnd);
+    STORE.with(|s| s.borrow().get(&hwnd).filter(|c| c.pid == pid).map(|c| c.insets))
 }
 
-/// Forgets pictures of windows that no longer exist.
+/// Keep minimized and hidden windows regardless of how long they sit idle.
 pub(crate) fn drop_closed() {
-    STORE.with(|s| {
-        s.borrow_mut().retain(|&hwnd, &mut (_, _, bitmap, _)| {
-            // SAFETY: plain query; the bitmap is ours to free.
-            let alive = unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() };
-            if !alive {
-                unsafe {
-                    let _ = DeleteObject(HBITMAP(bitmap as *mut _));
-                }
-            }
-            alive
-        })
-    });
+    STORE.with(|s| s.borrow_mut().retain(|&hwnd, c| owner(hwnd) == c.pid));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn delayed_preview_cannot_replace_a_newer_snapshot() {
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        // SAFETY: query only. Null bitmap placeholders own no GDI resources.
+        let hwnd = unsafe { GetDesktopWindow() }.0 as isize;
+        let pid = owner(hwnd);
+        assert_ne!(pid, 0);
+        let now = Instant::now();
+        let snapshot = |started, pid, left| Captured {
+            hwnd, pid, started, width: 1, height: 1, bitmap: 0,
+            insets: RECT { left, ..Default::default() },
+        };
+        keep(snapshot(now, pid, 7));
+        keep(snapshot(now - Duration::from_secs(1), pid, 2));
+        keep(snapshot(now + Duration::from_secs(1), pid.wrapping_add(1), 3));
+        drop_closed();
+        assert_eq!(frame_insets(hwnd).unwrap().left, 7);
+        STORE.with(|s| s.borrow_mut().clear());
+    }
 
     #[test]
     fn a_window_is_captured_once_focus_settles_then_refreshed() {

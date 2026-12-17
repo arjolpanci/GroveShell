@@ -10,7 +10,7 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, ShowWindow, SW_HIDE, SW_SHOW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+    FindWindowExW, GetClassNameW, IsWindowVisible, ShowWindow, ShowWindowAsync, SW_HIDE, SW_SHOW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
@@ -62,10 +62,8 @@ use groveshell_common::taskbar_state;
 /// that reservation on any AppBar recalculation (which is also how an
 /// explicit `SPI_SETWORKAREA` kept getting reverted). Switching the
 /// taskbar to *auto-hide* state first (`ABM_SETSTATE`) makes Explorer
-/// itself release the reservation; the `SW_HIDE` on top keeps it from
-/// ever popping in. The pre-existing state is saved and restored at
-/// clean shutdown, and a 1-second watchdog re-hides it if Explorer
-/// re-shows it (see the `CLOCK_TIMER_ID` handler).
+/// itself release the reservation. Explorer can still reveal the hidden
+/// window on edge hover, so we handle show events and keep a timer fallback.
 pub(crate) fn set_windows_taskbar_visible(visible: bool) {
     let path = taskbar_state::path().ok();
     if visible {
@@ -95,6 +93,24 @@ pub(crate) fn set_windows_taskbar_visible(visible: bool) {
     set_taskbar_windows_visible(visible);
 }
 
+/// Explorer may reveal a taskbar while the pointer is over the dock.
+/// The workspace hook skips our own process (including our tray host)
+/// and is removed before the taskbar is restored. Never block a frame
+/// waiting for Explorer to process the hide.
+pub(crate) fn on_window_shown(hwnd: HWND) {
+    let mut class = [0u16; 64];
+    // SAFETY: the buffer lives through the query. A stale HWND fails harmlessly.
+    unsafe {
+        let len = GetClassNameW(hwnd, &mut class) as usize;
+        let name = &class[..len];
+        if (name == w!("Shell_TrayWnd").as_wide() || name == w!("Shell_SecondaryTrayWnd").as_wide())
+            && IsWindowVisible(hwnd).as_bool()
+        {
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        }
+    }
+}
+
 /// Just the `ShowWindow` half of [`set_windows_taskbar_visible`] —
 /// also used by the periodic re-hide watchdog.
 pub(crate) fn set_taskbar_windows_visible(visible: bool) {
@@ -105,7 +121,9 @@ pub(crate) fn set_taskbar_windows_visible(visible: bool) {
     unsafe {
         // Explorer's, not the notification-area host of the same class.
         if let Some(tray) = super::tray_icons::explorer_tray() {
-            let _ = ShowWindow(tray, cmd);
+            if visible || IsWindowVisible(tray).as_bool() {
+                let _ = ShowWindow(tray, cmd);
+            }
         }
         let mut previous = HWND(std::ptr::null_mut());
         while let Ok(next) =
@@ -114,7 +132,9 @@ pub(crate) fn set_taskbar_windows_visible(visible: bool) {
             if next.0.is_null() {
                 break;
             }
-            let _ = ShowWindow(next, cmd);
+            if visible || IsWindowVisible(next).as_bool() {
+                let _ = ShowWindow(next, cmd);
+            }
             previous = next;
         }
     }

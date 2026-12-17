@@ -1,7 +1,7 @@
 //! Desktop dock icons that bounce: while their app is starting, and when
 //! one of its windows asks for attention.
 //!
-//! A launch bounces until the app's first window shows up, or for ten
+//! A launch lifts once, then makes smaller hops while waiting up to ten
 //! seconds at most. An attention request bounces three times and then
 //! leaves a glow behind the icon until the window is brought forward.
 //! Bounces are keyed by the dock entry's identity (see
@@ -36,6 +36,36 @@ struct Entry {
     key: String,
     started: Instant,
     kind: Kind,
+    ready: Option<Instant>,
+}
+
+const FIRST_HOP_MS: f32 = 360.0;
+const LAND_MS: f32 = 160.0;
+
+impl Entry {
+    fn launch_offset(&self, now: Instant) -> f32 {
+        let ms = now.duration_since(self.started).as_secs_f32() * 1000.0;
+        // A fast open still gets one complete gesture. The squared sine
+        // has zero velocity at both ends, including the change of height.
+        if ms < FIRST_HOP_MS {
+            return (std::f32::consts::PI * ms / FIRST_HOP_MS).sin().powi(2);
+        }
+        let waiting = ms - FIRST_HOP_MS;
+        let hop = bounce_offset(waiting, 1.0).powi(2);
+        let fade = self.ready.map_or(1.0, |at| {
+            let t = (now.duration_since(at).as_secs_f32() * 1000.0 / LAND_MS).min(1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        });
+        0.45 * hop * fade
+    }
+
+    fn launch_active(&self, now: Instant) -> bool {
+        let age = now.duration_since(self.started);
+        age < LAUNCH_TIMEOUT && self.ready.is_none_or(|at| {
+            age.as_secs_f32() * 1000.0 < FIRST_HOP_MS
+                || now.duration_since(at).as_secs_f32() * 1000.0 < LAND_MS
+        })
+    }
 }
 
 /// The icons bouncing now.
@@ -52,7 +82,7 @@ impl Bounces {
 
     fn start(&mut self, key: String, now: Instant, kind: Kind) {
         self.entries.retain(|e| !(e.key == key && e.kind == kind));
-        self.entries.push(Entry { key, started: now, kind });
+        self.entries.push(Entry { key, started: now, kind, ready: None });
     }
 
     pub(crate) fn start_launch(&mut self, key: String, now: Instant) {
@@ -63,9 +93,11 @@ impl Bounces {
         self.start(key, now, Kind::Attention);
     }
 
-    /// The app's window has appeared: its launch bounce is over.
-    pub(crate) fn stop_launch(&mut self, key: &str) {
-        self.entries.retain(|e| !(e.key == key && e.kind == Kind::Launch));
+    /// Repeated dock ticks must not restart the landing.
+    pub(crate) fn stop_launch(&mut self, key: &str, now: Instant) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.kind == Kind::Launch && e.key == key) {
+            e.ready.get_or_insert(now);
+        }
     }
 
     /// The window asking for attention has been brought forward.
@@ -82,14 +114,14 @@ impl Bounces {
     /// Drops launches that never got a window.
     pub(crate) fn prune(&mut self, now: Instant) {
         self.entries
-            .retain(|e| e.kind != Kind::Launch || now.duration_since(e.started) <= LAUNCH_TIMEOUT);
+            .retain(|e| e.kind != Kind::Launch || e.launch_active(now));
     }
 
     fn moving(&self, e: &Entry, now: Instant) -> bool {
         let elapsed = now.duration_since(e.started);
         !self.reduced
             && match e.kind {
-                Kind::Launch => elapsed <= LAUNCH_TIMEOUT,
+                Kind::Launch => e.launch_active(now),
                 Kind::Attention => elapsed.as_secs_f32() * 1000.0 < ATTENTION_HOPS * PERIOD_MS,
             }
     }
@@ -99,7 +131,10 @@ impl Bounces {
         self.entries
             .iter()
             .filter(|e| e.key == key && self.moving(e, now))
-            .map(|e| bounce_offset(now.duration_since(e.started).as_secs_f32() * 1000.0, 1.0))
+            .map(|e| match e.kind {
+                Kind::Launch => e.launch_offset(now),
+                Kind::Attention => bounce_offset(now.duration_since(e.started).as_secs_f32() * 1000.0, 1.0),
+            })
             .fold(0.0, f32::max)
     }
 
@@ -163,7 +198,7 @@ pub(crate) fn start_launch(key: String) {
 }
 
 pub(crate) fn stop_launch(key: &str) {
-    with(|b| b.stop_launch(key));
+    with(|b| b.stop_launch(key, Instant::now()));
 }
 
 pub(crate) fn offset(key: &str) -> f32 {
@@ -337,9 +372,24 @@ mod tests {
         let mut b = Bounces::new(false);
         b.start_launch("a".into(), t);
         b.start_attention("b".into(), t);
-        b.stop_launch("a");
-        assert_eq!(b.offset("a", at(t, 300)), 0.0);
+        b.stop_launch("a", t);
+        assert!(b.offset("a", at(t, 180)) > 0.99);
+        assert_eq!(b.offset("a", at(t, 400)), 0.0);
         assert!(b.offset("b", at(t, 300)) > 0.0);
+    }
+
+    #[test]
+    fn slow_launch_lands_without_snapping_or_restarting() {
+        let t = Instant::now();
+        let mut b = Bounces::new(false);
+        b.start_launch("a".into(), t);
+        let peak = b.offset("a", at(t, 660));
+        assert!(peak > 0.4 && peak < 0.5);
+        b.stop_launch("a", at(t, 660));
+        assert_eq!(b.offset("a", at(t, 660)), peak);
+        b.stop_launch("a", at(t, 740));
+        assert!(b.offset("a", at(t, 740)) < peak);
+        assert!(!b.any_active(at(t, 830)));
     }
 
     #[test]

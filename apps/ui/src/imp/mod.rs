@@ -1726,14 +1726,9 @@ unsafe extern "system" fn wndproc(
                         // then redrawn on top of the flash).
                         let _ = InvalidateRect(primary, None, false);
                     }
-                    // Explorer re-shows an auto-hidden taskbar on edge
-                    // hover or the Win key; while this shell runs it
-                    // should stay gone.
-                    if let Some(tray) = tray_icons::explorer_tray() {
-                        if IsWindowVisible(tray).as_bool() {
-                            set_taskbar_windows_visible(false);
-                        }
-                    }
+                    // Backstop missed show events, including a secondary
+                    // taskbar revealed while the primary stays hidden.
+                    set_taskbar_windows_visible(false);
                 }
                 _ => {}
             }

@@ -384,6 +384,10 @@ unsafe extern "system" fn win_event_proc(
     if hwnd.0.is_null() || id_object != 0 || id_child != 0 {
         return;
     }
+    const EVENT_OBJECT_SHOW: u32 = 0x8002;
+    if event == EVENT_OBJECT_SHOW {
+        super::taskbar::on_window_shown(hwnd);
+    }
     if event == 0x0003 {
         on_foreground_changed(hwnd);
     } else {

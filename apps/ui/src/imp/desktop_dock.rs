@@ -324,7 +324,7 @@ pub(crate) fn drop_slot_at(dock: HWND, x: i32, y: i32) -> super::dock_drop::Drop
 pub(crate) struct DockIcon {
     /// The icon at rest, with the dock shown, in screen coordinates.
     pub(crate) rect: RECT,
-    pub(crate) icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
+    pub(crate) key: String,
 }
 
 /// A desktop dock's icons at rest, published whenever its contents
@@ -334,9 +334,9 @@ pub(crate) struct DockIcon {
 struct Layout {
     dock: isize,
     monitor: RECT,
-    /// Each app's windows, its executable, its icon, and its icon's rect
+    /// Each app's windows, its executable, its bounce key, and its icon's rect
     /// on screen.
-    apps: Vec<(Vec<isize>, Option<String>, Option<std::rc::Rc<super::app_icons::AppIcon>>, RECT)>,
+    apps: Vec<(Vec<isize>, Option<String>, String, RECT)>,
 }
 
 thread_local! {
@@ -355,7 +355,7 @@ fn find_icon(layouts: &[Layout], hwnd: isize, exe: Option<&str>, monitor: RECT) 
         .iter()
         .find(|a| a.0.contains(&hwnd))
         .or_else(|| layout.apps.iter().find(|a| exe.is_some() && a.1.as_deref() == exe))?;
-    Some(DockIcon { rect: app.3, icon: app.2.clone() })
+    Some(DockIcon { rect: app.3, key: app.2.clone() })
 }
 
 /// Whether the autohide dock on `monitor` is being held up.
@@ -531,6 +531,7 @@ pub(crate) struct DockWindow {
     bin_full: bool,
     /// How many icons were glowing for attention at the last frame.
     glows: usize,
+    was_bouncing: bool,
     /// Intellihide's last look: whether no window covers the revealed
     /// dock, so it may stay up.
     uncovered: bool,
@@ -695,6 +696,7 @@ impl DockWindow {
             extra_icons,
             bin_full: super::dock_extras::recycle_bin_full(),
             glows: 0,
+            was_bouncing: false,
             uncovered: false,
             work,
             dpi,
@@ -806,7 +808,7 @@ impl DockWindow {
                     right: self.base_left + slot.right.round() as i32,
                     bottom: self.base_top + slot.bottom.round() as i32,
                 };
-                (app.windows.clone(), exe, app.icon.clone(), rect)
+                (app.windows.clone(), exe, super::dock::bounce_key(app), rect)
             })
             .collect();
         let dock = self.hwnd.0 as isize;
@@ -1391,11 +1393,15 @@ impl DockWindow {
             super::dock_bounce::retain_attention(&alive);
         }
         let glows = super::dock_bounce::glow_count();
-        let bouncing = super::dock_bounce::any_active() || std::mem::replace(&mut self.glows, glows) != glows;
+        // Repaint the landing frame even after the pointer has left.
+        let active = super::dock_bounce::any_active();
+        let bouncing = std::mem::replace(&mut self.was_bouncing, active) || active;
+        let glow_changed = std::mem::replace(&mut self.glows, glows) != glows;
         if wave_changed
             || moved
             || overview_moving
             || bouncing
+            || glow_changed
             || self.autohide.is_animating()
             || self.cursor_x.is_some()
         {
@@ -1791,8 +1797,8 @@ mod tests {
         let icon_a = RECT { left: 900, top: 1000, right: 948, bottom: 1048 };
         let icon_b = RECT { left: 2820, top: 1000, right: 2868, bottom: 1048 };
         let layouts = vec![
-            Layout { dock: 1, monitor: a, apps: vec![(vec![7], Some("app.exe".into()), None, icon_a)] },
-            Layout { dock: 2, monitor: b, apps: vec![(vec![8], Some("app.exe".into()), None, icon_b)] },
+            Layout { dock: 1, monitor: a, apps: vec![(vec![7], Some("app.exe".into()), "app".into(), icon_a)] },
+            Layout { dock: 2, monitor: b, apps: vec![(vec![8], Some("app.exe".into()), "app".into(), icon_b)] },
         ];
         // A window of the app on monitor B goes into B's icon, matched by
         // executable, whichever dock published last.

@@ -20,7 +20,6 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::rc::Rc;
 use std::time::Instant;
 
 use windows::core::w;
@@ -33,7 +32,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use super::app_icons::AppIcon;
 use super::design::motion;
 use super::gpu::{self, GpuSurface};
 
@@ -82,8 +80,8 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 pub(crate) fn genie_strips(from: RECT, to: RECT, t: f32, strips: usize) -> Vec<(f32, f32, f32)> {
     let (fl, ft, fr, fb) = (from.left as f32, from.top as f32, from.right as f32, from.bottom as f32);
     let (tl, tt, tr, tb) = (to.left as f32, to.top as f32, to.right as f32, to.bottom as f32);
-    let bend = smoothstep(0.0, 0.4, t);
-    let slide = smoothstep(0.3, 1.0, t);
+    let bend = smoothstep(0.0, 0.48, t);
+    let slide = smoothstep(0.18, 1.0, t);
     let reach = (tb - ft).max(1.0);
     (0..=strips)
         .map(|i| {
@@ -126,30 +124,35 @@ pub(crate) fn minimize_target(on_dock_monitor: bool, icon: Option<RECT>, monitor
     }
 }
 
-/// What the effect shows.
-enum Source {
-    /// The window's last picture: its size and a GDI bitmap this module
-    /// owns, turned into a Direct2D bitmap on the first frame.
-    Picture { width: i32, height: i32, bitmap: isize, d2d: Option<ID2D1Bitmap> },
-    /// No picture was ever taken: the app's icon stands in, and only
-    /// scales.
-    Icon(Rc<AppIcon>),
+/// Only a real window snapshot can cover the window during a handoff.
+struct Source {
+    width: i32,
+    height: i32,
+    bitmap: isize,
+    d2d: Option<ID2D1Bitmap>,
 }
 
 impl Drop for Source {
     fn drop(&mut self) {
-        if let Source::Picture { bitmap, .. } = self {
-            // SAFETY: the bitmap is a copy this module owns.
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HBITMAP(
-                    *bitmap as *mut c_void,
-                ));
-            }
+        // SAFETY: the bitmap is a copy this module owns.
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HBITMAP(
+                self.bitmap as *mut c_void,
+            ));
         }
     }
 }
 
+// Let the real icon show through as the last few rows converge.
+// On restore, keep the snapshot solid while the app repaints, then
+// dissolve it over the live window during the rest of the linger.
+fn picture_opacity(t: f32, since_restore_ms: f32) -> f32 {
+    (1.0 - smoothstep(0.80, 1.0, t))
+        * (1.0 - smoothstep(90.0, RESTORE_LINGER_MS as f32, since_restore_ms))
+}
+
 struct Run {
+    owner: isize,
     source: Source,
     /// The window's rect and the target's, in screen coordinates.
     window: RECT,
@@ -157,7 +160,8 @@ struct Run {
     genie: bool,
     /// Coming out of the icon rather than going in.
     reverse: bool,
-    started: Instant,
+    initial_progress: f32,
+    started: Option<Instant>,
     duration_ms: u32,
     then: Option<Box<dyn FnOnce()>>,
     /// When the effect reached its end: its last frame stays up until
@@ -167,9 +171,14 @@ struct Run {
 }
 
 impl Run {
-    fn progress(&self) -> f32 {
-        (self.started.elapsed().as_millis() as f32 / self.duration_ms.max(1) as f32).min(1.0)
+    fn progress(&self, now: Instant) -> f32 {
+        frame_progress(self.initial_progress, self.started, now, self.duration_ms)
     }
+}
+
+fn frame_progress(initial: f32, started: Option<Instant>, now: Instant, duration_ms: u32) -> f32 {
+    let elapsed = started.map_or(0.0, |start| now.saturating_duration_since(start).as_secs_f32());
+    (initial + elapsed * 1000.0 / duration_ms.max(1) as f32).min(1.0)
 }
 
 /// The click-through window over one monitor that the effect plays on.
@@ -227,7 +236,7 @@ fn create_overlay(monitor: RECT) -> Option<Overlay> {
 
 /// Plays `run` on `monitor`'s overlay, or hands it back when there is no
 /// overlay to play it on.
-fn play(monitor: RECT, run: Run) -> Result<(), Run> {
+fn play(monitor: RECT, mut run: Run) -> Result<(), Run> {
     let hwnd = OVERLAYS.with(|o| {
         let mut overlays = o.borrow_mut();
         if !overlays.iter().any(|ov| ov.monitor == monitor) {
@@ -238,6 +247,18 @@ fn play(monitor: RECT, run: Run) -> Result<(), Run> {
     let Some(hwnd) = hwnd else { return Err(run) };
     OVERLAYS.with(|o| {
         if let Some(overlay) = o.borrow_mut().iter_mut().find(|ov| ov.hwnd == hwnd) {
+            // A second dock click must not leave a second copy of the
+            // same window playing over the first.
+            if let Some(index) = overlay.runs.iter().position(|old| old.owner == run.owner) {
+                let old = overlay.runs.remove(index);
+                if old.finished_at.is_none() && old.genie == run.genie {
+                    let p = old.progress(Instant::now());
+                    run.initial_progress = if old.reverse == run.reverse { p } else { 1.0 - p };
+                    run.source = old.source;
+                    run.target = old.target;
+                    run.window = old.window;
+                }
+            }
             overlay.runs.push(run);
         }
     });
@@ -287,6 +308,7 @@ fn draw_genie(
     picture: &ID2D1Bitmap,
     pw: f32,
     ph: f32,
+    opacity: f32,
     rows: &[(f32, f32, f32)],
     origin: RECT,
 ) {
@@ -308,10 +330,15 @@ fn draw_genie(
             interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
         };
         let Ok(brush) = ctx.CreateBitmapBrush(picture, Some(&props), None) else { return };
+        brush.SetOpacity(opacity);
         for (i, pair) in rows.windows(2).enumerate() {
             let (top, bottom) = (pair[0], pair[1]);
-            // A hair of overlap keeps seams between bands from showing.
-            let (y0, y1) = (top.0 - oy, bottom.0 - oy + 0.5);
+            // Shared pixel boundaries keep antialiasing on the outer
+            // contour without double-blending adjacent translucent rows.
+            let (y0, y1) = ((top.0 - oy).round(), (bottom.0 - oy).round());
+            if y1 <= y0 {
+                continue;
+            }
             let Ok(geometry) = factory.CreatePathGeometry() else { continue };
             let Ok(sink) = geometry.Open() else { continue };
             sink.BeginFigure(D2D_POINT_2F { x: top.1 - ox, y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
@@ -329,14 +356,18 @@ fn draw_genie(
             let left = (top.1 + bottom.1) / 2.0 - ox;
             let width = ((top.2 + bottom.2) / 2.0 - ox - left).max(0.01);
             let sx = width / pw.max(1.0);
-            let sy = (y1 - y0).max(0.01) / band;
+            // Keep sampling continuous even as the raster edges round.
+            // Shear the texture along the band's centre line.
+            let sy = (bottom.0 - top.0) / band;
+            let shift = ((bottom.1 - top.1) + (bottom.2 - top.2)) * 0.5;
+            let shear = shift / band;
             brush.SetTransform(&Matrix3x2 {
                 M11: sx,
                 M12: 0.0,
-                M21: 0.0,
+                M21: shear,
                 M22: sy,
-                M31: left,
-                M32: y0 - i as f32 * band * sy,
+                M31: left - (i as f32 + 0.5) * shift,
+                M32: top.0 - oy - i as f32 * band * sy,
             });
             ctx.FillGeometry(&geometry, &brush, None);
         }
@@ -349,38 +380,45 @@ fn frame(hwnd: HWND) {
     let finished: Vec<Box<dyn FnOnce()>> = OVERLAYS.with(|o| {
         let mut overlays = o.borrow_mut();
         let Some(overlay) = overlays.iter_mut().find(|ov| ov.hwnd == hwnd) else { return Vec::new() };
+        if overlay.runs.is_empty() {
+            return Vec::new();
+        }
+        // Sample once so a slow draw cannot skip the final frame.
+        let now = Instant::now();
         let origin = overlay.monitor;
         if let Some(surface) = overlay.gpu.as_ref() {
             let runs = &mut overlay.runs;
             gpu::redraw(surface, |ctx| {
                 gpu::clear_transparent(ctx);
                 for run in runs.iter_mut() {
-                    let p = run.progress();
-                    let t = motion::ease_in_out_cubic(if run.reverse { 1.0 - p } else { p });
-                    match &mut run.source {
-                        Source::Icon(icon) => {
-                            icon.draw(ctx, d2d(scale_rect(run.window, run.target, t), origin));
-                        }
-                        Source::Picture { width, height, bitmap, d2d: made } => {
-                            if made.is_none() {
-                                *made = gpu::bitmap_from_hbitmap_opaque(
-                                    ctx,
-                                    windows::Win32::Graphics::Gdi::HBITMAP(*bitmap as *mut c_void),
-                                );
-                            }
-                            let Some(picture) = made.as_ref() else { continue };
-                            let (pw, ph) = (*width as f32, *height as f32);
-                            if run.genie {
-                                let strips = strips_for(run.window.bottom - run.window.top);
-                                let rows = genie_strips(run.window, run.target, t, strips);
-                                draw_genie(ctx, picture, pw, ph, &rows, origin);
-                            } else {
-                                let dest = d2d(scale_rect(run.window, run.target, t), origin);
-                                // SAFETY: as above.
-                                unsafe {
-                                    ctx.DrawBitmap(picture, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                                }
-                            }
+                    let p = run.progress(now);
+                    let phase = if run.reverse { 1.0 - p } else { p };
+                    // The genie already eases its bend and slide separately.
+                    let t = if run.genie { phase } else { motion::ease_in_out_cubic(phase) };
+                    let Source { width, height, bitmap, d2d: made } = &mut run.source;
+                    if made.is_none() {
+                        *made = gpu::bitmap_from_hbitmap_opaque(
+                            ctx,
+                            windows::Win32::Graphics::Gdi::HBITMAP(*bitmap as *mut c_void),
+                        );
+                    }
+                    let Some(picture) = made.as_ref() else { continue };
+                    let (pw, ph) = (*width as f32, *height as f32);
+                    let elapsed = run.finished_at.map_or(0.0, |at| now.duration_since(at).as_secs_f32() * 1000.0);
+                    let opacity = picture_opacity(t, elapsed);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    // The full-size handoff is one undistorted bitmap.
+                    if run.genie && t > 0.0 {
+                        let strips = strips_for(run.window.bottom - run.window.top);
+                        let rows = genie_strips(run.window, run.target, t, strips);
+                        draw_genie(ctx, picture, pw, ph, opacity, &rows, origin);
+                    } else {
+                        let dest = d2d(scale_rect(run.window, run.target, t), origin);
+                        // SAFETY: as above.
+                        unsafe {
+                            ctx.DrawBitmap(picture, Some(&dest), opacity, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                         }
                     }
                 }
@@ -388,23 +426,25 @@ fn frame(hwnd: HWND) {
         }
         // Runs that have just reached their end hand over (a restore
         // shows its window now, under the last frame), then linger.
-        let now = Instant::now();
+        let presented = Instant::now();
         let mut handovers = Vec::new();
         for run in overlay.runs.iter_mut() {
-            if run.finished_at.is_none() && run.progress() >= 1.0 {
-                run.finished_at = Some(now);
+            // Surface setup and the initial upload cost no animation time.
+            if run.started.is_none() {
+                run.started = Some(presented);
+                continue;
+            }
+            if run.finished_at.is_none() && run.progress(now) >= 1.0 {
+                run.finished_at = Some(presented);
                 handovers.extend(run.then.take());
             }
         }
         overlay
             .runs
-            .retain(|r| r.finished_at.is_none_or(|at| now.duration_since(at).as_millis() < r.linger_ms as u128));
+            .retain(|r| r.finished_at.is_none_or(|at| now.saturating_duration_since(at).as_millis() < r.linger_ms as u128));
         if overlay.runs.is_empty() {
-            // Cleared before it hides, so the next effect never opens on
-            // a leftover frame.
-            if let Some(surface) = overlay.gpu.as_ref() {
-                gpu::redraw(surface, gpu::clear_transparent);
-            }
+            // The final picture is already transparent. Avoid a second
+            // compositor commit on the same tick.
             // SAFETY: this module's own window.
             unsafe {
                 let _ = KillTimer(hwnd, FRAME_TIMER);
@@ -504,11 +544,9 @@ fn monitor_of(rect: RECT) -> RECT {
     info.rcMonitor
 }
 
-fn source_for(hwnd: isize, icon: Option<Rc<AppIcon>>) -> Option<Source> {
-    match super::last_seen::copy_of(hwnd) {
-        Some((width, height, bitmap)) => Some(Source::Picture { width, height, bitmap, d2d: None }),
-        None => icon.map(Source::Icon),
-    }
+fn source_for(hwnd: isize) -> Option<Source> {
+    let (width, height, bitmap) = super::last_seen::copy_of(hwnd)?;
+    Some(Source { width, height, bitmap, d2d: None })
 }
 
 fn duration() -> u32 {
@@ -562,20 +600,19 @@ pub(crate) fn on_minimize_start(hwnd: isize) {
     let dpi = super::dock::screen_context(handle).2;
     let size = super::state::scaled(AWAY_SIZE, dpi);
     let (target, toward_icon) = minimize_target(on_dock_monitor, dock.as_ref().map(|d| d.rect), monitor, size);
-    let icon = dock.and_then(|d| d.icon);
-    let Some(source) = source_for(hwnd, icon) else { return };
-    let genie = toward_icon
-        && matches!(source, Source::Picture { .. })
-        && super::state::dock_features().minimize_effect == "genie";
+    let Some(source) = source_for(hwnd) else { return };
+    let genie = toward_icon && super::state::dock_features().minimize_effect == "genie";
     let _ = play(
         monitor,
         Run {
+            owner: hwnd,
             source,
             window,
             target,
             genie,
             reverse: false,
-            started: Instant::now(),
+            initial_progress: 0.0,
+            started: None,
             duration_ms: duration(),
             then: None,
             finished_at: None,
@@ -596,17 +633,24 @@ pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Resul
     let Some(window) = normal_rect(handle) else { return Err(finish) };
     let monitor = monitor_of(window);
     let Some(dock) = super::desktop_dock::icon_for_window(hwnd, monitor) else { return Err(finish) };
-    let Some(source) = source_for(hwnd, dock.icon) else { return Err(finish) };
-    let genie = matches!(source, Source::Picture { .. }) && super::state::dock_features().minimize_effect == "genie";
+    let Some(source) = source_for(hwnd) else {
+        // Tray apps and windows already minimized at shell startup may
+        // have no picture. Restore now and acknowledge the click locally.
+        super::dock_bounce::start_launch(dock.key);
+        return Err(finish);
+    };
+    let genie = super::state::dock_features().minimize_effect == "genie";
     play(
         monitor,
         Run {
+            owner: hwnd,
             source,
             window,
             target: dock.rect,
             genie,
             reverse: true,
-            started: Instant::now(),
+            initial_progress: 0.0,
+            started: None,
             duration_ms: duration(),
             then: Some(finish),
             finished_at: None,
@@ -675,6 +719,40 @@ mod tests {
 
     const FROM: RECT = RECT { left: 200, top: 100, right: 1000, bottom: 700 };
     const TO: RECT = RECT { left: 900, top: 1000, right: 948, bottom: 1048 };
+
+    #[test]
+    fn timing_starts_after_upload_and_preserves_partial_progress() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let later = start + Duration::from_micros(50_500);
+        assert_eq!(frame_progress(0.0, None, later, 400), 0.0);
+        let p = frame_progress(0.0, Some(start), later, 400);
+        assert!((p - 0.12625).abs() < 0.00001);
+        assert_eq!(frame_progress(1.0 - p, None, later, 400), 1.0 - p);
+        assert_eq!(frame_progress(1.0 - p, Some(start), later + Duration::from_millis(1), 400), 1.0);
+    }
+
+    #[test]
+    fn snapshot_fades_only_near_the_icon_or_after_restore() {
+        assert_eq!(picture_opacity(0.0, 0.0), 1.0);
+        assert_eq!(picture_opacity(0.8, 0.0), 1.0);
+        assert!((picture_opacity(0.9, 0.0) - 0.5).abs() < 0.001);
+        assert_eq!(picture_opacity(1.0, 0.0), 0.0);
+        assert_eq!(picture_opacity(0.0, 90.0), 1.0);
+        assert!((picture_opacity(0.0, 125.0) - 0.5).abs() < 0.001);
+        assert_eq!(picture_opacity(0.0, RESTORE_LINGER_MS as f32), 0.0);
+    }
+
+    #[test]
+    fn rows_stay_ordered_throughout_the_slide() {
+        for from in [FROM, RECT { left: 0, top: 0, right: 1920, bottom: 1080 }] {
+            for tick in 0..=100 {
+                let rows = genie_strips(from, TO, tick as f32 / 100.0, MAX_STRIPS);
+                assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+                assert!(rows.iter().all(|&(_, left, right)| left < right));
+            }
+        }
+    }
 
     #[test]
     fn genie_starts_as_the_window() {
