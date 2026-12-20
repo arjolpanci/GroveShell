@@ -2,7 +2,7 @@
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, DT_CENTER, DT_LEFT, DT_SINGLELINE,
+    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, DT_CENTER, DT_SINGLELINE,
     DT_VCENTER,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -185,7 +185,7 @@ pub(crate) fn step_month(hwnd: HWND, delta: i32) {
     }
 }
 
-/// A click inside the flyout. Only the month chevrons are interactive;
+/// A click inside the flyout. The chevrons and notification access prompt are interactive;
 /// anything else is ignored rather than dismissing, so a stray click on
 /// the grid does not close the panel.
 pub(crate) fn on_calendar_click(hwnd: HWND, x: i32, y: i32) {
@@ -197,6 +197,8 @@ pub(crate) fn on_calendar_click(hwnd: HWND, x: i32, y: i32) {
         step_month(hwnd, -1);
     } else if hit(l.next) {
         step_month(hwnd, 1);
+    } else if hit(l.notif_body) {
+        super::notifications::click(hwnd);
     }
 }
 
@@ -335,9 +337,6 @@ fn render_calendar(c: &mut dyn Canvas, dpi: u32) {
         c.text(cell, &day.to_string(), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     }
 
-    // The notifications section: a caption, a hairline, and an honest
-    // empty state. Reading the real feed needs `UserNotificationListener`
-    // and a packaged identity this process does not have.
     c.fill_rect(
         RECT {
             left: l.notif_header.left,
@@ -347,16 +346,7 @@ fn render_calendar(c: &mut dyn Canvas, dpi: u32) {
         },
         COLORREF(super::design::color::stroke()),
     );
-    c.set_text_color(COLORREF(super::design::color::text()));
-    c.set_font_size(super::design::typography::CAPTION_PX);
-    c.text(l.notif_header, "Notifications", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    c.set_text_color(COLORREF(super::design::color::text_muted()));
-    c.set_font_size(super::design::typography::BODY_PX);
-    c.text(
-        RECT { bottom: l.notif_body.top + scaled(28, dpi), ..l.notif_body },
-        "No new notifications",
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
+    super::notifications::paint(c, &l);
 }
 
 /// Paints the flyout through the Direct2D backend, which is the
@@ -495,6 +485,7 @@ pub(crate) fn hide_calendar(restore_focus: bool) {
         // Roll back up rather than vanishing; `tick` hides the window once
         // the phase settles on `Hidden`. Under reduced motion the close is
         // instant and the window is hidden on the next tick immediately.
+        super::notifications::close(hwnd);
         MOTION.with(|m| m.borrow_mut().close());
         SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None);
         if restore_focus && !previous.0.is_null() {
@@ -532,6 +523,7 @@ pub(crate) fn toggle_calendar() {
         }
     });
 
+    super::notifications::open(hwnd, false);
     if super::gpu::is_enabled() {
         STATE.with(|s| {
             let state = s.borrow();

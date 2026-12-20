@@ -1270,6 +1270,10 @@ unsafe extern "system" fn wndproc(
             with_dock_detached(hwnd, |dock| dock.on_wheel(pt.x, delta));
             LRESULT(0)
         }
+        WM_MOUSEWHEEL if role == Role::Calendar => {
+            notifications::scroll(hwnd, if (wparam.0 >> 16) as u16 as i16 > 0 { -1 } else { 1 });
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL if role == Role::QuickSettings => {
             quick_settings::scroll_networks(hwnd, if (wparam.0 >> 16) as u16 as i16 > 0 { -1 } else { 1 });
             LRESULT(0)
@@ -1675,6 +1679,7 @@ unsafe extern "system" fn wndproc(
             match wparam.0 {
                 quick_settings::QS_TIMER_ID if role == Role::QuickSettings => quick_settings::tick(hwnd),
                 calendar::CAL_TIMER_ID if role == Role::Calendar => calendar::tick(hwnd),
+                notifications::TIMER if role == Role::Calendar => notifications::tick(hwnd),
                 notifications::BANNER_TIMER => notifications::retry_banner(hwnd),
                 ANIM_TIMER_ID => {
                     if let Role::Overview { monitor } = role {

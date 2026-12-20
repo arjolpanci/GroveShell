@@ -1,7 +1,26 @@
-//! Position native Windows banners below the primary clock.
-use windows::Win32::Foundation::{HWND, RECT};
+//! Native toast positioning and a read-only, calendar-scoped Windows feed.
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+use windows::core::Result;
+use windows::Foundation::{AsyncStatus, Collections::IVectorView, IAsyncOperation};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    InvalidateRect, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+};
 use windows::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*};
-use super::state::{scaled, STATE};
+use windows::UI::Notifications::{
+    Management::{
+        UserNotificationListener as Listener, UserNotificationListenerAccessStatus as Access,
+    },
+    NotificationKinds, UserNotification,
+};
+
+use super::{
+    calendar::CalLayout,
+    canvas::Canvas,
+    design::{color, typography},
+    state::{scaled, STATE},
+};
 
 fn banner_origin(bar: RECT, width: i32, gap: i32) -> Option<(i32, i32)> {
     let span = bar.right - bar.left;
@@ -106,9 +125,325 @@ pub(super) fn retry_banner(bar: HWND) {
     }
 }
 
+pub(super) const TIMER: usize = 0x4e54;
+const PAGE: usize = 2;
+
+#[derive(PartialEq)]
+struct Item {
+    time: i64,
+    app: String,
+    summary: String,
+}
+
+fn item(n: UserNotification) -> Result<Item> {
+    let app = n
+        .AppInfo()
+        .and_then(|a| a.DisplayInfo()?.DisplayName())
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|_| "Notification".into());
+    let binding = n.Notification()?.Visual()?.Bindings()?.GetAt(0)?;
+    let summary = binding
+        .GetTextElements()?
+        .into_iter()
+        .filter_map(|t| t.Text().ok())
+        .map(|s| {
+            s.to_string_lossy()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+    Ok(Item {
+        time: n.CreationTime()?.UniversalTime,
+        app,
+        summary,
+    })
+}
+
+enum Pending {
+    Permission(IAsyncOperation<Access>),
+    List(IAsyncOperation<IVectorView<UserNotification>>),
+}
+
+#[derive(Default)]
+struct Feed {
+    pending: Option<Pending>,
+    refresh: Option<Instant>,
+    items: Vec<Item>,
+    offset: usize,
+    message: &'static str,
+    can_request: bool,
+}
+
+thread_local! {
+    static GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FEED: RefCell<Feed> = RefCell::new(Feed::default());
+}
+
+impl Feed {
+    fn start(&mut self, request: bool) -> Result<()> {
+        let listener = Listener::Current()?;
+        self.refresh = None;
+        // Some unpackaged Windows hosts return E_INVALIDARG here even
+        // though RequestAccessAsync can provide a definitive answer.
+        let access = match listener.GetAccessStatus() {
+            Ok(status) => status,
+            Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                if GRANTED.get() {
+                    Access::Allowed
+                } else {
+                    Access::Unspecified
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        self.apply_access(access, request)
+    }
+
+    fn apply_access(&mut self, access: Access, request: bool) -> Result<()> {
+        self.can_request = false;
+        GRANTED.set(access == Access::Allowed);
+        match access {
+            Access::Allowed => {
+                self.pending = Some(Pending::List(
+                    Listener::Current()?.GetNotificationsAsync(NotificationKinds::Toast)?,
+                ));
+            }
+            Access::Unspecified if request => {
+                self.message = "Waiting for Windows…";
+                self.pending = Some(Pending::Permission(
+                    Listener::Current()?.RequestAccessAsync()?,
+                ));
+            }
+            Access::Unspecified => {
+                self.items.clear();
+                self.can_request = true;
+                self.message = "Allow notification access";
+            }
+            _ => {
+                self.items.clear();
+                self.message = "Access denied · Use Win+N";
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_items(&mut self, mut items: Vec<Item>, count: u32) -> bool {
+        items.sort_by_key(|i| std::cmp::Reverse(i.time));
+        self.pending = None;
+        self.refresh = Some(Instant::now() + Duration::from_secs(2));
+        self.offset = self.offset.min(items.len().saturating_sub(PAGE));
+        let message = if count == 0 {
+            "No new notifications"
+        } else {
+            "Open Win+N for all notifications"
+        };
+        let changed = self.items != items || self.message != message;
+        self.message = message;
+        self.items = items;
+        changed
+    }
+
+    // Poll only while open. GetResults never waits on the UI thread.
+    fn advance(&mut self) -> Result<bool> {
+        match &self.pending {
+            Some(Pending::Permission(op)) => {
+                if op.Status()? == AsyncStatus::Started {
+                    return Ok(false);
+                }
+                let access = op.GetResults()?;
+                self.pending = None;
+                self.apply_access(access, false)?;
+                Ok(true)
+            }
+            Some(Pending::List(op)) => {
+                if op.Status()? == AsyncStatus::Started {
+                    return Ok(false);
+                }
+                let list = op.GetResults()?;
+                let count = list.Size()?;
+                let items: Vec<_> = list.into_iter().filter_map(|n| item(n).ok()).collect();
+                Ok(self.replace_items(items, count))
+            }
+            None if self.refresh.is_some_and(|t| Instant::now() >= t) => {
+                self.start(false)?;
+                Ok(self.pending.is_none())
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+pub(super) fn open(hwnd: HWND, request: bool) {
+    FEED.with(|f| {
+        f.replace(Feed {
+            message: "Loading notifications…",
+            ..Default::default()
+        })
+    });
+    update(hwnd, |feed| {
+        feed.start(request)?;
+        Ok(true)
+    });
+}
+
+pub(super) fn close(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER);
+    }
+    FEED.with(|f| f.replace(Feed::default()));
+}
+
+pub(super) fn tick(hwnd: HWND) {
+    update(hwnd, Feed::advance);
+}
+
+fn update(hwnd: HWND, action: impl FnOnce(&mut Feed) -> Result<bool>) {
+    let mut feed = FEED.with(|f| f.take());
+    let changed = action(&mut feed).unwrap_or_else(|_| {
+        feed = Feed {
+            message: "Notifications unavailable · Use Win+N",
+            ..Default::default()
+        };
+        true
+    });
+    if !STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.calendar_open)) {
+        return;
+    }
+    // SAFETY: the calendar owns this timer throughout its open lifetime.
+    unsafe {
+        if feed.pending.is_some() {
+            SetTimer(hwnd, TIMER, 150, None);
+        } else if feed.refresh.is_some() {
+            SetTimer(hwnd, TIMER, 2000, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER);
+        }
+        FEED.with(|f| f.replace(feed));
+        if changed {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+pub(super) fn click(hwnd: HWND) {
+    if FEED.with(|f| f.borrow().can_request) {
+        open(hwnd, true);
+    }
+}
+
+pub(super) fn scroll(hwnd: HWND, delta: isize) {
+    update(hwnd, |f| {
+        let old = f.offset;
+        f.offset = old
+            .saturating_add_signed(delta)
+            .min(f.items.len().saturating_sub(PAGE));
+        Ok(old != f.offset)
+    });
+}
+
+pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
+    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+    FEED.with(|f| {
+        let f = f.borrow();
+        let count = f.items.len();
+        let title = if count > PAGE {
+            format!(
+                "Notifications    {}–{} of {}   ·   Scroll",
+                f.offset + 1,
+                f.offset + PAGE,
+                count
+            )
+        } else {
+            "Notifications".into()
+        };
+        c.set_text_color(COLORREF(color::text()));
+        c.set_font_size(typography::CAPTION_PX);
+        c.text(l.notif_header, &title, flags);
+        let body = l.notif_body;
+        let h = (body.bottom - body.top) / PAGE as i32;
+        if count == 0 {
+            c.set_text_color(COLORREF(if f.can_request {
+                color::accent()
+            } else {
+                color::text_muted()
+            }));
+            c.set_font_size(typography::BODY_PX);
+            c.text(
+                RECT {
+                    bottom: body.top + h,
+                    ..body
+                },
+                f.message,
+                flags,
+            );
+        }
+        for (i, n) in f.items.iter().skip(f.offset).take(PAGE).enumerate() {
+            let top = body.top + i as i32 * h;
+            c.set_font_size(typography::CAPTION_PX);
+            c.set_text_color(COLORREF(color::text_muted()));
+            c.text(
+                RECT {
+                    top,
+                    bottom: top + h / 2,
+                    ..body
+                },
+                &n.app,
+                flags,
+            );
+            c.set_font_size(typography::BODY_PX);
+            c.set_text_color(COLORREF(color::text()));
+            c.text(
+                RECT {
+                    top: top + h / 2,
+                    bottom: top + h,
+                    ..body
+                },
+                &n.summary,
+                flags,
+            );
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feed_orders_newest_first_and_clamps_when_notifications_disappear() {
+        let mut feed = Feed::default();
+        let row = |time| Item {
+            time,
+            app: String::new(),
+            summary: String::new(),
+        };
+        feed.replace_items(vec![row(2), row(1), row(3)], 3);
+        assert_eq!(feed.items[0].time, 3);
+        feed.offset = 1;
+        feed.replace_items(vec![row(1)], 1);
+        assert_eq!(feed.offset, 0);
+        feed.replace_items(vec![], 0);
+        assert_eq!(feed.message, "No new notifications");
+        feed.replace_items(vec![], 1);
+        assert!(feed.message.contains("Win+N"));
+    }
+
+    #[test]
+    fn permission_prompt_is_explicit_and_denial_clears_content() {
+        let mut feed = Feed::default();
+        feed.apply_access(Access::Unspecified, false).unwrap();
+        assert!(feed.can_request && feed.pending.is_none());
+        feed.items.push(Item {
+            time: 0,
+            app: String::new(),
+            summary: String::new(),
+        });
+        feed.apply_access(Access::Denied, false).unwrap();
+        assert!(!feed.can_request && feed.items.is_empty());
+    }
+
     #[test]
     fn banner_follows_bar_on_offset_monitor() {
         let bar = RECT {

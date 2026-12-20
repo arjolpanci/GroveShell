@@ -25,6 +25,8 @@ serde_json = { workspace = true }
 windows-core = { workspace = true }
 windows = { workspace = true, features = [
   "implement",
+  "ApplicationModel",
+  "UI_Notifications_Management",
   "Devices_Radios",
   "Foundation_Collections",
   "Foundation_Numerics",

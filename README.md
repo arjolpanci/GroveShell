@@ -86,6 +86,18 @@ status pill that opens the control center.
 
 ![The calendar flyout](media/calendar.png)
 
+### Windows notifications
+
+Click the clock to see recent Windows notifications below the calendar.
+If prompted, click **Allow notification access** and approve the Windows
+request. Scroll to see older entries. The list refreshes while the calendar
+is open and is discarded on close. Use **Win+N** for actions or when Windows
+doesn't grant access.
+
+GroveShell tries to center native banners below the primary clock while the
+calendar is closed. Windows controls the banners and may keep its usual
+placement on some builds or in unrecognized display languages.
+
 ### Control center
 
 Toggles for Wi-Fi, Bluetooth, dark style, and airplane mode show their state
