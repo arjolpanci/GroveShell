@@ -390,6 +390,7 @@ unsafe extern "system" fn win_event_proc(
     const EVENT_OBJECT_SHOW: u32 = 0x8002;
     if event == EVENT_OBJECT_SHOW {
         super::taskbar::on_window_shown(hwnd);
+        super::notifications::position_banner(hwnd, false);
     }
     if event == 0x0003 {
         on_foreground_changed(hwnd);

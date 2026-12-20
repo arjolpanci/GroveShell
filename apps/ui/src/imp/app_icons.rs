@@ -355,7 +355,7 @@ fn native_size(icon: HICON) -> Option<i32> {
 }
 
 /// Full path of a process's executable.
-fn process_path(pid: u32) -> Option<String> {
+pub(super) fn process_path(pid: u32) -> Option<String> {
     // SAFETY: a stale pid makes `OpenProcess` fail; the handle is closed
     // on every path once opened.
     unsafe {

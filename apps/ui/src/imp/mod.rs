@@ -53,6 +53,7 @@ mod taskbar;
 mod thumbnails;
 mod theme;
 mod glass;
+mod notifications;
 mod tray;
 mod tray_icons;
 mod tray_overflow;
@@ -1674,6 +1675,7 @@ unsafe extern "system" fn wndproc(
             match wparam.0 {
                 quick_settings::QS_TIMER_ID if role == Role::QuickSettings => quick_settings::tick(hwnd),
                 calendar::CAL_TIMER_ID if role == Role::Calendar => calendar::tick(hwnd),
+                notifications::BANNER_TIMER => notifications::retry_banner(hwnd),
                 ANIM_TIMER_ID => {
                     if let Role::Overview { monitor } = role {
                         on_animation_tick(&monitor);
