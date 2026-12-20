@@ -9,7 +9,6 @@ use crate::imp::config_store;
 const HEIGHT: u32 = 1;
 const BAR_BLUR: u32 = 2;
 const FLYOUT_BLUR: u32 = 3;
-const AERO: u32 = 4;
 const RESET: u32 = 5;
 // Each group reserves its base for the override switch and +1/+2 for sliders.
 const SHARED: u32 = 10;
@@ -52,9 +51,6 @@ fn sliders(base: u32, glass: Glass) -> [Row; 2] {
 fn cards_for(a: &AppearanceConfig) -> Vec<Card> {
     let g = a.glass;
     let mut shared = vec![
-        Row::new(AERO, "Aero glass")
-            .with_description("Enable blur and add an accent tint and highlights")
-            .with_control(Control::Action { label: "Apply" }),
         Row::new(RESET, "Default glass")
             .with_description("Restore shared settings and clear panel overrides")
             .with_control(Control::Action { label: "Reset" }),
@@ -118,14 +114,6 @@ fn activate(a: &mut AppearanceConfig, id: u32) {
     match id {
         BAR_BLUR => a.top_bar_blur = !a.top_bar_blur,
         FLYOUT_BLUR => g.disable_flyout_blur = !g.disable_flyout_blur,
-        AERO => {
-            g.shared = Glass {
-                transparency: 65,
-                gloss: 80,
-            };
-            a.top_bar_blur = true;
-            g.disable_flyout_blur = false;
-        }
         RESET => {
             *g = GlassTheme::default();
             a.top_bar_blur = AppearanceConfig::default().top_bar_blur;
@@ -177,13 +165,14 @@ impl Page for TopBarPage {
 mod tests {
     use super::*;
     #[test]
-    fn aero_preserves_custom_panels_and_reset_leaves_layout_alone() {
+    fn shared_sliders_preserve_custom_panels_and_reset_leaves_layout_alone() {
         let mut a = AppearanceConfig::default();
         set_value(&mut a, HEIGHT, 40.0);
         activate(&mut a, CONTROL);
         set_value(&mut a, CONTROL + 1, 12.0);
-        activate(&mut a, AERO);
-        assert!(a.top_bar_blur);
+        set_value(&mut a, SHARED + 1, 65.0);
+        set_value(&mut a, SHARED + 2, 35.0);
+        assert_eq!(a.glass.shared.gloss, 35);
         assert_eq!(a.glass.shared.transparency, 65);
         assert_eq!(a.glass.control_center.unwrap().transparency, 12);
         activate(&mut a, CONTROL);
