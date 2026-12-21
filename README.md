@@ -32,9 +32,13 @@ choose **genie** under **Settings → Dock → Minimize effect**.
 
 ## Top bar
 
-Click the clock for the calendar and recent notifications. Click the
-status icons to open Control Center for Wi-Fi, Bluetooth, brightness and
-volume. The chevron opens the rest of the system tray.
+Click the clock for the calendar and recent notifications. Choose **Show
+more** or scroll over the list to see older items. Click a notification to
+open its app. **×** dismisses one notification, and **Clear all** clears
+Windows Notification Center. Use **Win + N** for actions such as replies.
+
+Click the status icons to open Control Center for Wi-Fi, Bluetooth,
+brightness and volume. The chevron opens the rest of the system tray.
 
 <p align="center">
   <img src="media/calendar.png" width="42%" alt="Calendar with recent Windows notifications">
