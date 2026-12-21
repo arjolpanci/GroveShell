@@ -126,7 +126,56 @@ pub(super) fn retry_banner(bar: HWND) {
 }
 
 pub(super) const TIMER: usize = 0x4e54;
-const PAGE: usize = 2;
+const COLLAPSED: usize = 2;
+pub(super) const MAX_ROWS: usize = 5;
+pub(super) const ROW_HEIGHT: i32 = 52;
+pub(super) const FOOTER: i32 = 32;
+
+#[derive(Default)]
+struct Expansion {
+    expanded: bool,
+    progress: f32,
+}
+
+impl Expansion {
+    fn step(&mut self, step: f32) -> bool {
+        let old = self.progress;
+        self.progress = if self.expanded {
+            (old + step).min(1.0)
+        } else {
+            (old - step).max(0.0)
+        };
+        old != self.progress
+    }
+
+    fn rows(&self, count: usize, capacity: usize) -> f32 {
+        let base = COLLAPSED.min(capacity);
+        let extra = count.min(capacity).saturating_sub(base);
+        let p = self.progress;
+        base as f32 + extra as f32 * p * p * (3.0 - 2.0 * p)
+    }
+}
+
+fn capacity(hwnd: HWND) -> usize {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the calendar exists across opens and both output buffers are local.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetWindowRect(hwnd, &mut rect).is_err() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return MAX_ROWS;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let space = info.rcWork.bottom - rect.top - scaled(calendar::FIXED_HEIGHT + FOOTER + 6, dpi);
+        (space / scaled(ROW_HEIGHT, dpi)).clamp(1, MAX_ROWS as i32) as usize
+    }
+}
 
 #[derive(PartialEq)]
 struct Item {
@@ -178,6 +227,8 @@ struct Feed {
     refresh: Option<Instant>,
     items: Vec<Item>,
     offset: usize,
+    expansion: Expansion,
+    capacity: usize,
     message: &'static str,
     can_request: bool,
     error: Option<&'static str>,
@@ -189,6 +240,14 @@ thread_local! {
 }
 
 impl Feed {
+    fn page(&self) -> usize {
+        if self.expansion.expanded {
+            self.capacity
+        } else {
+            COLLAPSED.min(self.capacity)
+        }.max(1)
+    }
+
     fn start(&mut self, request: bool) -> Result<()> {
         let listener = Listener::Current()?;
         self.refresh = None;
@@ -240,7 +299,10 @@ impl Feed {
         items.sort_by_key(|i| std::cmp::Reverse(i.time));
         self.pending = None;
         self.refresh = Some(Instant::now() + Duration::from_secs(2));
-        self.offset = self.offset.min(items.len().saturating_sub(PAGE));
+        if items.len() <= COLLAPSED {
+            self.expansion = Expansion::default();
+        }
+        self.offset = self.offset.min(items.len().saturating_sub(self.page()));
         let message = if count == 0 {
             "No new notifications"
         } else {
@@ -283,8 +345,10 @@ impl Feed {
 }
 
 pub(super) fn open(hwnd: HWND, request: bool) {
+    let capacity = capacity(hwnd);
     FEED.with(|f| {
         f.replace(Feed {
+            capacity,
             message: "Loading notifications…",
             ..Default::default()
         })
@@ -329,6 +393,7 @@ fn update(hwnd: HWND, action: impl FnOnce(&mut Feed) -> Result<bool>) {
         }
         FEED.with(|f| f.replace(feed));
         if changed {
+            calendar::content_changed(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -342,12 +407,30 @@ pub(super) enum Target {
     Row(u32),
     Dismiss(u32),
     Clear,
+    Expand,
 }
 
-fn row_rect(body: RECT, i: usize) -> RECT {
-    let height = (body.bottom - body.top) / PAGE as i32;
-    let top = body.top + i as i32 * height;
-    RECT { top, bottom: top + height, ..body }
+pub(super) fn heights(dpi: u32) -> (i32, i32) {
+    FEED.with(|f| {
+        let f = f.borrow();
+        let capacity = f.capacity.max(1);
+        let rows = f.expansion.rows(f.items.len(), capacity);
+        let footer = if f.items.len().min(capacity) > COLLAPSED { scaled(FOOTER, dpi) } else { 0 };
+        ((rows * scaled(ROW_HEIGHT, dpi) as f32).round() as i32, footer)
+    })
+}
+
+pub(super) fn frame() -> bool {
+    use super::design::motion;
+    let ms = motion::effective_ms(180);
+    let step = motion::FRAME_INTERVAL_MS as f32 / ms.max(1) as f32;
+    FEED.with(|f| f.borrow_mut().expansion.step(step))
+}
+
+fn row_rect(l: &CalLayout, i: usize) -> RECT {
+    let height = scaled(ROW_HEIGHT, l.dpi);
+    let top = l.notif_body.top + i as i32 * height;
+    RECT { top, bottom: top + height, ..l.notif_body }
 }
 
 fn clear_rect(l: &CalLayout) -> RECT {
@@ -366,11 +449,17 @@ pub(super) fn hit(l: &CalLayout, x: i32, y: i32) -> Option<Target> {
         if !f.items.is_empty() && calendar::contains(clear_rect(l), x, y) {
             return Some(Target::Clear);
         }
-        if f.can_request && calendar::contains(row_rect(l.notif_body, 0), x, y) {
+        if calendar::contains(l.footer, x, y) {
+            return Some(Target::Expand);
+        }
+        if !calendar::contains(l.notif_body, x, y) {
+            return None;
+        }
+        if f.can_request && calendar::contains(row_rect(l, 0), x, y) {
             return Some(Target::Access);
         }
-        f.items.iter().skip(f.offset).take(PAGE).enumerate().find_map(|(i, n)| {
-            let row = row_rect(l.notif_body, i);
+        f.items.iter().skip(f.offset).take(MAX_ROWS).enumerate().find_map(|(i, n)| {
+            let row = row_rect(l, i);
             if calendar::contains(dismiss_rect(row, l.dpi), x, y) {
                 Some(Target::Dismiss(n.id))
             } else {
@@ -408,6 +497,14 @@ impl Feed {
 pub(super) fn click(hwnd: HWND, target: Target) {
     match target {
         Target::Access => open(hwnd, true),
+        Target::Expand => {
+            FEED.with(|f| {
+                let mut f = f.borrow_mut();
+                f.expansion.expanded = !f.expansion.expanded;
+                f.offset = 0;
+            });
+            calendar::animate(hwnd);
+        }
         Target::Row(id) => {
             // Listener exposes the sender, not the original toast's action.
             // Never interpret notification text as a command or URL.
@@ -446,10 +543,13 @@ pub(super) fn click(hwnd: HWND, target: Target) {
 
 pub(super) fn scroll(hwnd: HWND, delta: isize) {
     update(hwnd, |f| {
+        if !f.expansion.expanded && f.capacity > COLLAPSED {
+            return Ok(false);
+        }
         let old = f.offset;
         f.offset = old
             .saturating_add_signed(delta)
-            .min(f.items.len().saturating_sub(PAGE));
+            .min(f.items.len().saturating_sub(f.page()));
         Ok(old != f.offset)
     });
 }
@@ -469,10 +569,11 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             c.text(clear, "Clear all", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         let body = l.notif_body;
-        let h = (body.bottom - body.top) / PAGE as i32;
+        let h = scaled(ROW_HEIGHT, l.dpi);
+        c.push_clip(body);
         if count == 0 {
             if f.can_request {
-                calendar::highlight(c, row_rect(body, 0), l.dpi, Target::Access);
+                calendar::highlight(c, row_rect(l, 0), l.dpi, Target::Access);
             }
             c.set_text_color(COLORREF(if f.can_request {
                 color::accent()
@@ -489,8 +590,9 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
                 flags,
             );
         }
-        for (i, n) in f.items.iter().skip(f.offset).take(PAGE).enumerate() {
-            let row = row_rect(body, i);
+        for (i, n) in f.items.iter().skip(f.offset).take(MAX_ROWS).enumerate() {
+            let row = row_rect(l, i);
+            if row.top >= body.bottom { break; }
             calendar::highlight(c, row, l.dpi, Target::Row(n.id));
             let top = row.top;
             let dismiss = dismiss_rect(row, l.dpi);
@@ -522,6 +624,27 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
                 flags,
             );
         }
+        c.pop_clip();
+        if l.footer.bottom > l.footer.top {
+            calendar::highlight(c, l.footer, l.dpi, Target::Expand);
+            let mid = (l.footer.top + l.footer.bottom) / 2;
+            let arrow = if f.expansion.progress >= 0.5 {
+                super::glyph::CHEVRON_UP
+            } else {
+                super::glyph::CHEVRON_DOWN
+            };
+            let half = ((f.expansion.progress - 0.5).abs() * scaled(14, l.dpi) as f32).round() as i32;
+            c.set_text_color(COLORREF(color::text()));
+            c.set_font_size(typography::CAPTION_PX);
+            let label = if f.expansion.expanded { "Show less" } else { "Show more" };
+            let center = (l.footer.left + l.footer.right) / 2;
+            let label_rect = RECT { right: l.footer.right - scaled(22, l.dpi), ..l.footer };
+            c.text(label_rect, label, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            let left = center + scaled(28, l.dpi);
+            if half > 0 {
+                c.glyph(RECT { left, right: left + scaled(16, l.dpi), top: mid - half, bottom: mid + half }, arrow);
+            }
+        }
     });
 }
 
@@ -530,7 +653,7 @@ mod tests {
     use super::*;
     #[test]
     fn feed_orders_newest_first_and_clamps_when_notifications_disappear() {
-        let mut feed = Feed::default();
+        let mut feed = Feed { capacity: MAX_ROWS, ..Default::default() };
         let row = |time| Item {
             id: time as u32,
             app_id: String::new(),
@@ -577,6 +700,24 @@ mod tests {
         feed.removed(None);
         assert!(feed.items.is_empty());
         assert_eq!(feed.message, "No new notifications");
+    }
+
+    #[test]
+    fn expansion_is_reversible_and_never_extends_past_content_or_monitor() {
+        let mut e = Expansion::default();
+        assert_eq!(e.rows(8, 5), 2.0);
+        e.expanded = true;
+        assert!(e.step(0.5));
+        assert_eq!(e.rows(8, 5), 3.5);
+        e.expanded = false;
+        assert!(e.step(0.25));
+        assert!(e.rows(8, 5) < 3.5);
+        e.expanded = true;
+        assert!(e.step(1.0));
+        assert!(!e.step(1.0));
+        assert_eq!(e.rows(3, 5), 3.0);
+        assert_eq!(e.rows(30, 4), 4.0);
+        assert_eq!(e.rows(30, 1), 1.0);
     }
 
     #[test]

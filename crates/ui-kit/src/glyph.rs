@@ -12,6 +12,7 @@ pub const ACCESSIBILITY: &str = "\u{E776}";
 pub const HOME: &str = "\u{E80F}";
 pub const ABOUT: &str = "\u{E946}";
 pub const STARTUP: &str = "\u{E7E8}";
+pub const CHEVRON_UP: &str = "\u{E70E}";
 pub const CHEVRON_DOWN: &str = "\u{E70D}";
 pub const CHEVRON_LEFT: &str = "\u{E76B}";
 pub const CHEVRON_RIGHT: &str = "\u{E76C}";
@@ -41,6 +42,7 @@ const ALL: &[(&str, &str)] = &[
     ("HOME", HOME),
     ("ABOUT", ABOUT),
     ("STARTUP", STARTUP),
+    ("CHEVRON_UP", CHEVRON_UP),
     ("CHEVRON_DOWN", CHEVRON_DOWN),
     ("CHEVRON_LEFT", CHEVRON_LEFT),
     ("CHEVRON_RIGHT", CHEVRON_RIGHT),

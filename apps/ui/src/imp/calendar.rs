@@ -16,14 +16,16 @@ use super::overview::close_overview;
 use super::quick_settings::hide_quick_settings;
 use super::canvas::Canvas;
 use super::glyph;
-use super::notifications::Target;
+use super::notifications::{self, Target};
 use groveshell_ui_kit::hover;
 use super::state::{scaled, STATE};
 
 pub(crate) const CAL_WIDTH: i32 = 320;
 pub(crate) const CAL_CALENDAR_HEIGHT: i32 = 300;
-const CAL_NOTIF_HEIGHT: i32 = 140;
-pub(crate) const CAL_HEIGHT: i32 = CAL_CALENDAR_HEIGHT + CAL_NOTIF_HEIGHT;
+pub(super) const FIXED_HEIGHT: i32 = CAL_CALENDAR_HEIGHT + CAL_NOTIF_HEADER_HEIGHT + CAL_PADDING;
+/// Allocate the backing surface once, including slack for independent DPI rounding.
+pub(crate) const CAL_HEIGHT: i32 = FIXED_HEIGHT + notifications::FOOTER
+    + notifications::MAX_ROWS as i32 * notifications::ROW_HEIGHT + 5;
 const CAL_PADDING: i32 = 12;
 const CAL_CELL_HEIGHT: i32 = 34;
 /// Height of the month/year title band at the top of the flyout.
@@ -55,6 +57,7 @@ pub(crate) struct CalLayout {
     pub(crate) cell_height: i32,
     pub(crate) notif_header: RECT,
     pub(crate) notif_body: RECT,
+    pub(crate) footer: RECT,
 }
 
 /// Lays the flyout out at `dpi`.
@@ -65,7 +68,7 @@ pub(crate) struct CalLayout {
 pub(crate) fn cal_layout(dpi: u32) -> CalLayout {
     let pad = scaled(CAL_PADDING, dpi);
     let width = scaled(CAL_WIDTH, dpi);
-    let card = RECT { left: 0, top: 0, right: width, bottom: scaled(CAL_HEIGHT, dpi) };
+    let (body_height, footer_height) = notifications::heights(dpi);
 
     let chevron = scaled(CAL_CHEVRON_SIZE, dpi);
     let header_top = scaled(CAL_HEADER_TOP, dpi);
@@ -117,8 +120,10 @@ pub(crate) fn cal_layout(dpi: u32) -> CalLayout {
         left: pad,
         top: notif_header.bottom,
         right: width - pad,
-        bottom: card.bottom - pad,
+        bottom: notif_header.bottom + body_height,
     };
+    let footer = RECT { top: notif_body.bottom, bottom: notif_body.bottom + footer_height, ..notif_body };
+    let card = RECT { left: 0, top: 0, right: width, bottom: footer.bottom + pad };
 
     CalLayout {
         dpi,
@@ -132,6 +137,7 @@ pub(crate) fn cal_layout(dpi: u32) -> CalLayout {
         cell_height,
         notif_header,
         notif_body,
+        footer,
     }
 }
 
@@ -502,6 +508,9 @@ thread_local! {
     /// The calendar's open/close lifecycle. Shares `flyout::Flyout` with
     /// Quick Settings so both flyouts unroll with one motion system
     /// (spec §5).
+    // Closing discards notification data immediately. Keep just the last
+    // displayed height so an expanded panel rolls up without snapping.
+    static CLOSING_HEIGHT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     static MOTION: std::cell::RefCell<super::flyout::Flyout> =
         std::cell::RefCell::new(super::flyout::Flyout::new());
 }
@@ -511,15 +520,18 @@ thread_local! {
 /// Like Quick Settings, the window's top stays pinned under the bar and
 /// only its height moves. The Direct2D surface is deliberately *not*
 /// resized — it is created once at `CAL_WIDTH x CAL_HEIGHT` and the
-/// window bounds clip the composition, so the content stays laid out
-/// against the fixed `CAL_HEIGHT` while the window grows over it.
+/// window bounds clip the composition to the current list height.
 fn apply_reveal(hwnd: HWND, progress: f32) {
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     };
     // SAFETY: plain query on a live window.
     let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-    let full = scaled(CAL_HEIGHT, dpi);
+    let full = if MOTION.with(|m| m.borrow().phase == super::flyout::FlyoutPhase::Closing) {
+        CLOSING_HEIGHT.with(std::cell::Cell::get)
+    } else {
+        cal_layout(dpi).card.bottom
+    };
     let width = scaled(CAL_WIDTH, dpi);
     let height = MOTION.with(|m| m.borrow().reveal_extent(progress, full));
     // SAFETY: `hwnd` is a live, process-lifetime window; a zero height is
@@ -537,6 +549,12 @@ fn apply_reveal(hwnd: HWND, progress: f32) {
     }
 }
 
+pub(super) fn content_changed(hwnd: HWND) {
+    if MOTION.with(|m| m.borrow().phase == super::flyout::FlyoutPhase::Open) {
+        apply_reveal(hwnd, 1.0);
+    }
+}
+
 /// Advances the reveal one frame. Returns once the flyout has settled, so
 /// the caller can drop the timer and hide the window.
 pub(crate) fn tick(hwnd: HWND) {
@@ -548,8 +566,11 @@ pub(crate) fn tick(hwnd: HWND) {
         }
         Some(m.tick(std::time::Instant::now()))
     });
+    let resized = notifications::frame();
     if let Some(p) = progress {
         apply_reveal(hwnd, p);
+    } else if resized {
+        content_changed(hwnd);
     }
     let glowing = POINTER.with(|p| {
         let mut p = p.borrow_mut();
@@ -558,10 +579,10 @@ pub(crate) fn tick(hwnd: HWND) {
     });
     // SAFETY: all operations target the calendar on its own UI thread.
     unsafe {
-        if glowing {
+        if glowing || resized {
             let _ = InvalidateRect(hwnd, None, false);
         }
-        if !glowing && !MOTION.with(|m| m.borrow().is_animating()) {
+        if !glowing && !resized && !MOTION.with(|m| m.borrow().is_animating()) {
             let _ = KillTimer(hwnd, CAL_TIMER_ID);
         }
         if !MOTION.with(|m| m.borrow().is_visible()) {
@@ -591,6 +612,9 @@ pub(crate) fn hide_calendar(restore_focus: bool) {
         // Roll back up rather than vanishing; `tick` hides the window once
         // the phase settles on `Hidden`. Under reduced motion the close is
         // instant and the window is hidden on the next tick immediately.
+        let mut client = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+        CLOSING_HEIGHT.with(|h| h.set(client.bottom));
         POINTER.with(|p| p.replace(Pointer::default()));
         super::tooltips::destroy(hwnd);
         super::notifications::close(hwnd);
