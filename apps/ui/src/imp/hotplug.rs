@@ -16,7 +16,7 @@ use groveshell_common::{Error, Result};
 use groveshell_window_model::workspace::WorkspaceTracker;
 
 use super::bar::{register_appbar, unregister_appbar};
-use super::monitors::enumerate_monitors;
+use super::monitors::MonitorInfo;
 use super::overview::OverviewInstance;
 use super::state::{scaled, BarWindow, BAR_CORNER_RADIUS, STATE};
 use super::workspaces::unpark_window;
@@ -26,73 +26,51 @@ use super::workspaces::unpark_window;
 /// tracker, and an overview window; any monitor that's now missing has
 /// its windows reassigned to the primary monitor's current workspace
 /// and its bar/tracker/overview torn down.
-pub(crate) fn reconcile_monitors(hinstance: HINSTANCE) -> Result<()> {
-    let monitors = enumerate_monitors();
-    let current_names: Vec<String> = monitors.iter().map(|m| m.device_name.clone()).collect();
-
-    let existing_names: Vec<String> = STATE.with(|s| {
+pub(crate) fn reconcile_monitors(hinstance: HINSTANCE, monitors: &[MonitorInfo]) -> Result<()> {
+    let Some(primary) = monitors.iter().find(|m| m.is_primary) else { return Ok(()) };
+    let existing: Vec<String> = STATE.with(|s| {
         s.borrow().as_ref().map(|st| st.bars.iter().map(|b| b.monitor.clone()).collect()).unwrap_or_default()
     });
 
-    // Computed from the *live* enumeration, not `state.primary_monitor`
-    // (which, if the primary itself is the monitor being disconnected,
-    // still names that same now-gone device) — this is the target every
-    // `remove_monitor` call below must reassign orphaned windows onto.
-    let next_primary: Option<String> = monitors.iter().find(|m| m.is_primary).map(|m| m.device_name.clone());
-
-    // Disconnected: anything tracked that's no longer in the live list.
-    for removed in existing_names.iter().filter(|n| !current_names.contains(n)) {
-        if let Some(np) = &next_primary {
-            remove_monitor(removed, np);
+    // A dock swap can replace every device in one event. Create the destination
+    // tracker before removing any source, and keep the old primary on failure.
+    if !existing.contains(&primary.device_name) {
+        add_monitor(hinstance, primary)?;
+    }
+    let transfer = STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let st = state.as_mut()?;
+        let old = st.primary_bar_hwnd;
+        for bar in &mut st.bars {
+            bar.is_primary = bar.monitor == primary.device_name;
         }
-        // If there's no primary at all in the live list (a transient
-        // zero-monitor state), there's nothing to reassign onto; skip
-        // rather than panic. Should be unreachable in practice.
+        let bar = st.bars.iter().find(|b| b.is_primary)?;
+        st.primary_monitor = primary.device_name.clone();
+        st.primary_bar_hwnd = bar.hwnd;
+        st.primary_bar_rect = bar.rect;
+        super::state::set_primary_bar_hwnd(bar.hwnd);
+        Some((old, bar.hwnd, bar.rect, st.config.input.touchpad_gestures))
+    });
+    if let Some((old, new, rect, touchpad)) = transfer {
+        if old != new {
+            // The former primary may still be connected and own the hotkeys.
+            super::release_primary_bar_extras(old);
+            super::install_primary_bar_extras(new);
+            super::gestures::set_gesture_target(new);
+            if touchpad {
+                super::apply_touchpad_gestures(new, true);
+            }
+            super::tray_icons::attach_bar(new, rect);
+            super::invalidate_all_shell_windows();
+        }
     }
 
-    // Connected: anything live that isn't tracked yet.
-    for monitor in monitors.iter().filter(|m| !existing_names.contains(&m.device_name)) {
+    for removed in existing.iter().filter(|n| !monitors.iter().any(|m| m.device_name == **n)) {
+        remove_monitor(removed, &primary.device_name);
+    }
+    for monitor in monitors.iter().filter(|m| !m.is_primary && !existing.contains(&m.device_name)) {
         add_monitor(hinstance, monitor)?;
     }
-
-    // A surviving monitor's primary status or geometry may have
-    // changed (e.g. the old primary was unplugged and Windows promoted
-    // another one) — refresh `primary_monitor`/`primary_bar_hwnd` to
-    // match reality, and re-arm the primary-bar-owned hotkeys/timers on
-    // the new primary bar if it's actually a different window than
-    // before (its predecessor's hotkeys/timers, if any, died with it
-    // when `remove_monitor` destroyed it).
-    let old_primary_bar_hwnd = STATE.with(|s| s.borrow().as_ref().map(|st| st.primary_bar_hwnd));
-
-    STATE.with(|s| {
-        if let Some(state) = s.borrow_mut().as_mut() {
-            if let Some(primary) = monitors.iter().find(|m| m.is_primary) {
-                state.primary_monitor = primary.device_name.clone();
-                // Every bar's `is_primary` flag drives the clock/Quick
-                // Settings pill rendering and hit-testing (via
-                // `Role::Bar { is_primary, .. }` in `wndproc` and inside
-                // `paint_bar`/`on_bar_click`) — it must be kept in sync
-                // with the live primary, not just `state.primary_monitor`,
-                // or a promoted bar never shows the clock/QS pill.
-                for bar in state.bars.iter_mut() {
-                    bar.is_primary = bar.monitor == primary.device_name;
-                }
-                if let Some(bar) = state.bars.iter().find(|b| b.monitor == primary.device_name) {
-                    state.primary_bar_hwnd = bar.hwnd;
-                    state.primary_bar_rect = bar.rect;
-                    super::state::set_primary_bar_hwnd(bar.hwnd);
-                }
-            }
-        }
-    });
-
-    let new_primary_bar_hwnd = STATE.with(|s| s.borrow().as_ref().map(|st| st.primary_bar_hwnd));
-    if let (Some(old), Some(new)) = (old_primary_bar_hwnd, new_primary_bar_hwnd) {
-        if old != new {
-            super::install_primary_bar_extras(new);
-        }
-    }
-
     Ok(())
 }
 
@@ -241,6 +219,7 @@ fn remove_monitor(device_name: &str, next_primary: &str) {
             let _ = DestroyWindow(hwnd);
         }
         if let Some(hwnd) = bar_hwnd {
+            super::tooltips::destroy(hwnd);
             unregister_appbar(hwnd);
             let _ = DestroyWindow(hwnd);
         }

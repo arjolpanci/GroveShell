@@ -425,6 +425,55 @@ pub(crate) fn on_drag_timer() {
     }
 }
 
+/// A virtual desktop change invalidates both cursor and window origins.
+/// Stop polling before the old primary (the timer owner) can disappear.
+pub(crate) fn cancel_display_drag() {
+    let Some(drag) = DRAG.with(Cell::get) else { return };
+    end_drag();
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both out-parameters are local. A closed target fails the
+    // queries and is left alone. Never resize or activate the application.
+    unsafe {
+        let monitor = MonitorFromWindow(drag.target, MONITOR_DEFAULTTONEAREST);
+        if GetWindowRect(drag.target, &mut rect).is_err()
+            || !GetMonitorInfoW(monitor, &mut info).as_bool()
+        {
+            return;
+        }
+        let (x, y) = clamp_origin(rect, info.rcWork);
+        if (x, y) != (rect.left, rect.top) {
+            let _ = SetWindowPos(drag.target, None, x, y, 0, 0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+        }
+    }
+}
+
+fn clamp_origin(rect: RECT, work: RECT) -> (i32, i32) {
+    // Oversized windows keep their title bar reachable.
+    let max_x = work.right - (rect.right - rect.left);
+    let max_y = work.bottom - (rect.bottom - rect.top);
+    (rect.left.clamp(work.left, max_x.max(work.left)),
+     rect.top.clamp(work.top, max_y.max(work.top)))
+}
+
+#[test]
+fn disconnected_drag_clamps_to_negative_work_area_and_keeps_oversized_title_visible() {
+    let work = RECT { left: -1920, top: -100, right: 0, bottom: 980 };
+    let rect = RECT { left: 200, top: 900, right: 800, bottom: 1200 };
+    assert_eq!(clamp_origin(rect, work), (-600, 680));
+    let large = RECT { left: 100, top: 100, right: 2600, bottom: 1600 };
+    assert_eq!(clamp_origin(large, work), (-1920, -100));
+    let inside = RECT { left: -800, top: 0, right: -200, bottom: 300 };
+    assert_eq!(clamp_origin(inside, work), (-800, 0));
+}
+
 /// Ends the in-progress drag, if any, and stops `DRAG_TIMER_ID`. Returns
 /// whether one was active (and therefore whether this button-up event
 /// should be swallowed).

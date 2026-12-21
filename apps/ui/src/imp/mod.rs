@@ -984,13 +984,18 @@ fn handle_config_reload_connection(mut conn: std::fs::File) {
     }
 }
 
-/// Registers the primary-bar-owned hotkeys (workspace-switch,
-/// move-window) and timers (clock, hot corners) on `hwnd`. Called once
-/// at startup on the initial primary bar, and again from
-/// `hotplug::reconcile_monitors` whenever a monitor hotplug promotes a
-/// different bar to primary — the previous holder's hotkeys/timers, if
-/// any, are silently released when Windows destroys that window, so
-/// nothing needs to be explicitly unregistered first.
+fn release_primary_bar_extras(hwnd: HWND) {
+    // SAFETY: the former primary bar is still live on this UI thread.
+    unsafe {
+        let _ = KillTimer(hwnd, CLOCK_TIMER_ID);
+        let _ = KillTimer(hwnd, HOTCORNER_TIMER_ID);
+        for id in [HOTKEY_WS_PREV, HOTKEY_WS_NEXT, HOTKEY_MOVE_WIN_PREV, HOTKEY_MOVE_WIN_NEXT] {
+            let _ = UnregisterHotKey(hwnd, id);
+        }
+    }
+}
+
+/// Installed at startup and after transferring ownership to another bar.
 pub(crate) fn install_primary_bar_extras(hwnd: HWND) {
     // SAFETY: all Win32 calls here are best-effort registrations against
     // a single valid window handle the caller owns; failure (e.g.
@@ -1663,13 +1668,16 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
+        WM_DISPLAYCHANGE if role == Role::Calendar => {
+            movesize::cancel_display_drag();
             // SAFETY: `GetModuleHandleW(None)` is a plain, idempotent query;
             // `hinstance` is only used to create new windows for newly
             // connected monitors, exactly as at startup.
             if let Ok(module) = unsafe { GetModuleHandleW(None) } {
                 let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);
-                let _ = hotplug::reconcile_monitors(hinstance);
+                if let Some(monitors) = monitors::live_monitors() {
+                    let _ = hotplug::reconcile_monitors(hinstance, &monitors);
+                }
             }
             // The desktop is a different shape now.
             request_desktop_capture();
@@ -1762,10 +1770,7 @@ unsafe extern "system" fn wndproc(
                     tracing::info!(ms = started.elapsed().as_millis() as u64, "shutdown: desktop given back");
 
                     tray_icons::shutdown();
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_WS_PREV);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_WS_NEXT);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_PREV);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_MOVE_WIN_NEXT);
+                    release_primary_bar_extras(hwnd);
                     apply_touchpad_gestures(hwnd, false);
                     // Swipes switched back on only work once Explorer
                     // restarts. That takes a few seconds and must not be

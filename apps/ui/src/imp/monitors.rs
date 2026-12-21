@@ -40,19 +40,7 @@ pub(crate) struct MonitorInfo {
 /// happen on any real system, but every caller relies on this list
 /// being non-empty).
 pub(crate) fn enumerate_monitors() -> Vec<MonitorInfo> {
-    let mut monitors: Vec<MonitorInfo> = Vec::new();
-    // SAFETY: `monitors` is a local `Vec` whose address is passed
-    // through as `lparam` and only read back by `monitor_enum_proc`
-    // during this synchronous call.
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            None,
-            None,
-            Some(monitor_enum_proc),
-            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
-        );
-    }
-
+    let mut monitors = live_monitors().unwrap_or_default();
     if monitors.is_empty() {
         // SAFETY: no preconditions; a plain metrics query.
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -71,6 +59,34 @@ pub(crate) fn enumerate_monitors() -> Vec<MonitorInfo> {
         });
     }
     monitors
+}
+
+/// Never use the startup fallback as evidence that real displays were removed.
+pub(crate) fn live_monitors() -> Option<Vec<MonitorInfo>> {
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    // SAFETY: `monitors` is a local `Vec` whose address is passed
+    // through as `lparam` and only read back by `monitor_enum_proc`
+    // during this synchronous call.
+    unsafe {
+        let complete = EnumDisplayMonitors(
+            None,
+            None,
+            Some(monitor_enum_proc),
+            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+        );
+        if !complete.as_bool() { return None; }
+    }
+
+    valid_topology(&monitors).then_some(monitors)
+}
+
+fn valid_topology(monitors: &[MonitorInfo]) -> bool {
+    monitors.iter().filter(|m| m.is_primary).count() == 1
+        && monitors.iter().enumerate().all(|(i, m)| {
+            !m.device_name.is_empty()
+                && m.rect.right > m.rect.left && m.rect.bottom > m.rect.top
+                && !monitors[..i].iter().any(|other| other.device_name == m.device_name)
+        })
 }
 
 /// Monitors ordered left-to-right by real screen position — the order
@@ -208,6 +224,19 @@ mod tests {
     }
 
     #[test]
+    fn reject_incomplete_or_ambiguous_live_desktops() {
+        let primary = fake("A", 0);
+        let mut left = fake("B", -1920);
+        assert!(valid_topology(&[left.clone(), primary.clone()]));
+        assert!(!valid_topology(&[]));
+        assert!(!valid_topology(&[left.clone()]));
+        assert!(!valid_topology(&[primary.clone(), fake("B", 0)]));
+        assert!(!valid_topology(&[primary.clone(), fake("A", 1920)]));
+        left.rect.right = left.rect.left;
+        assert!(!valid_topology(&[primary, left]));
+    }
+
+    #[test]
     fn finds_monitor_by_device_name_regardless_of_order() {
         let monitors = vec![fake("\\\\.\\DISPLAY2", 1920), fake("\\\\.\\DISPLAY1", 0)];
         let found = monitor_by_device_name(&monitors, "\\\\.\\DISPLAY1").unwrap();
@@ -229,7 +258,7 @@ unsafe extern "system" fn monitor_enum_proc(
     lparam: LPARAM,
 ) -> BOOL {
     // SAFETY: `lparam` was created from a live `&mut Vec<MonitorInfo>`
-    // in `enumerate_monitors`, and this callback runs synchronously
+    // in `live_monitors`, and this callback runs synchronously
     // within that call's lifetime.
     let monitors = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
 
@@ -253,6 +282,9 @@ unsafe extern "system" fn monitor_enum_proc(
             dpi: dpi_x.max(96),
             device_name,
         });
+    } else {
+        // Abort the enumeration rather than returning a partial desktop.
+        return BOOL(0);
     }
     TRUE
 }
