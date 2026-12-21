@@ -135,6 +135,17 @@ pub(crate) struct ThumbAnim {
     pub(crate) source: Option<RECT>,
 }
 
+impl ThumbAnim {
+    /// Keep the slot the user clicked. Only the desktop end and its
+    /// matching DWM crop change when a window comes out of minimization.
+    fn update_destination(&mut self, placement: Option<(RECT, RECT)>) {
+        if let Some((home, source)) = placement {
+            self.home = Some(home);
+            self.source = Some(source);
+        }
+    }
+}
+
 /// One workspace's card background rect — fixed once built (`page`
 /// only ever moves via the carousel shift, never animated in place;
 /// see the module docs on why the old "zoom from real position"
@@ -1003,6 +1014,23 @@ mod placement_tests {
     }
 
     #[test]
+    fn restoring_a_minimized_preview_keeps_its_slot_and_updates_both_endpoints() {
+        let slot = r(40, 100, 440, 400);
+        let mut thumb = ThumbAnim {
+            hwnd: HWND::default(), title: String::new(), icon: None, page: 0,
+            rect: slot, icon_rect: RECT::default(), home: None, source: None,
+        };
+        let monitor = r(-1920, 0, 0, 1080);
+        let window = r(-1807, 40, -793, 847);
+        let frame = r(-1800, 40, -800, 840);
+        thumb.update_destination(visible_placement(window, frame, monitor));
+        thumb.update_destination(None); // A transient failed query keeps the last good bounds.
+        assert_eq!(thumb.rect, slot);
+        assert_eq!(thumb.home, Some(r(120, 40, 1120, 840)));
+        assert_eq!(thumb.source, Some(r(7, 0, 1007, 800)));
+    }
+
+    #[test]
     fn the_invisible_border_is_left_out() {
         let window = r(93, 100, 907, 607);
         let frame = r(100, 100, 900, 600);
@@ -1365,6 +1393,7 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
         // otherwise there's no specific window to zoom toward.
         let previous_still_here = state.workspaces.get(monitor).is_some_and(|t| {
             !previous_foreground.0.is_null()
+                && super::thumbnails::can_preview(previous_foreground)
                 && t.workspace_of(previous_foreground.0 as isize) == Some(t.current_id())
         });
         // Last resort before falling back to the card's plain geometric
@@ -1382,6 +1411,7 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
             let stacking = z_order();
             here.iter()
                 .copied()
+                .filter(|&raw| super::thumbnails::can_preview(HWND(raw as *mut c_void)))
                 .min_by_key(|h| stacking.iter().position(|z| z == h).unwrap_or(usize::MAX))
                 .map(|raw| HWND(raw as *mut c_void))
         });
@@ -1457,8 +1487,15 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
     // windows were when it opened. They are restacked too, or the
     // window rises only once the overview is gone.
     if let Some(target) = anchor_target.filter(|_| !launching) {
+        // Windows may publish the restored frame a compositor tick late.
+        // Save its intended placement before SW_RESTORE changes the flags.
+        let fallback = if !super::thumbnails::can_preview(target) {
+            super::genie::normal_rect(target)
+        } else {
+            None
+        };
         raise_and_activate(target);
-        restack_previews(monitor, target);
+        restack_previews(monitor, target, fallback);
     }
 
     // SAFETY: `overview_hwnd` is a valid, process-lifetime window.
@@ -1469,7 +1506,11 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
 
 /// Stacks the open overview's previews as the windows are stacked now,
 /// with `top` above the rest whether or not Windows has raised it yet.
-fn restack_previews(monitor: &str, top: HWND) {
+fn restack_previews(monitor: &str, top: HWND, fallback: Option<RECT>) {
+    let area = super::monitors::monitors_sorted_by_x().into_iter()
+        .find(|m| m.device_name == monitor).map(|m| m.rect);
+    let restored = area.and_then(|m| window_home_rect(top, m)
+        .or_else(|| fallback.and_then(|r| visible_placement(r, r, m))));
     let stacking = z_order();
     STATE.with(|s| {
         let mut state_ref = s.borrow_mut();
@@ -1477,11 +1518,17 @@ fn restack_previews(monitor: &str, top: HWND) {
         let OverviewMode::Live { thumbs, .. } = &mut ov.mode else {
             return None;
         };
+        if let Some(selected) = thumbs.iter_mut().find(|t| t.hwnd == top) {
+            selected.update_destination(restored);
+        }
         stack_bottom_first(thumbs, &stacking);
         // Stable, so everything else keeps the order just given.
         thumbs.sort_by_key(|t| t.hwnd == top);
         if let Some(gpu) = ov.gpu.as_mut() {
             super::overview_gpu::rebuild_thumbs(gpu, thumbs);
+            super::overview_gpu::update_transforms(
+                ov.hwnd, gpu, monitor, ov.carousel.value(), ov.adjustment.value(), thumbs, None,
+            );
         }
         Some(())
     });
@@ -3688,6 +3735,18 @@ pub(crate) fn on_animation_tick(monitor: &str) {
         let state = state_ref.as_mut()?;
         let ov = state.overviews.get_mut(monitor)?;
 
+        // A restoring app can adjust its bounds after ShowWindow returns.
+        // Follow only the chosen window, without rebuilding the grid.
+        if let (Some(target), OverviewMode::Live { thumbs, .. }) = (ov.close_after, &mut ov.mode) {
+            if let Some(thumb) = thumbs.iter_mut().find(|t| t.hwnd == target) {
+                let mut area = RECT::default();
+                // SAFETY: the live overview covers exactly its monitor.
+                if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(ov.hwnd, &mut area) }.is_ok() {
+                    thumb.update_destination(window_home_rect(target, area));
+                }
+            }
+        }
+
         let now = Instant::now();
         if ov.reveal_at.is_some_and(|at| now >= at) {
             ov.reveal_at = None;
@@ -3996,6 +4055,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                         let tracker = st.workspaces.get(monitor)?;
                         (!prev.0.is_null()
                             && prev != overview_hwnd
+                            && super::thumbnails::can_preview(prev)
                             && tracker.workspace_of(prev.0 as isize)
                                 == Some(tracker.current_id()))
                         .then_some(prev)

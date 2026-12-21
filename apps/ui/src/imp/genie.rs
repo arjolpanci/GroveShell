@@ -555,7 +555,7 @@ pub(crate) fn give_back_system_animation() {
 
 /// The rect a window minimized from `hwnd` had when it was last shown,
 /// in screen coordinates.
-fn normal_rect(hwnd: HWND) -> Option<RECT> {
+pub(super) fn normal_rect(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED};
     let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
