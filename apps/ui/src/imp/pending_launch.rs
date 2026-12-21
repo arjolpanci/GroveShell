@@ -60,7 +60,7 @@ pub(crate) fn cursor_target() -> Option<(String, usize)> {
     })
 }
 
-pub(crate) fn open(path: &Path, args: Option<&str>, admin: bool, target: Option<(String, usize)>) {
+pub(crate) fn open(path: &Path, args: Option<&str>, admin: bool, target: Option<(String, usize)>) -> bool {
     let file: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let params = args.map(|a| a.encode_utf16().chain([0]).collect::<Vec<_>>());
     let exe = match path.extension().and_then(|e| e.to_str()) {
@@ -100,7 +100,7 @@ pub(crate) fn open(path: &Path, args: Option<&str>, admin: bool, target: Option<
     let process_id = unsafe {
         if let Err(error) = ShellExecuteExW(&mut info) {
             tracing::warn!(?error, "shell launch failed");
-            return;
+            return false;
         }
         if info.hProcess.is_invalid() {
             0
@@ -124,6 +124,7 @@ pub(crate) fn open(path: &Path, args: Option<&str>, admin: bool, target: Option<
             });
         });
     }
+    true
 }
 
 pub(crate) fn take_match(pid: u32, exe: Option<&str>) -> Option<(String, usize)> {

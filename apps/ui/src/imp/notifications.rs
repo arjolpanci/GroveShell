@@ -1,11 +1,11 @@
-//! Native toast positioning and a read-only, calendar-scoped Windows feed.
+//! Native toast positioning and a calendar-scoped Windows feed.
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Foundation::{AsyncStatus, Collections::IVectorView, IAsyncOperation};
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    InvalidateRect, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    InvalidateRect, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
 };
 use windows::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*};
 use windows::UI::Notifications::{
@@ -131,6 +131,7 @@ const PAGE: usize = 2;
 #[derive(PartialEq)]
 struct Item {
     id: u32,
+    app_id: String,
     time: i64,
     app: String,
     summary: String,
@@ -158,6 +159,8 @@ fn item(n: UserNotification) -> Result<Item> {
         .join(" — ");
     Ok(Item {
         id: n.Id()?,
+        app_id: n.AppInfo().and_then(|a| a.AppUserModelId())
+            .map(|s| s.to_string_lossy()).unwrap_or_default(),
         time: n.CreationTime()?.UniversalTime,
         app,
         summary,
@@ -177,6 +180,7 @@ struct Feed {
     offset: usize,
     message: &'static str,
     can_request: bool,
+    error: Option<&'static str>,
 }
 
 thread_local! {
@@ -336,6 +340,8 @@ pub(super) enum Target {
     Next,
     Access,
     Row(u32),
+    Dismiss(u32),
+    Clear,
 }
 
 fn row_rect(body: RECT, i: usize) -> RECT {
@@ -344,21 +350,97 @@ fn row_rect(body: RECT, i: usize) -> RECT {
     RECT { top, bottom: top + height, ..body }
 }
 
+fn clear_rect(l: &CalLayout) -> RECT {
+    RECT { left: l.notif_header.right - scaled(70, l.dpi), ..l.notif_header }
+}
+
+fn dismiss_rect(row: RECT, dpi: u32) -> RECT {
+    let side = scaled(26, dpi);
+    let top = (row.top + row.bottom - side) / 2;
+    RECT { left: row.right - side, top, right: row.right, bottom: top + side }
+}
+
 pub(super) fn hit(l: &CalLayout, x: i32, y: i32) -> Option<Target> {
     FEED.with(|f| {
         let f = f.borrow();
+        if !f.items.is_empty() && calendar::contains(clear_rect(l), x, y) {
+            return Some(Target::Clear);
+        }
         if f.can_request && calendar::contains(row_rect(l.notif_body, 0), x, y) {
             return Some(Target::Access);
         }
         f.items.iter().skip(f.offset).take(PAGE).enumerate().find_map(|(i, n)| {
-            calendar::contains(row_rect(l.notif_body, i), x, y).then_some(Target::Row(n.id))
+            let row = row_rect(l.notif_body, i);
+            if calendar::contains(dismiss_rect(row, l.dpi), x, y) {
+                Some(Target::Dismiss(n.id))
+            } else {
+                calendar::contains(row, x, y).then_some(Target::Row(n.id))
+            }
         })
     })
 }
 
+pub(super) fn tip(target: Option<Target>) -> String {
+    match target {
+        Some(Target::Clear) => "Clear all Windows notifications".into(),
+        Some(Target::Dismiss(_)) => "Dismiss notification".into(),
+        Some(Target::Row(id)) => FEED.with(|f| {
+            f.borrow().items.iter().find(|n| n.id == id)
+                .map(|n| format!("Open {}\n{}", n.app, n.summary))
+                .unwrap_or_default()
+        }),
+        _ => String::new(),
+    }
+}
+
+impl Feed {
+    fn removed(&mut self, id: Option<u32>) {
+        // Discard any snapshot requested before Windows accepted the action.
+        self.pending = None;
+        self.items.retain(|n| id.is_some_and(|id| id != n.id));
+        let count = self.items.len() as u32;
+        let items = std::mem::take(&mut self.items);
+        self.replace_items(items, count);
+        self.error = None;
+    }
+}
+
 pub(super) fn click(hwnd: HWND, target: Target) {
-    if target == Target::Access {
-        open(hwnd, true);
+    match target {
+        Target::Access => open(hwnd, true),
+        Target::Row(id) => {
+            // Listener exposes the sender, not the original toast's action.
+            // Never interpret notification text as a command or URL.
+            let app = FEED.with(|f| f.borrow().items.iter()
+                .find(|n| n.id == id).map(|n| n.app_id.clone()));
+            let Some(app) = app else { return };
+            let path = format!(r"shell:AppsFolder\{app}");
+            if !app.is_empty() && super::pending_launch::open(
+                std::path::Path::new(&path), None, false, super::pending_launch::cursor_target(),
+            ) {
+                calendar::hide_calendar(false);
+            } else {
+                FEED.with(|f| f.borrow_mut().error = Some("Can't open app - use Win+N"));
+                // SAFETY: hwnd belongs to this calendar message.
+                unsafe { let _ = InvalidateRect(hwnd, None, false); }
+            }
+        }
+        Target::Dismiss(_) | Target::Clear => {
+            let id = if let Target::Dismiss(id) = target { Some(id) } else { None };
+            update(hwnd, |feed| {
+                let result = Listener::Current().and_then(|listener| match id {
+                    Some(id) => listener.RemoveNotification(id),
+                    None => listener.ClearNotifications(),
+                });
+                if result.is_ok() {
+                    feed.removed(id);
+                } else {
+                    feed.error = Some("Can't dismiss - use Win+N");
+                }
+                Ok(true)
+            });
+        }
+        _ => {}
     }
 }
 
@@ -377,19 +459,15 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
     FEED.with(|f| {
         let f = f.borrow();
         let count = f.items.len();
-        let title = if count > PAGE {
-            format!(
-                "Notifications    {}–{} of {}   ·   Scroll",
-                f.offset + 1,
-                f.offset + PAGE,
-                count
-            )
-        } else {
-            "Notifications".into()
-        };
+        let title = if count > 0 { format!("Notifications ({count})") } else { "Notifications".into() };
         c.set_text_color(COLORREF(color::text()));
         c.set_font_size(typography::CAPTION_PX);
-        c.text(l.notif_header, &title, flags);
+        let clear = clear_rect(l);
+        c.text(RECT { right: clear.left, ..l.notif_header }, f.error.unwrap_or(&title), flags);
+        if count > 0 {
+            calendar::highlight(c, clear, l.dpi, Target::Clear);
+            c.text(clear, "Clear all", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
         let body = l.notif_body;
         let h = (body.bottom - body.top) / PAGE as i32;
         if count == 0 {
@@ -415,7 +493,12 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             let row = row_rect(body, i);
             calendar::highlight(c, row, l.dpi, Target::Row(n.id));
             let top = row.top;
-            let body = RECT { left: body.left + scaled(6, l.dpi), ..body };
+            let dismiss = dismiss_rect(row, l.dpi);
+            calendar::highlight(c, dismiss, l.dpi, Target::Dismiss(n.id));
+            c.set_text_color(COLORREF(color::text()));
+            c.set_font_size(16);
+            c.text(dismiss, "\u{00d7}", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            let body = RECT { left: body.left + scaled(6, l.dpi), right: dismiss.left, ..body };
             c.set_font_size(typography::CAPTION_PX);
             c.set_text_color(COLORREF(color::text_muted()));
             c.text(
@@ -450,6 +533,7 @@ mod tests {
         let mut feed = Feed::default();
         let row = |time| Item {
             id: time as u32,
+            app_id: String::new(),
             time,
             app: String::new(),
             summary: String::new(),
@@ -472,12 +556,27 @@ mod tests {
         assert!(feed.can_request && feed.pending.is_none());
         feed.items.push(Item {
             id: 1,
+            app_id: String::new(),
             time: 0,
             app: String::new(),
             summary: String::new(),
         });
         feed.apply_access(Access::Denied, false).unwrap();
         assert!(!feed.can_request && feed.items.is_empty());
+    }
+
+    #[test]
+    fn dismissal_uses_windows_id_and_does_not_remove_similar_rows() {
+        let mut feed = Feed::default();
+        for id in [42, 17] {
+            feed.items.push(Item { id, app_id: "app".into(), app: "App".into(), time: 1, summary: "Hello".into() });
+        }
+        feed.removed(Some(17));
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].id, 42);
+        feed.removed(None);
+        assert!(feed.items.is_empty());
+        assert_eq!(feed.message, "No new notifications");
     }
 
     #[test]

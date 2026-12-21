@@ -1157,7 +1157,7 @@ unsafe extern "system" fn wndproc(
                 Role::Calendar => {
                     let x = (lparam.0 & 0xFFFF) as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
-                    calendar::on_calendar_click(hwnd, x, y);
+                    calendar::mouse_down(hwnd, x, y);
                     LRESULT(0)
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1381,6 +1381,9 @@ unsafe extern "system" fn wndproc(
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
                     on_overview_drag_end(&monitor, x, y);
                 }
+                Role::Calendar => calendar::mouse_up(
+                    hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32,
+                ),
                 Role::QuickSettings => {
                     on_quick_settings_mouse_up();
                 }

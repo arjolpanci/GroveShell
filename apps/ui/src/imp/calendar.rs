@@ -192,6 +192,7 @@ pub(crate) fn step_month(hwnd: HWND, delta: i32) {
 #[derive(Default)]
 struct Pointer {
     target: Option<Target>,
+    pressed: Option<Target>,
     glows: Vec<(Target, f32)>,
 }
 
@@ -215,8 +216,18 @@ fn target_at(hwnd: HWND, x: i32, y: i32) -> Option<Target> {
     }
 }
 
-pub(super) fn on_calendar_click(hwnd: HWND, x: i32, y: i32) {
-    match target_at(hwnd, x, y) {
+pub(super) fn mouse_down(hwnd: HWND, x: i32, y: i32) {
+    let target = target_at(hwnd, x, y);
+    POINTER.with(|p| p.borrow_mut().pressed = target);
+}
+
+pub(super) fn mouse_up(hwnd: HWND, x: i32, y: i32) {
+    let pressed = POINTER.with(|p| p.borrow_mut().pressed.take());
+    // A refresh can move a different notification under the pointer.
+    if pressed != target_at(hwnd, x, y) {
+        return;
+    }
+    match pressed {
         Some(Target::Prev) => step_month(hwnd, -1),
         Some(Target::Next) => step_month(hwnd, 1),
         Some(target) => super::notifications::click(hwnd, target),
@@ -234,7 +245,7 @@ pub(super) fn wants_hand(hwnd: HWND) -> bool {
             return false;
         }
     }
-    target_at(hwnd, pt.x, pt.y).is_some_and(|t| !matches!(t, Target::Row(_)))
+    target_at(hwnd, pt.x, pt.y).is_some()
 }
 
 fn set_hover(hwnd: HWND, target: Option<Target>) {
@@ -243,6 +254,7 @@ fn set_hover(hwnd: HWND, target: Option<Target>) {
         std::mem::replace(&mut p.target, target) != target
     });
     if changed {
+        super::tooltips::update(hwnd, &super::notifications::tip(target));
         animate(hwnd);
     }
 }
@@ -261,6 +273,7 @@ pub(super) fn mouse_move(hwnd: HWND, x: i32, y: i32) {
 }
 
 pub(super) fn mouse_leave(hwnd: HWND) {
+    POINTER.with(|p| p.borrow_mut().pressed = None);
     set_hover(hwnd, None);
 }
 
@@ -579,6 +592,7 @@ pub(crate) fn hide_calendar(restore_focus: bool) {
         // the phase settles on `Hidden`. Under reduced motion the close is
         // instant and the window is hidden on the next tick immediately.
         POINTER.with(|p| p.replace(Pointer::default()));
+        super::tooltips::destroy(hwnd);
         super::notifications::close(hwnd);
         MOTION.with(|m| m.borrow_mut().close());
         SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None);
