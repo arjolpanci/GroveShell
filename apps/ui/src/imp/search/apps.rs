@@ -278,15 +278,15 @@ mod tests {
 
     #[test]
     fn joined_app_names_match_as_whole_names_prefixes_and_later_words() {
-        let list = [lnk("My F1 Insights Hub"), pkg("F1 Insights Hub Pro"), lnk("F1 Insights Hub")];
-        for text in ["F1InsightsHub", "f1insights", "F1Insights H", "f1-insights_hub"] {
+        let list = [lnk("My 3D Model Viewer"), pkg("3D Model Viewer Pro"), lnk("3D Model Viewer")];
+        for text in ["3DModelViewer", "3dmodel", "3DModel V", "3d-model_viewer"] {
             let hits = rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
             let titles: Vec<_> = hits.iter().map(|h| h.title.as_str()).collect();
-            assert_eq!(titles, ["F1 Insights Hub", "F1 Insights Hub Pro", "My F1 Insights Hub"], "{text}");
+            assert_eq!(titles, ["3D Model Viewer", "3D Model Viewer Pro", "My 3D Model Viewer"], "{text}");
             assert!(matches!(hits[0].target, Target::Launch(_)));
             assert!(matches!(hits[1].target, Target::AppsFolder(_)));
             assert!(hits[1].score > hits[2].score);
-            if text == "F1InsightsHub" {
+            if text == "3DModelViewer" {
                 assert!(hits[0].score > hits[1].score);
             }
         }
@@ -294,12 +294,12 @@ mod tests {
 
     #[test]
     fn joined_search_preserves_symbols_filters_and_existing_word_matching() {
-        let list = [lnk("F1 Insights Hub"), lnk("C++ Builder"), lnk("C Builder")];
+        let list = [lnk("3D Model Viewer"), lnk("C++ Builder"), lnk("C Builder")];
         let search = |text| rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
-        for text in ["", "ext:lnk", r"C:\Start", "F1Insights missing", "1insights", "_"] {
+        for text in ["", "ext:lnk", r"C:\Start", "3DModel missing", "dmodel", "_"] {
             assert!(search(text).is_empty(), "{text}");
         }
-        assert_eq!(search("hub f1")[0].title, "F1 Insights Hub");
+        assert_eq!(search("viewer 3d")[0].title, "3D Model Viewer");
         let hits = search("c++builder");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "C++ Builder");
