@@ -212,7 +212,7 @@ pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
     });
 }
 
-fn thumbnail_props(rect: RECT, part: Option<RECT>) -> DWM_THUMBNAIL_PROPERTIES {
+pub(super) fn thumbnail_props(rect: RECT, part: Option<RECT>) -> DWM_THUMBNAIL_PROPERTIES {
     let mut props = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_OPACITY,
         rcDestination: rect,

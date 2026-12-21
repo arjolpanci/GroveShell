@@ -948,7 +948,7 @@ fn z_order() -> Vec<isize> {
 /// invisible resize border on three sides, and a maximized window hangs
 /// over the monitor's edges by that much; a preview drawn at that rect
 /// starts out larger than the window it stands for.
-fn window_home_rect(source: HWND, monitor_rect: RECT) -> Option<(RECT, RECT)> {
+pub(super) fn window_home_rect(source: HWND, monitor_rect: RECT) -> Option<(RECT, RECT)> {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
     // SAFETY: plain queries; a stale handle fails rather than misbehaves.

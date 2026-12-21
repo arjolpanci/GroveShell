@@ -32,6 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+mod opening;
+pub(super) use opening::animate_open;
+
 use super::design::motion;
 use super::gpu::{self, GpuSurface};
 
@@ -188,6 +191,7 @@ struct Overlay {
     monitor: RECT,
     runs: Vec<Run>,
     ping: Option<(HWND, Instant, u32)>,
+    opening: Option<opening::Opening>,
 }
 
 thread_local! {
@@ -231,7 +235,7 @@ fn create_overlay(monitor: RECT) -> Option<Overlay> {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             return None;
         }
-        Some(Overlay { hwnd, gpu, monitor, runs: Vec::new(), ping: None })
+        Some(Overlay { hwnd, gpu, monitor, runs: Vec::new(), ping: None, opening: None })
     }
 }
 
@@ -252,7 +256,7 @@ fn present(hwnd: HWND, monitor: RECT) {
     // Focus can change between selecting the window and drawing the first
     // frame. Do not reshow an overlay that frame() just retired.
     if !OVERLAYS.with(|o| o.borrow().iter().any(|ov| {
-        ov.hwnd == hwnd && (!ov.runs.is_empty() || ov.ping.is_some())
+        ov.hwnd == hwnd && (!ov.runs.is_empty() || ov.ping.is_some() || ov.opening.is_some())
     })) { return; }
     // SAFETY: this module's own window, shown without activating.
     unsafe {
@@ -299,6 +303,7 @@ fn play(monitor: RECT, mut run: Run) -> Result<(), Run> {
     let Some(hwnd) = hwnd else { return Err(run) };
     OVERLAYS.with(|o| {
         if let Some(overlay) = o.borrow_mut().iter_mut().find(|ov| ov.hwnd == hwnd) {
+            overlay.opening = None;
             // A second dock click must not leave a second copy of the
             // same window playing over the first.
             if let Some(index) = overlay.runs.iter().position(|old| old.owner == run.owner) {
@@ -411,12 +416,15 @@ fn frame(hwnd: HWND) {
     let finished: Vec<Box<dyn FnOnce()>> = OVERLAYS.with(|o| {
         let mut overlays = o.borrow_mut();
         let Some(overlay) = overlays.iter_mut().find(|ov| ov.hwnd == hwnd) else { return Vec::new() };
-        if overlay.runs.is_empty() && overlay.ping.is_none() {
+        if overlay.runs.is_empty() && overlay.ping.is_none() && overlay.opening.is_none() {
             return Vec::new();
         }
         // Sample once so a slow draw cannot skip the final frame.
         let now = Instant::now();
         let origin = overlay.monitor;
+        if overlay.opening.as_ref().is_some_and(|opening| !opening.draw(now)) {
+            overlay.opening = None;
+        }
         let ring = overlay.ping.and_then(|(target, start, duration)| {
             use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetForegroundWindow};
             let t = now.duration_since(start).as_secs_f32() * 1000.0 / duration as f32;
@@ -493,7 +501,7 @@ fn frame(hwnd: HWND) {
         overlay
             .runs
             .retain(|r| r.finished_at.is_none_or(|at| now.saturating_duration_since(at).as_millis() < r.linger_ms as u128));
-        if overlay.runs.is_empty() && overlay.ping.is_none() {
+        if overlay.runs.is_empty() && overlay.ping.is_none() && overlay.opening.is_none() {
             // The final picture is already transparent. Avoid a second
             // compositor commit on the same tick.
             // SAFETY: this module's own window.
@@ -673,7 +681,7 @@ pub(crate) fn on_minimize_start(hwnd: isize) {
 }
 
 /// The dock is restoring minimized window `hwnd`: plays it out of its
-/// icon and then runs `finish` (which restores it). `false`, with
+/// icon or the local screen edge, then runs `finish` to restore it. `Err`, with
 /// `finish` untouched, when there is nothing to play; the caller then
 /// restores it at once.
 pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Result<(), Box<dyn FnOnce()>> {
@@ -683,21 +691,29 @@ pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Resul
     let handle = HWND(hwnd as *mut c_void);
     let Some(window) = normal_rect(handle) else { return Err(finish) };
     let monitor = monitor_of(window);
-    let Some(dock) = super::desktop_dock::icon_for_window(hwnd, monitor) else { return Err(finish) };
+    let dock = super::desktop_dock::icon_for_window(hwnd, monitor);
     let Some(source) = source_for(hwnd) else {
         // Tray apps and windows already minimized at shell startup may
-        // have no picture. Restore now and acknowledge the click locally.
-        super::dock_bounce::start_launch(dock.key);
-        return Err(finish);
+        // have no picture. Animate the live surface as soon as it exists.
+        if let Some(dock) = dock {
+            super::dock_bounce::start_launch(dock.key);
+        }
+        finish();
+        animate_open(handle);
+        return Ok(());
     };
-    let genie = super::state::dock_features().minimize_effect == "genie";
+    // A window on a dockless monitor returns along the same local path
+    // it took on minimize. Only a real icon can anchor the genie bend.
+    let size = super::state::scaled(AWAY_SIZE, super::dock::screen_context(handle).2);
+    let (target, toward_icon) = minimize_target(dock.is_some(), dock.map(|d| d.rect), monitor, size);
+    let genie = toward_icon && super::state::dock_features().minimize_effect == "genie";
     play(
         monitor,
         Run {
             owner: hwnd,
             source,
             window,
-            target: dock.rect,
+            target,
             genie,
             reverse: true,
             initial_progress: 0.0,
