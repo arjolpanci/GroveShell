@@ -683,6 +683,7 @@ pub fn main() -> Result<()> {
         apply_touchpad_gestures(primary_bar_hwnd, touchpad_gestures);
         // So the first Activities press already has the real desktop to
         // show, not the stand-in.
+        CAPTURE_TARGET.with(|t| t.set(calendar_hwnd));
         request_desktop_capture();
 
         let mut msg = MSG::default();
@@ -781,6 +782,10 @@ fn with_dock_detached(hwnd: HWND, f: impl FnOnce(&mut desktop_dock::DockWindow))
 /// reloads only happen when the user actually changes a setting, so the
 /// momentary flash is a non-issue.
 fn sync_desktop_dock() {
+    refresh_desktop_docks(&monitors::monitors_sorted_by_x());
+}
+
+fn refresh_desktop_docks(monitors: &[monitors::MonitorInfo]) {
     // Take the docks out of STATE *before* destroying them: `DestroyWindow`
     // synchronously re-enters `wndproc` (WM_DESTROY/WM_NCDESTROY), which
     // borrows STATE — see `with_dock_detached` for why holding the borrow
@@ -800,9 +805,8 @@ fn sync_desktop_dock() {
     let (icon_size, _) = state::dock_config();
     let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return };
     let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);
-    let monitors = monitors::monitors_sorted_by_x();
     let mut docks = Vec::new();
-    for monitor in &monitors {
+    for monitor in monitors {
         if let Some(dock) =
             desktop_dock::DockWindow::create(hinstance, monitor.rect, monitor.dpi, icon_size, &mode)
         {
@@ -876,9 +880,16 @@ pub(crate) const WM_APP_DEBUG_SWIPE: u32 = WM_APP + 3;
 /// `lparam` owns it. See `desktop_capture`.
 pub(crate) const WM_APP_DESKTOP_CAPTURED: u32 = WM_APP + 4;
 
+thread_local! {
+    // The calendar, unlike the primary bar, survives every monitor change.
+    // GPU painting can request a capture while AppState is already borrowed.
+    static CAPTURE_TARGET: std::cell::Cell<HWND> = std::cell::Cell::new(HWND::default());
+}
+
 /// Asks for a fresh picture of the desktop for the overview's cards.
 pub(crate) fn request_desktop_capture() {
-    if let Some(target) = state::primary_bar_hwnd() {
+    let target = CAPTURE_TARGET.with(std::cell::Cell::get);
+    if !target.0.is_null() {
         desktop_capture::request(target, WM_APP_DESKTOP_CAPTURED);
     }
 }
@@ -1670,21 +1681,17 @@ unsafe extern "system" fn wndproc(
         }
         WM_DISPLAYCHANGE if role == Role::Calendar => {
             movesize::cancel_display_drag();
-            // SAFETY: `GetModuleHandleW(None)` is a plain, idempotent query;
-            // `hinstance` is only used to create new windows for newly
-            // connected monitors, exactly as at startup.
-            if let Ok(module) = unsafe { GetModuleHandleW(None) } {
-                let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);
-                if let Some(monitors) = monitors::live_monitors() {
-                    let _ = hotplug::reconcile_monitors(hinstance, &monitors);
-                }
-            }
-            // The desktop is a different shape now.
-            request_desktop_capture();
+            hotplug::schedule(hwnd);
             LRESULT(0)
+        }
+        WM_POWERBROADCAST if role == Role::Calendar && hotplug::is_resume(wparam.0) => {
+            movesize::cancel_display_drag();
+            hotplug::schedule(hwnd);
+            LRESULT(1)
         }
         WM_TIMER => {
             match wparam.0 {
+                hotplug::REFRESH_TIMER if role == Role::Calendar => hotplug::refresh(hwnd),
                 quick_settings::QS_TIMER_ID if role == Role::QuickSettings => quick_settings::tick(hwnd),
                 calendar::CAL_TIMER_ID if role == Role::Calendar => calendar::tick(hwnd),
                 notifications::TIMER if role == Role::Calendar => notifications::tick(hwnd),

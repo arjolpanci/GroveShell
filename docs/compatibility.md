@@ -74,6 +74,8 @@ hardware. The mechanism (eligibility + ignore rules) is the stable part.
 | Crash at arbitrary points → recoverable | `scripts/crash-injection.ps1` | Loop + assertion implemented | Pending: extended run |
 | Mixed-DPI coordinate conversion | unit tests in `crates/window-model` (`dpi_tests`) | Done — `scale_for_dpi` / `logical_to_physical` / `physical_to_logical` | — |
 | Per-monitor DPI / topology inspection | `groveshell-cli list-monitors` (DPI + scale column) | Done | Pending: primary-monitor-unplug live test |
+| Phase 6 display handoff | UI monitor and drag tests | Invalid snapshots, negative coordinates and oversized windows | Pending. Unplug the primary during a drag, then check window reachability, tray, shortcuts and touchpad input. |
+| Phase 6 wake recovery | UI power message tests | Resume events trigger a delayed refresh with bounded retries | Pending. Sleep, change docks, wake and check persistent docks and Activities previews. |
 | Diagnostics bundle for bug reports | `groveshell-cli diagnostics` | Done — config + logs + redacted state dump | — |
 
 "Pending hardware" items have working tooling checked in; what remains is

@@ -1,6 +1,6 @@
 //! Live monitor hotplug: reconciles `AppState`'s per-monitor bars,
 //! workspace trackers, and overview windows against the real, current
-//! monitor topology whenever Windows reports a `WM_DISPLAYCHANGE`.
+//! monitor topology after a display change or resume from sleep.
 
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
@@ -21,7 +21,72 @@ use super::overview::OverviewInstance;
 use super::state::{scaled, BarWindow, BAR_CORNER_RADIUS, STATE};
 use super::workspaces::unpark_window;
 
-/// Re-runs monitor enumeration and diffs it against `AppState.bars` by
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, SetTimer, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND,
+};
+
+pub(super) const REFRESH_TIMER: usize = 0x4753;
+const DELAYS_MS: [u32; 5] = [250, 500, 1000, 2000, 4000];
+
+thread_local! {
+    static ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn is_resume(event: usize) -> bool {
+    matches!(event as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL | PBT_APMRESUMESUSPEND)
+}
+
+/// Broadcasts arrive at every top-level window. Use just the calendar as
+/// a stable timer owner and restart the delay while the desktop settles.
+pub(super) fn schedule(hwnd: HWND) {
+    arm(hwnd, 0);
+}
+
+fn arm(hwnd: HWND, attempt: usize) {
+    let Some(&delay) = DELAYS_MS.get(attempt) else {
+        tracing::warn!("display refresh retries exhausted");
+        return;
+    };
+    ATTEMPT.with(|n| n.set(attempt));
+    // SAFETY: hwnd is the live calendar on the UI thread.
+    if unsafe { SetTimer(hwnd, REFRESH_TIMER, delay, None) } == 0 {
+        tracing::warn!("could not schedule display refresh");
+    }
+}
+
+pub(super) fn refresh(hwnd: HWND) {
+    // SAFETY: disarm this window's repeating timer before any window changes.
+    let _ = unsafe { KillTimer(hwnd, REFRESH_TIMER) };
+    let attempt = ATTEMPT.with(std::cell::Cell::get);
+    // SAFETY: plain query for the current executable's module.
+    let module = unsafe { GetModuleHandleW(None) };
+    if let (Ok(module), Some(mut monitors)) = (module, super::monitors::live_monitors()) {
+        monitors.sort_by_key(|m| m.rect.left);
+        match reconcile_monitors(HINSTANCE(module.0), &monitors) {
+            Ok(()) => {
+                super::refresh_desktop_docks(&monitors);
+                super::overview::invalidate_cached_overview_paints();
+                super::invalidate_all_shell_windows();
+                super::desktop_capture::refresh(hwnd, super::WM_APP_DESKTOP_CAPTURED);
+                return;
+            }
+            Err(error) => tracing::warn!(?error, "could not rebuild display windows"),
+        }
+    }
+    arm(hwnd, attempt + 1);
+}
+
+#[test]
+fn refresh_on_wake_but_never_suspend_or_battery_changes() {
+    use windows::Win32::UI::WindowsAndMessaging::{PBT_APMSUSPEND, PBT_APMPOWERSTATUSCHANGE};
+    assert!(is_resume(PBT_APMRESUMEAUTOMATIC as usize));
+    assert!(is_resume(PBT_APMRESUMESUSPEND as usize));
+    assert!(!is_resume(PBT_APMSUSPEND as usize));
+    assert!(!is_resume(PBT_APMPOWERSTATUSCHANGE as usize));
+}
+
+/// Diffs the validated monitor snapshot against `AppState.bars` by
 /// device name: any newly-connected monitor gets a bar, a workspace
 /// tracker, and an overview window; any monitor that's now missing has
 /// its windows reassigned to the primary monitor's current workspace

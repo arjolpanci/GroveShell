@@ -23,6 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -54,7 +55,7 @@ thread_local! {
     /// Bumped for every capture that arrives. A surface remembers which
     /// one it was painted from, so it is uploaded once per capture.
     static GENERATION: Cell<u64> = const { Cell::new(0) };
-    static IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
+    static REFRESH_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The newest capture's number, or 0 if none has arrived yet.
@@ -79,12 +80,23 @@ pub(crate) fn release_pixels() {
     CAPTURES.with(|c| c.borrow_mut().clear());
 }
 
+// A failed post must also release the slot, from the worker thread.
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Coalesce display changes during a capture into one fresh request.
+/// Ordinary paint requests never queue more work.
+pub(crate) fn refresh(target: HWND, message: u32) {
+    REFRESH_PENDING.with(|pending| pending.set(true));
+    request(target, message);
+}
+
 /// Starts a capture, unless one is already on its way. The result
 /// arrives at `target` as `message`, to be handed to [`on_captured`].
 pub(crate) fn request(target: HWND, message: u32) {
-    if IN_FLIGHT.with(|f| f.replace(true)) {
+    if IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
+    REFRESH_PENDING.with(|pending| pending.set(false));
     let monitors: Vec<(String, RECT)> = super::monitors::enumerate_monitors()
         .into_iter()
         .map(|m| (m.device_name, m.rect))
@@ -93,7 +105,7 @@ pub(crate) fn request(target: HWND, message: u32) {
     let spawned = std::thread::Builder::new().name("desktop-capture".into()).spawn(move || {
         let captured: Captured = capture(&monitors).unwrap_or_default();
         let boxed = Box::into_raw(Box::new(captured));
-        // SAFETY: `target` is the primary bar, a process-lifetime
+        // SAFETY: `target` is the calendar, a process-lifetime
         // window. Ownership of `boxed` passes to the receiver; if the
         // post fails it is taken back here.
         unsafe {
@@ -101,24 +113,32 @@ pub(crate) fn request(target: HWND, message: u32) {
                 .is_err()
             {
                 drop(Box::from_raw(boxed));
+                IN_FLIGHT.store(false, Ordering::Release);
             }
         }
     });
     if spawned.is_err() {
-        IN_FLIGHT.with(|f| f.set(false));
+        IN_FLIGHT.store(false, Ordering::Release);
     }
 }
 
 /// Takes delivery of a capture posted by [`request`]. Returns whether
 /// there is anything new to paint.
 pub(crate) fn on_captured(lparam: LPARAM) -> bool {
-    IN_FLIGHT.with(|f| f.set(false));
+    IN_FLIGHT.store(false, Ordering::Release);
     if lparam.0 == 0 {
         return false;
     }
     // SAFETY: the pointer was made by `Box::into_raw` in `request` and
     // is delivered exactly once.
     let captured: Captured = *unsafe { Box::from_raw(lparam.0 as *mut Captured) };
+    if REFRESH_PENDING.with(Cell::get) {
+        // This capture predates the new layout. Discard it before starting
+        // another worker to avoid holding two full desktops in memory.
+        drop(captured);
+        super::request_desktop_capture();
+        return false;
+    }
     if captured.is_empty() {
         return false;
     }
