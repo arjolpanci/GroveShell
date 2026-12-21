@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-use groveshell_search_core::query::{fold, Query};
+use groveshell_search_core::query::{fold, MatchKind, Query};
 use groveshell_search_core::rank::{score, Kind, UsageHistory};
 
-use super::{match_title, usage_id, Hit, Target};
+use super::{match_folded_title, usage_id, Hit, Target};
 
 #[derive(Clone, Debug)]
 pub(crate) struct AppItem {
@@ -54,17 +54,57 @@ pub(crate) fn app_hits(query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit
     rank_apps(&list, query, usage, now)
 }
 
+// App names often appear with different spacing in the Start menu and
+// in product branding. Keep significant punctuation such as C++ and .NET.
+fn app_separator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '-' | '_')
+}
+
+/// Match a joined query at a word boundary only. For example, "insightsh"
+/// can start at "Insights Hub", but "tsh" should not bridge those words.
+fn joined_match(name: &str, joined: &str, compact: &mut String) -> Option<MatchKind> {
+    if joined.is_empty() || joined.len() > name.len() {
+        return None;
+    }
+    compact.clear();
+    compact.extend(name.chars().filter(|&c| !app_separator(c)));
+    if compact.as_str() == joined {
+        return Some(MatchKind::Whole);
+    }
+    if compact.starts_with(joined) {
+        return Some(MatchKind::Prefix);
+    }
+    let mut offset = 0;
+    for word in name.split(app_separator).filter(|w| !w.is_empty()) {
+        offset += word.len();
+        if compact[offset..].starts_with(joined) {
+            return Some(MatchKind::WordStart);
+        }
+    }
+    None
+}
+
 /// Ranks `list` against `query`. An app that has both a shortcut and a
 /// packaged entry under the same name appears once, as the shortcut.
 pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit> {
+    let joined: String = query.words.iter()
+        .flat_map(|w| w.chars())
+        .filter(|&c| !app_separator(c))
+        .collect();
+    // Reuse the scratch space across the entire catalog on each keystroke.
+    let mut compact = String::new();
     let mut seen = HashSet::new();
     let shortcuts = list.iter().filter(|a| matches!(a.source, AppSource::Shortcut(_)));
     let packaged = list.iter().filter(|a| matches!(a.source, AppSource::Packaged(_)));
     let mut hits: Vec<Hit> = shortcuts
         .chain(packaged)
-        .filter(|a| seen.insert(fold(&a.name)))
         .filter_map(|app| {
-            let quality = match_title(&app.name, query)?;
+            let name = fold(&app.name);
+            let quality = match_folded_title(&app.name, &name, query)
+                .max(joined_match(&name, &joined, &mut compact))?;
+            if !seen.insert(name) {
+                return None;
+            }
             let (target, icon_key) = match &app.source {
                 AppSource::Shortcut(p) => (Target::Launch(p.clone()), p.to_string_lossy().into_owned()),
                 AppSource::Packaged(id) => (Target::AppsFolder(id.clone()), format!(r"shell:AppsFolder\{id}")),
@@ -234,6 +274,35 @@ mod tests {
 
     fn pkg(name: &str) -> AppItem {
         AppItem { name: name.into(), source: AppSource::Packaged(format!("{name}_x!App")) }
+    }
+
+    #[test]
+    fn joined_app_names_match_as_whole_names_prefixes_and_later_words() {
+        let list = [lnk("My F1 Insights Hub"), pkg("F1 Insights Hub Pro"), lnk("F1 Insights Hub")];
+        for text in ["F1InsightsHub", "f1insights", "F1Insights H", "f1-insights_hub"] {
+            let hits = rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
+            let titles: Vec<_> = hits.iter().map(|h| h.title.as_str()).collect();
+            assert_eq!(titles, ["F1 Insights Hub", "F1 Insights Hub Pro", "My F1 Insights Hub"], "{text}");
+            assert!(matches!(hits[0].target, Target::Launch(_)));
+            assert!(matches!(hits[1].target, Target::AppsFolder(_)));
+            assert!(hits[1].score > hits[2].score);
+            if text == "F1InsightsHub" {
+                assert!(hits[0].score > hits[1].score);
+            }
+        }
+    }
+
+    #[test]
+    fn joined_search_preserves_symbols_filters_and_existing_word_matching() {
+        let list = [lnk("F1 Insights Hub"), lnk("C++ Builder"), lnk("C Builder")];
+        let search = |text| rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
+        for text in ["", "ext:lnk", r"C:\Start", "F1Insights missing", "1insights", "_"] {
+            assert!(search(text).is_empty(), "{text}");
+        }
+        assert_eq!(search("hub f1")[0].title, "F1 Insights Hub");
+        let hits = search("c++builder");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "C++ Builder");
     }
 
     #[test]

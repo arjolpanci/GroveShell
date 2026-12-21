@@ -163,7 +163,7 @@ and the hardware checks still to do.
 | Move the focused window to another workspace | Ctrl + Alt + Shift + Left / Right |
 | Move a window | Windows key + left-drag |
 | Resize a window | Windows key + right-drag |
-| Search apps and windows | Type in Activities; Enter opens the top result |
+| Search apps and windows | Type in Activities. Spaces are optional in app names (e.g. `F1Insights` finds F1 Insights Hub). Enter opens the top result |
 | Open Activities with the mouse | Click Activities or use the top-left hot corner |
 | Open or close Activities on a touchpad | Three- or four-finger swipe up / down |
 | Switch workspace on a touchpad | Three- or four-finger swipe left / right |

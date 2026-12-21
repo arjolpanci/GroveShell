@@ -59,14 +59,17 @@ pub(crate) struct Hit {
 /// as a weak match. Path words and `ext:` don't apply to these names, so
 /// a query made only of those matches nothing here.
 pub(crate) fn match_title(title: &str, query: &Query) -> Option<MatchKind> {
+    match_folded_title(title, &fold(title), query)
+}
+
+fn match_folded_title(title: &str, folded: &str, query: &Query) -> Option<MatchKind> {
     if query.words.is_empty() {
         return None;
     }
-    let folded = fold(title);
     let direct = query
         .words
         .iter()
-        .map(|w| match_word_bounded(title, &folded, w))
+        .map(|w| match_word_bounded(title, folded, w))
         .try_fold(MatchKind::Whole, |acc, m| m.map(|m| acc.min(m)));
     if direct.is_some() {
         return direct;
