@@ -1431,6 +1431,8 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
         return;
     };
 
+    super::thumbnails::set_hidden(overview_hwnd, false);
+
     // Bring the window we are closing onto to the front *now*, before
     // the fade, so the overview eases off a desktop that already looks
     // the way it will when the animation ends. Doing it only at the end
@@ -2597,11 +2599,17 @@ pub(crate) fn on_overview_char(monitor: &str, ch: u32) {
 /// Repaints what search draws on: the chrome surface (or, without a GPU,
 /// the whole overview).
 pub(crate) fn repaint_chrome(monitor: &str) {
-    let Some(overview_hwnd) =
-        STATE.with(|s| s.borrow().as_ref().and_then(|st| st.overviews.get(monitor)).map(|ov| ov.hwnd))
-    else {
+    let Some((overview_hwnd, searching)) = STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let ov = state.as_mut()?.overviews.get_mut(monitor)?;
+        if ov.search.is_active() && ov.hover_thumb.is_some() {
+            ov.clear_thumb_hover();
+        }
+        Some((ov.hwnd, ov.search.is_active()))
+    }) else {
         return;
     };
+    super::thumbnails::set_hidden(overview_hwnd, searching);
     let gpu_repainted = STATE.with(|s| {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(monitor)?;

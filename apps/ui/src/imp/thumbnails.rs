@@ -47,6 +47,7 @@ thread_local! {
 
 #[derive(Default)]
 struct Registrations {
+    hidden: bool,
     /// `(source window, registration)`, bottom first.
     live: Vec<(isize, isize)>,
     /// Registrations replaced to restack them, still drawing under their
@@ -191,7 +192,8 @@ pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
                     handle
                 }
             };
-            let props = thumbnail_props(*rect, *part);
+            let mut props = thumbnail_props(*rect, *part);
+            props.fVisible = (!slot.hidden).into();
             // SAFETY: `handle` came from a successful registration above
             // and has not been unregistered; `props` is a local that
             // outlives the call.
@@ -227,6 +229,31 @@ fn thumbnail_props(rect: RECT, part: Option<RECT>) -> DWM_THUMBNAIL_PROPERTIES {
         props.rcSource = part;
     }
     props
+}
+
+/// DWM composes previews above the entire destination, including search.
+/// Update idle previews immediately and remember the setting for future frames.
+pub(crate) fn set_hidden(dest: HWND, hidden: bool) {
+    REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let slot = registry.entry(dest.0 as isize).or_default();
+        if slot.hidden == hidden {
+            return;
+        }
+        slot.hidden = hidden;
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE,
+            fVisible: (!hidden).into(),
+            ..Default::default()
+        };
+        let retiring = slot.retiring.iter().map(|&(_, handle, _)| handle);
+        for handle in slot.live.iter().map(|&(_, handle)| handle).chain(retiring) {
+            // SAFETY: both sets of handles stay registered throughout the call.
+            unsafe {
+                let _ = DwmUpdateThumbnailProperties(handle, &props);
+            }
+        }
+    });
 }
 
 /// Drops every live preview for `dest`. Called when the overview closes,
