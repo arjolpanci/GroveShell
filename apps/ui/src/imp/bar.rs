@@ -321,6 +321,16 @@ pub(crate) unsafe fn register_appbar(bar_hwnd: HWND, x: i32, y: i32, width: i32,
         ..Default::default()
     };
     SHAppBarMessage(ABM_NEW, &mut abd);
+    position_appbar(bar_hwnd, x, y, width, bar_height)
+}
+
+/// SAFETY: the caller owns this live, already registered AppBar.
+pub(super) unsafe fn position_appbar(bar_hwnd: HWND, x: i32, y: i32, width: i32, bar_height: i32) -> RECT {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: bar_hwnd,
+        ..Default::default()
+    };
 
     abd.uEdge = ABE_TOP;
     abd.rc = RECT {

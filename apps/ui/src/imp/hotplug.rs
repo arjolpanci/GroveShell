@@ -102,6 +102,9 @@ pub(crate) fn reconcile_monitors(hinstance: HINSTANCE, monitors: &[MonitorInfo])
     if !existing.contains(&primary.device_name) {
         add_monitor(hinstance, primary)?;
     }
+    for monitor in monitors.iter().filter(|m| existing.contains(&m.device_name)) {
+        reposition_windows(monitor)?;
+    }
     let transfer = STATE.with(|s| {
         let mut state = s.borrow_mut();
         let st = state.as_mut()?;
@@ -125,9 +128,8 @@ pub(crate) fn reconcile_monitors(hinstance: HINSTANCE, monitors: &[MonitorInfo])
             if touchpad {
                 super::apply_touchpad_gestures(new, true);
             }
-            super::tray_icons::attach_bar(new, rect);
-            super::invalidate_all_shell_windows();
         }
+        super::tray_icons::attach_bar(new, rect);
     }
 
     for removed in existing.iter().filter(|n| !monitors.iter().any(|m| m.device_name == **n)) {
@@ -136,6 +138,44 @@ pub(crate) fn reconcile_monitors(hinstance: HINSTANCE, monitors: &[MonitorInfo])
     for monitor in monitors.iter().filter(|m| !m.is_primary && !existing.contains(&m.device_name)) {
         add_monitor(hinstance, monitor)?;
     }
+    Ok(())
+}
+
+/// Changing the primary display shifts the virtual origin even when all
+/// device names stay the same. Re-anchor before publishing primary_bar_rect.
+fn reposition_windows(monitor: &MonitorInfo) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    let handles = STATE.with(|s| {
+        let state = s.borrow();
+        let st = state.as_ref()?;
+        let bar = st.bars.iter().find(|b| b.monitor == monitor.device_name)?;
+        Some((bar.hwnd, st.overviews.get(&monitor.device_name)?.hwnd))
+    });
+    let Some((bar, overview)) = handles else { return Ok(()) };
+    let bounds = monitor.rect;
+    let height = scaled(super::state::bar_height_config(), monitor.dpi);
+    // SAFETY: both windows are owned by this UI thread. Window positioning
+    // can dispatch messages, so no AppState borrow spans these calls.
+    let rect = unsafe {
+        let rect = super::bar::position_appbar(
+            bar, bounds.left, bounds.top, bounds.right - bounds.left, height,
+        );
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        SetWindowPos(bar, None, rect.left, rect.top, rect.right - rect.left,
+            rect.bottom - rect.top, flags).map_err(Error::Windows)?;
+        SetWindowPos(overview, None, bounds.left, bounds.top, 0, 0,
+            flags | SWP_NOSIZE).map_err(Error::Windows)?;
+        rect
+    };
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            if let Some(window) = st.bars.iter_mut().find(|b| b.hwnd == bar) {
+                window.rect = rect;
+            }
+        }
+    });
     Ok(())
 }
 
