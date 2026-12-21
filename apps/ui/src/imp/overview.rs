@@ -1722,6 +1722,9 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
     // The click that starts this drag just re-activated (and re-raised)
     // the overview — put the bars back on top of it.
     raise_bars_topmost();
+    if super::search::editor::mouse_down(monitor, x, y) {
+        return;
+    }
     // Resolved before the mutable borrow below: `strip_pages` takes its
     // own shared borrow, and a shared borrow taken inside a `borrow_mut`
     // scope panics.
@@ -1880,6 +1883,7 @@ fn repaint_card_hover_diff(
 /// previously-hovered thumbnail and the card holding the newly-hovered
 /// one, deduplicated (usually the same card, meaning one repaint).
 pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
+    if super::search::editor::drag(monitor, x, false) { return; }
     enum MoveKind {
         Window { old_page: Option<usize> },
         Dock,
@@ -2021,6 +2025,7 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
 /// you're about to click. A no-op while a carousel or window drag is
 /// in progress — those already show their own hover feedback.
 pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
+    if super::search::editor::hover(monitor, x, y) { return; }
     super::dock::on_dash_hover(monitor, x, y);
     let result = STATE.with(|s| {
         let mut state_ref = s.borrow_mut();
@@ -2183,6 +2188,7 @@ pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
 /// card moves the window to that workspace; a carousel drag snaps to
 /// whichever page ended up nearest the release point.
 pub(crate) fn on_overview_drag_end(monitor: &str, x: i32, y: i32) {
+    if super::search::editor::drag(monitor, x, true) { return; }
     // Consume any in-progress drag from state BEFORE releasing capture.
     // `ReleaseCapture` synchronously delivers `WM_CAPTURECHANGED` to this
     // window, and its handler (`on_overview_capture_lost`) clears exactly
@@ -2291,6 +2297,7 @@ pub(crate) fn on_overview_capture_lost(monitor: &str) {
     let overview_hwnd = STATE.with(|s| {
         let mut state_ref = s.borrow_mut();
         let ov = state_ref.as_mut()?.overviews.get_mut(monitor)?;
+        ov.search.editor.dragging = false;
         if ov.window_drag.is_none() && ov.carousel_drag.is_none() && ov.dock_drag.is_none() {
             return None;
         }
@@ -2550,7 +2557,7 @@ pub(crate) fn focus_window_from_search(monitor: &str, handle: HWND) {
     }
 }
 
-/// A printable keystroke (or backspace/Enter) while the overview is
+/// A printable keystroke (or Enter) while the overview is
 /// open — GNOME-style type-to-search, no click into a box needed.
 pub(crate) fn on_overview_char(monitor: &str, ch: u32) {
     match ch {
@@ -2566,34 +2573,7 @@ pub(crate) fn on_overview_char(monitor: &str, ch: u32) {
         }
         _ => {}
     }
-    let edited = STATE.with(|s| {
-        let mut state = s.borrow_mut();
-        let ov = state.as_mut()?.overviews.get_mut(monitor)?;
-        if !matches!(ov.mode, OverviewMode::Live { .. }) {
-            return None;
-        }
-        let search = &mut ov.search;
-        match ch {
-            0x08 => {
-                search.query.pop()?;
-            }
-            c => {
-                let c = char::from_u32(c).filter(|c| !c.is_control())?;
-                if search.query.chars().count() >= 64 || (search.query.is_empty() && c == ' ') {
-                    return None;
-                }
-                search.query.push(c);
-            }
-        }
-        // A new query starts back at the grouped view, at the top.
-        search.show_all = false;
-        search.scroll = 0;
-        search.selected = 0;
-        Some(())
-    });
-    if edited.is_some() {
-        super::search::refresh(monitor);
-    }
+    super::search::editor::on_char(monitor, ch as u16);
 }
 
 /// Repaints what search draws on: the chrome surface (or, without a GPU,
@@ -3095,13 +3075,10 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 let pad = scaled(12, dpi);
                 let inset = |r: &RECT| RECT { left: r.left + pad, top: r.top, right: r.right - pad, bottom: r.bottom };
                 let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-                if search.query.is_empty() {
-                    SetTextColor(mem, COLORREF(super::design::color::text_muted()));
-                    draw_text_in(mem, inset(&layout.query), "Type to search", flags);
-                } else {
-                    SetTextColor(mem, COLORREF(super::design::color::text()));
-                    draw_text_in(mem, inset(&layout.query), &format!("{}|", search.query), flags);
-                }
+                // SAFETY: the back buffer DC remains live throughout painting.
+                super::search::panel::paint_query(
+                    &mut super::canvas::GdiCanvas::new(mem, dpi), layout.query, &search, dpi,
+                );
                 let selected = search.selected_row();
                 for (row, r) in &layout.rows {
                     if selected == Some(*row) {

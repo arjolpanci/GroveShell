@@ -218,16 +218,20 @@ fn d2d(r: RECT) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 }
 }
 
+pub(super) fn query_band(dpi: u32) -> std::ops::Range<i32> {
+    let y = top(dpi) + scaled(PAD, dpi);
+    y..y + scaled(QUERY_HEIGHT, dpi)
+}
+
+mod field;
+pub(crate) use field::{paint_query, position_at};
+
 pub(crate) fn paint_panel(ctx: &ID2D1DeviceContext, layout: &PanelLayout, state: &SearchState, dpi: u32) {
     let s = |v: i32| scaled(v, dpi);
     let px = |v: i32| scaled(v, dpi) as f32;
     gpu::fill_rounded_rect(ctx, d2d(layout.panel), px(CORNER), color::surface_raised());
 
-    // The search box: the query, or a hint when empty.
-    let mut q = layout.query;
-    q.left += s(12);
-    let (text, colour) = if state.query.is_empty() { ("Type to search".to_string(), color::text_muted()) } else { (format!("{}|", state.query), color::text()) };
-    gpu::draw_text_aligned(ctx, d2d(q), &text, colour, px(16), TextAlign::Leading, true, "Segoe UI");
+    paint_query(&mut super::super::canvas::D2DCanvas::new(ctx, dpi), layout.query, state, dpi);
     if !layout.rows.is_empty() {
         let line = RECT { top: layout.query.bottom - 1, bottom: layout.query.bottom, ..layout.query };
         gpu::fill_rect_alpha(ctx, d2d(line), color::stroke(), 0.4);

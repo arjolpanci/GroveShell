@@ -838,3 +838,32 @@ pub fn stroke_rounded_rect(
         }
     }
 }
+
+/// Horizontal caret stops for a single line drawn with the canvas UI font.
+/// Return UTF-8 byte offsets so callers can slice the original string.
+pub fn caret_stops(text: &str, size: f32) -> Option<Vec<(usize, i32)>> {
+    GPU.with(|g| {
+        let g = g.borrow();
+        let factory = &g.as_ref()?.dwrite_factory;
+        let wide: Vec<_> = text.encode_utf16().collect();
+        let family = windows::core::HSTRING::from(crate::design::typography::resolved_ui_face());
+        // SAFETY: the factory and buffers live through layout creation, and
+        // each hit test writes to initialized locals at a UTF-16 boundary.
+        unsafe {
+            let format = factory.CreateTextFormat(
+                windows::core::PCWSTR(family.as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, windows::core::w!("en-us"),
+            ).ok()?;
+            let layout = factory.CreateTextLayout(&wide, &format, 65536.0, size * 2.0).ok()?;
+            let mut stops = vec![(0, 0)];
+            let mut unit = 0;
+            for (byte, ch) in text.char_indices() {
+                let (mut x, mut y) = (0.0, 0.0);
+                layout.HitTestTextPosition(unit, true, &mut x, &mut y, &mut Default::default()).ok()?;
+                stops.push((byte + ch.len_utf8(), x.round() as i32));
+                unit += ch.len_utf16() as u32;
+            }
+            Some(stops)
+        }
+    })
+}

@@ -85,6 +85,7 @@ pub(crate) enum RowRef {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SearchState {
     pub(crate) query: String,
+    pub(crate) editor: super::editor::Editor,
     /// Index into [`SearchState::rows`].
     pub(crate) selected: usize,
     /// The full file list instead of the grouped view.

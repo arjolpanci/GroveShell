@@ -9,6 +9,7 @@
 pub(crate) mod apps;
 pub(crate) mod catalog;
 pub(crate) mod commands;
+pub(crate) mod editor;
 pub(crate) mod files;
 pub(crate) mod panel;
 pub(crate) mod sections;
@@ -369,7 +370,7 @@ pub(crate) fn on_key(monitor: &str, key: Key) -> bool {
                 Then::Repaint
             }
             Key::Escape => {
-                *search = sections::SearchState::default();
+                *search = sections::SearchState { file_query_id: search.file_query_id, ..Default::default() };
                 Then::Refresh
             }
         })
@@ -513,28 +514,29 @@ pub(crate) fn show_row_menu(monitor: &str, overview_hwnd: HWND, row: sections::R
 }
 
 /// Puts `text` on the clipboard.
-fn copy_text(owner: HWND, text: &str) {
-    use windows::Win32::Foundation::HANDLE;
+fn copy_text(owner: HWND, text: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_UNICODETEXT: u32 = 13;
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: the clipboard is opened and closed here; the global block is
-    // sized for `wide`, filled while locked, and owned by the clipboard
-    // once `SetClipboardData` succeeds.
+    // SAFETY: fill the allocated block while locked. Ownership passes to
+    // Windows only on successful publication, otherwise we free it here.
     unsafe {
-        if OpenClipboard(owner).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let dst = GlobalLock(block) as *mut u16;
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(block);
-                let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(block.0));
+        let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else { return false };
+        let dst = GlobalLock(block) as *mut u16;
+        let mut copied = false;
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(block);
+            if OpenClipboard(owner).is_ok() {
+                copied = EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT, HANDLE(block.0)).is_ok();
+                let _ = CloseClipboard();
             }
         }
-        let _ = CloseClipboard();
+        if !copied {
+            let _ = GlobalFree(block);
+        }
+        copied
     }
 }

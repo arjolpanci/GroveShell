@@ -1194,8 +1194,8 @@ unsafe extern "system" fn wndproc(
         WM_MOUSEMOVE => {
             match role {
                 Role::Overview { monitor } => {
-                    let x = (lparam.0 & 0xFFFF) as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                    let x = lparam.0 as i16 as i32;
+                    let y = (lparam.0 >> 16) as i16 as i32;
                     if wparam.0 & (MK_LBUTTON.0 as usize) != 0 {
                         on_overview_drag_move(&monitor, x, y);
                     } else {
@@ -1381,8 +1381,8 @@ unsafe extern "system" fn wndproc(
                     on_bar_click(hwnd, x, is_primary, &monitor);
                 }
                 Role::Overview { monitor } => {
-                    let x = (lparam.0 & 0xFFFF) as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                    let x = lparam.0 as i16 as i32;
+                    let y = (lparam.0 >> 16) as i16 as i32;
                     on_overview_drag_end(&monitor, x, y);
                 }
                 Role::Calendar => calendar::mouse_up(
@@ -1425,6 +1425,9 @@ unsafe extern "system" fn wndproc(
                     _ => {}
                 }
             } else if let Role::Overview { monitor } = &role {
+                if search::editor::on_key(hwnd, monitor, wparam.0 as u16) {
+                    return LRESULT(0);
+                }
                 let searching = STATE
                     .with(|s| {
                         s.borrow()
