@@ -4062,7 +4062,9 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                     })
                 });
                 if launched_on_top {
-                    // What was launched is up and has the front. Leave it.
+                    // A launch may have arrived under the overview. Its
+                    // live surface can animate now without covering the picker.
+                    super::placement::animate_foreground();
                 } else if let Some(target) = target {
                     // `close_overview` already did this when the
                     // animation started, so in the common case this is a

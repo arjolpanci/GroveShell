@@ -19,6 +19,8 @@ struct Arrival {
     at: Instant,
 }
 thread_local! {
+    // SHOW, foreground activation and placement can arrive in any order.
+    static OPENINGS: RefCell<HashMap<isize, (u32, Instant)>> = RefCell::new(HashMap::new());
     static ARRIVALS:RefCell<HashMap<isize,Arrival>>=RefCell::new(HashMap::new());
 }
 
@@ -49,6 +51,52 @@ pub(super) fn shown(hwnd: HWND) -> bool {
         );
     });
     true
+}
+
+// Allow for an Activities close or an app that activates just after SHOW.
+// A later Alt+Tab to a background window must not look like a new launch.
+const OPEN_GRACE: Duration = Duration::from_millis(500);
+
+pub(super) fn waiting_for_focus(hwnd: HWND) -> bool {
+    OPENINGS.with(|q| q.borrow().get(&(hwnd.0 as isize)).is_some_and(|(_, at)| at.elapsed() < OPEN_GRACE))
+}
+
+fn take_opening(
+    queued: &mut HashMap<isize, (u32, Instant)>,
+    hwnd: isize,
+    pid: u32,
+    now: Instant,
+) -> bool {
+    queued.retain(|_, (_, at)| now.saturating_duration_since(*at) < OPEN_GRACE);
+    queued.remove(&hwnd).is_some_and(|(owner, _)| owner == pid)
+}
+
+/// Called after placement, once workspace parking and any overlapping
+/// Activities close have finished. Only the foreground app gets an effect.
+pub(super) fn animate_foreground() {
+    if OPENINGS.with(|q| q.borrow().is_empty()) {
+        return;
+    }
+    // SAFETY: foreground and process queries only. A stale HWND fails closed.
+    let mut pid = 0;
+    let hwnd = unsafe {
+        let hwnd = GetForegroundWindow();
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        hwnd
+    };
+    let raw = hwnd.0 as isize;
+    let visible = STATE.with(|s| {
+        let state = s.borrow();
+        let st = state.as_ref()?;
+        let monitor = st.workspaces.monitor_of_window(raw)?;
+        let tracker = st.workspaces.get(&monitor)?;
+        let in_overview = st.overviews.get(&monitor)
+            .is_some_and(|ov| matches!(ov.mode, super::overview::OverviewMode::Live { .. }));
+        Some(!in_overview && tracker.workspace_of(raw) == Some(tracker.current_id()))
+    });
+    if visible == Some(true) && OPENINGS.with(|q| take_opening(&mut q.borrow_mut(), raw, pid, Instant::now())) {
+        super::genie::animate_open(hwnd);
+    }
 }
 
 fn fit(r: RECT, from: RECT, to: RECT) -> RECT {
@@ -140,14 +188,12 @@ fn relocate(w: &mut WindowRecord, from: &MonitorInfo, to: &MonitorInfo) -> bool 
 }
 
 pub(super) fn place(w: &mut WindowRecord, monitors: &[MonitorInfo]) -> Option<Destination> {
-    let arrival = ARRIVALS.with(|q| q.borrow_mut().remove(&w.hwnd));
-    let target = pending_launch::take_match(w.pid, w.exe_name.as_deref())
-        .or_else(|| {
-            arrival
-                .filter(|a| a.pid == w.pid && a.at.elapsed() < Duration::from_secs(3))
-                .map(|a| a.target)
-        })
-        .or_else(pending_launch::cursor_target)?;
+    let arrival = ARRIVALS.with(|q| q.borrow_mut().remove(&w.hwnd))
+        .filter(|a| a.pid == w.pid && a.at.elapsed() < Duration::from_secs(3));
+    let launch = pending_launch::take_match(w.pid, w.exe_name.as_deref());
+    // An initial scan of already-open windows has neither signal.
+    let opened = arrival.as_ref().map(|a| a.at).or_else(|| launch.as_ref().map(|_| Instant::now()));
+    let target = launch.or_else(|| arrival.map(|a| a.target)).or_else(pending_launch::cursor_target)?;
     let to = monitors.iter().find(|m| m.device_name == target.0)?;
     let r = w.rect;
     let source = super::monitors::monitor_index_for_center(
@@ -169,6 +215,13 @@ pub(super) fn place(w: &mut WindowRecord, monitors: &[MonitorInfo]) -> Option<De
         } else {
             tracker.current_index()
         };
+        if let Some(at) = opened.filter(|at| at.elapsed() < OPEN_GRACE && index == tracker.current_index()) {
+            OPENINGS.with(|q| {
+                let mut q = q.borrow_mut();
+                q.retain(|_, (_, t)| t.elapsed() < OPEN_GRACE);
+                q.insert(w.hwnd, (w.pid, at));
+            });
+        }
         Some((target.0, index))
     })
 }
@@ -176,6 +229,18 @@ pub(super) fn place(w: &mut WindowRecord, monitors: &[MonitorInfo]) -> Option<De
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_recent_first_show_for_the_same_process_can_animate_once() {
+        let now = Instant::now();
+        let mut queued = HashMap::from([(1, (10, now)), (2, (20, now)), (3, (30, now))]);
+        assert!(!take_opening(&mut queued, 4, 10, now));
+        assert!(take_opening(&mut queued, 1, 10, now));
+        assert!(!take_opening(&mut queued, 1, 10, now));
+        assert!(!take_opening(&mut queued, 2, 99, now));
+        assert!(!take_opening(&mut queued, 3, 30, now + OPEN_GRACE));
+        assert!(queued.is_empty());
+    }
+
     #[test]
     fn keeps_relative_position_and_respects_reserved_edges() {
         let a = RECT {

@@ -394,6 +394,9 @@ unsafe extern "system" fn win_event_proc(
     }
     if event == 0x0003 {
         on_foreground_changed(hwnd);
+        if super::placement::waiting_for_focus(hwnd) {
+            schedule_window_sync(true);
+        }
     } else {
         schedule_window_sync(event == EVENT_OBJECT_SHOW && super::placement::shown(hwnd));
     }
@@ -422,6 +425,7 @@ pub(crate) fn on_window_sync_timer(bar_hwnd: HWND) {
     }
     FAST_SYNC.with(|a| a.set(0));
     sync_workspaces();
+    super::placement::animate_foreground();
     super::last_seen::drop_closed();
     refresh_bar_indicator();
     let monitors: Vec<String> = STATE.with(|s| {
