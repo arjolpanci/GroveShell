@@ -1,4 +1,6 @@
 //! Native toast positioning and a calendar-scoped Windows feed.
+mod scroll;
+
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::core::Result;
@@ -168,11 +170,13 @@ fn capacity(hwnd: HWND) -> usize {
     // SAFETY: the calendar exists across opens and both output buffers are local.
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if GetWindowRect(hwnd, &mut rect).is_err() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        if GetWindowRect(hwnd, &mut rect).is_err() || !GetMonitorInfoW(monitor, &mut info).as_bool()
+        {
             return MAX_ROWS;
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let space = info.rcWork.bottom - rect.top - scaled(calendar::FIXED_HEIGHT + FOOTER + 6, dpi);
+        let space =
+            info.rcWork.bottom - rect.top - scaled(calendar::FIXED_HEIGHT + FOOTER + 6, dpi);
         (space / scaled(ROW_HEIGHT, dpi)).clamp(1, MAX_ROWS as i32) as usize
     }
 }
@@ -208,8 +212,11 @@ fn item(n: UserNotification) -> Result<Item> {
         .join(" — ");
     Ok(Item {
         id: n.Id()?,
-        app_id: n.AppInfo().and_then(|a| a.AppUserModelId())
-            .map(|s| s.to_string_lossy()).unwrap_or_default(),
+        app_id: n
+            .AppInfo()
+            .and_then(|a| a.AppUserModelId())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default(),
         time: n.CreationTime()?.UniversalTime,
         app,
         summary,
@@ -226,7 +233,7 @@ struct Feed {
     pending: Option<Pending>,
     refresh: Option<Instant>,
     items: Vec<Item>,
-    offset: usize,
+    scroll: scroll::Scroll,
     expansion: Expansion,
     capacity: usize,
     message: &'static str,
@@ -245,7 +252,8 @@ impl Feed {
             self.capacity
         } else {
             COLLAPSED.min(self.capacity)
-        }.max(1)
+        }
+        .max(1)
     }
 
     fn start(&mut self, request: bool) -> Result<()> {
@@ -284,33 +292,53 @@ impl Feed {
             }
             Access::Unspecified => {
                 self.items.clear();
+                self.clamp_view();
                 self.can_request = true;
                 self.message = "Allow notification access";
             }
             _ => {
                 self.items.clear();
+                self.clamp_view();
                 self.message = "Access denied · Use Win+N";
             }
         }
         Ok(())
     }
 
+    fn clamp_view(&mut self) {
+        if self.items.len() <= COLLAPSED {
+            self.expansion = Expansion::default();
+        }
+        let max = self.items.len().saturating_sub(self.page()) as f32;
+        self.scroll.offset = self.scroll.offset.min(max);
+    }
+
     fn replace_items(&mut self, mut items: Vec<Item>, count: u32) -> bool {
         items.sort_by_key(|i| std::cmp::Reverse(i.time));
         self.pending = None;
         self.refresh = Some(Instant::now() + Duration::from_secs(2));
-        if items.len() <= COLLAPSED {
-            self.expansion = Expansion::default();
+
+        // Preserve the first visible item when new notifications arrive
+        // above a reader. At the top, always show the newest arrival.
+        if self.scroll.offset > 0.0 {
+            if let Some(first) = self.items.get(self.scroll.offset as usize) {
+                if let Some(index) = items.iter().position(|n| n.id == first.id) {
+                    self.scroll.offset = index as f32 + self.scroll.offset.fract();
+                }
+            }
         }
-        self.offset = self.offset.min(items.len().saturating_sub(self.page()));
         let message = if count == 0 {
             "No new notifications"
         } else {
             "Open Win+N for all notifications"
         };
         let changed = self.items != items || self.message != message;
+        if changed {
+            self.error = None;
+        }
         self.message = message;
         self.items = items;
+        self.clamp_view();
         changed
     }
 
@@ -360,6 +388,8 @@ pub(super) fn open(hwnd: HWND, request: bool) {
 }
 
 pub(super) fn close(hwnd: HWND) {
+    release_drag(hwnd);
+    // SAFETY: this window owns the listener poll timer.
     unsafe {
         let _ = KillTimer(hwnd, TIMER);
     }
@@ -408,6 +438,7 @@ pub(super) enum Target {
     Dismiss(u32),
     Clear,
     Expand,
+    Scrollbar,
 }
 
 pub(super) fn heights(dpi: u32) -> (i32, i32) {
@@ -415,8 +446,15 @@ pub(super) fn heights(dpi: u32) -> (i32, i32) {
         let f = f.borrow();
         let capacity = f.capacity.max(1);
         let rows = f.expansion.rows(f.items.len(), capacity);
-        let footer = if f.items.len().min(capacity) > COLLAPSED { scaled(FOOTER, dpi) } else { 0 };
-        ((rows * scaled(ROW_HEIGHT, dpi) as f32).round() as i32, footer)
+        let footer = if f.items.len().min(capacity) > COLLAPSED {
+            scaled(FOOTER, dpi)
+        } else {
+            0
+        };
+        (
+            (rows * scaled(ROW_HEIGHT, dpi) as f32).round() as i32,
+            footer,
+        )
     })
 }
 
@@ -427,20 +465,29 @@ pub(super) fn frame() -> bool {
     FEED.with(|f| f.borrow_mut().expansion.step(step))
 }
 
-fn row_rect(l: &CalLayout, i: usize) -> RECT {
-    let height = scaled(ROW_HEIGHT, l.dpi);
-    let top = l.notif_body.top + i as i32 * height;
-    RECT { top, bottom: top + height, ..l.notif_body }
+fn access_rect(l: &CalLayout) -> RECT {
+    RECT {
+        bottom: l.notif_body.top + scaled(ROW_HEIGHT, l.dpi),
+        ..l.notif_body
+    }
 }
 
 fn clear_rect(l: &CalLayout) -> RECT {
-    RECT { left: l.notif_header.right - scaled(70, l.dpi), ..l.notif_header }
+    RECT {
+        left: l.notif_header.right - scaled(70, l.dpi),
+        ..l.notif_header
+    }
 }
 
 fn dismiss_rect(row: RECT, dpi: u32) -> RECT {
     let side = scaled(26, dpi);
     let top = (row.top + row.bottom - side) / 2;
-    RECT { left: row.right - side, top, right: row.right, bottom: top + side }
+    RECT {
+        left: row.right - side,
+        top,
+        right: row.right,
+        bottom: top + side,
+    }
 }
 
 pub(super) fn hit(l: &CalLayout, x: i32, y: i32) -> Option<Target> {
@@ -452,20 +499,25 @@ pub(super) fn hit(l: &CalLayout, x: i32, y: i32) -> Option<Target> {
         if calendar::contains(l.footer, x, y) {
             return Some(Target::Expand);
         }
+        if f.track(l)
+            .is_some_and(|t| calendar::contains(t.bounds, x, y))
+        {
+            return Some(Target::Scrollbar);
+        }
         if !calendar::contains(l.notif_body, x, y) {
             return None;
         }
-        if f.can_request && calendar::contains(row_rect(l, 0), x, y) {
+        if f.can_request && calendar::contains(access_rect(l), x, y) {
             return Some(Target::Access);
         }
-        f.items.iter().skip(f.offset).take(MAX_ROWS).enumerate().find_map(|(i, n)| {
-            let row = row_rect(l, i);
+        let target = f.visible(l).find_map(|(row, n)| {
             if calendar::contains(dismiss_rect(row, l.dpi), x, y) {
                 Some(Target::Dismiss(n.id))
             } else {
                 calendar::contains(row, x, y).then_some(Target::Row(n.id))
             }
-        })
+        });
+        target
     })
 }
 
@@ -474,7 +526,10 @@ pub(super) fn tip(target: Option<Target>) -> String {
         Some(Target::Clear) => "Clear all Windows notifications".into(),
         Some(Target::Dismiss(_)) => "Dismiss notification".into(),
         Some(Target::Row(id)) => FEED.with(|f| {
-            f.borrow().items.iter().find(|n| n.id == id)
+            f.borrow()
+                .items
+                .iter()
+                .find(|n| n.id == id)
                 .map(|n| format!("Open {}\n{}", n.app, n.summary))
                 .unwrap_or_default()
         }),
@@ -487,9 +542,11 @@ impl Feed {
         // Discard any snapshot requested before Windows accepted the action.
         self.pending = None;
         self.items.retain(|n| id.is_some_and(|id| id != n.id));
-        let count = self.items.len() as u32;
-        let items = std::mem::take(&mut self.items);
-        self.replace_items(items, count);
+        self.clamp_view();
+        self.refresh = Some(Instant::now() + Duration::from_secs(2));
+        if self.items.is_empty() {
+            self.message = "No new notifications";
+        }
         self.error = None;
     }
 }
@@ -501,29 +558,45 @@ pub(super) fn click(hwnd: HWND, target: Target) {
             FEED.with(|f| {
                 let mut f = f.borrow_mut();
                 f.expansion.expanded = !f.expansion.expanded;
-                f.offset = 0;
+                f.scroll.offset = 0.0;
             });
             calendar::animate(hwnd);
         }
         Target::Row(id) => {
             // Listener exposes the sender, not the original toast's action.
             // Never interpret notification text as a command or URL.
-            let app = FEED.with(|f| f.borrow().items.iter()
-                .find(|n| n.id == id).map(|n| n.app_id.clone()));
+            let app = FEED.with(|f| {
+                f.borrow()
+                    .items
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.app_id.clone())
+            });
             let Some(app) = app else { return };
             let path = format!(r"shell:AppsFolder\{app}");
-            if !app.is_empty() && super::pending_launch::open(
-                std::path::Path::new(&path), None, false, super::pending_launch::cursor_target(),
-            ) {
+            if !app.is_empty()
+                && super::pending_launch::open(
+                    std::path::Path::new(&path),
+                    None,
+                    false,
+                    super::pending_launch::cursor_target(),
+                )
+            {
                 calendar::hide_calendar(false);
             } else {
                 FEED.with(|f| f.borrow_mut().error = Some("Can't open app - use Win+N"));
                 // SAFETY: hwnd belongs to this calendar message.
-                unsafe { let _ = InvalidateRect(hwnd, None, false); }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
         }
         Target::Dismiss(_) | Target::Clear => {
-            let id = if let Target::Dismiss(id) = target { Some(id) } else { None };
+            let id = if let Target::Dismiss(id) = target {
+                Some(id)
+            } else {
+                None
+            };
             update(hwnd, |feed| {
                 let result = Listener::Current().and_then(|listener| match id {
                     Some(id) => listener.RemoveNotification(id),
@@ -541,17 +614,73 @@ pub(super) fn click(hwnd: HWND, target: Target) {
     }
 }
 
-pub(super) fn scroll(hwnd: HWND, delta: isize) {
-    update(hwnd, |f| {
-        if !f.expansion.expanded && f.capacity > COLLAPSED {
-            return Ok(false);
+fn layout(hwnd: HWND) -> CalLayout {
+    // SAFETY: the calendar is live while its input message is handled.
+    calendar::cal_layout(unsafe { GetDpiForWindow(hwnd) }.max(96))
+}
+
+fn repaint(hwnd: HWND) {
+    // SAFETY: invalidates the calendar client area without erasing it.
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+pub(super) fn scroll(hwnd: HWND, delta: i16, x: i32, y: i32) {
+    let mut pt = windows::Win32::Foundation::POINT { x, y };
+    // SAFETY: WM_MOUSEWHEEL supplies signed screen coordinates.
+    if !unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        return;
+    }
+    let l = layout(hwnd);
+    let area = RECT {
+        top: l.notif_header.top,
+        ..l.card
+    };
+    if calendar::contains(area, pt.x, pt.y) && FEED.with(|f| f.borrow_mut().wheel(delta)) {
+        // Scrolling must not restart the listener poll or interrupt its pending request.
+        calendar::refresh_hover(hwnd);
+        calendar::animate(hwnd);
+        repaint(hwnd);
+    }
+}
+
+pub(super) fn begin_drag(hwnd: HWND, y: i32) {
+    let l = layout(hwnd);
+    if FEED.with(|f| f.borrow_mut().begin_drag(&l, y)) {
+        // SAFETY: capture is scoped to this drag, released on button up or close.
+        unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
         }
-        let old = f.offset;
-        f.offset = old
-            .saturating_add_signed(delta)
-            .min(f.items.len().saturating_sub(f.page()));
-        Ok(old != f.offset)
-    });
+        repaint(hwnd);
+    }
+}
+
+pub(super) fn drag(hwnd: HWND, y: i32) -> bool {
+    let l = layout(hwnd);
+    if FEED.with(|f| f.borrow_mut().drag(&l, y)) {
+        repaint(hwnd);
+        return true;
+    }
+    false
+}
+
+pub(super) fn cancel_drag() {
+    FEED.with(|f| f.borrow_mut().end_drag());
+}
+
+pub(super) fn release_drag(hwnd: HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+    if !FEED.with(|f| f.borrow_mut().end_drag()) {
+        return false;
+    }
+    // SAFETY: never release another control's capture.
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+    true
 }
 
 pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
@@ -559,11 +688,22 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
     FEED.with(|f| {
         let f = f.borrow();
         let count = f.items.len();
-        let title = if count > 0 { format!("Notifications ({count})") } else { "Notifications".into() };
+        let title = if count > 0 {
+            format!("Notifications ({count})")
+        } else {
+            "Notifications".into()
+        };
         c.set_text_color(COLORREF(color::text()));
         c.set_font_size(typography::CAPTION_PX);
         let clear = clear_rect(l);
-        c.text(RECT { right: clear.left, ..l.notif_header }, f.error.unwrap_or(&title), flags);
+        c.text(
+            RECT {
+                right: clear.left,
+                ..l.notif_header
+            },
+            f.error.unwrap_or(&title),
+            flags,
+        );
         if count > 0 {
             calendar::highlight(c, clear, l.dpi, Target::Clear);
             c.text(clear, "Clear all", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -573,7 +713,7 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
         c.push_clip(body);
         if count == 0 {
             if f.can_request {
-                calendar::highlight(c, row_rect(l, 0), l.dpi, Target::Access);
+                calendar::highlight(c, access_rect(l), l.dpi, Target::Access);
             }
             c.set_text_color(COLORREF(if f.can_request {
                 color::accent()
@@ -590,9 +730,7 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
                 flags,
             );
         }
-        for (i, n) in f.items.iter().skip(f.offset).take(MAX_ROWS).enumerate() {
-            let row = row_rect(l, i);
-            if row.top >= body.bottom { break; }
+        for (row, n) in f.visible(l) {
             calendar::highlight(c, row, l.dpi, Target::Row(n.id));
             let top = row.top;
             let dismiss = dismiss_rect(row, l.dpi);
@@ -600,7 +738,11 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             c.set_text_color(COLORREF(color::text()));
             c.set_font_size(16);
             c.text(dismiss, "\u{00d7}", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            let body = RECT { left: body.left + scaled(6, l.dpi), right: dismiss.left, ..body };
+            let body = RECT {
+                left: body.left + scaled(6, l.dpi),
+                right: dismiss.left,
+                ..body
+            };
             c.set_font_size(typography::CAPTION_PX);
             c.set_text_color(COLORREF(color::text_muted()));
             c.text(
@@ -625,6 +767,9 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             );
         }
         c.pop_clip();
+        if let Some(track) = f.track(l) {
+            track.paint(c, l.dpi);
+        }
         if l.footer.bottom > l.footer.top {
             calendar::highlight(c, l.footer, l.dpi, Target::Expand);
             let mid = (l.footer.top + l.footer.bottom) / 2;
@@ -633,16 +778,32 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             } else {
                 super::glyph::CHEVRON_DOWN
             };
-            let half = ((f.expansion.progress - 0.5).abs() * scaled(14, l.dpi) as f32).round() as i32;
+            let half =
+                ((f.expansion.progress - 0.5).abs() * scaled(14, l.dpi) as f32).round() as i32;
             c.set_text_color(COLORREF(color::text()));
             c.set_font_size(typography::CAPTION_PX);
-            let label = if f.expansion.expanded { "Show less" } else { "Show more" };
+            let label = if f.expansion.expanded {
+                "Show less"
+            } else {
+                "Show more"
+            };
             let center = (l.footer.left + l.footer.right) / 2;
-            let label_rect = RECT { right: l.footer.right - scaled(22, l.dpi), ..l.footer };
+            let label_rect = RECT {
+                right: l.footer.right - scaled(22, l.dpi),
+                ..l.footer
+            };
             c.text(label_rect, label, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
             let left = center + scaled(28, l.dpi);
             if half > 0 {
-                c.glyph(RECT { left, right: left + scaled(16, l.dpi), top: mid - half, bottom: mid + half }, arrow);
+                c.glyph(
+                    RECT {
+                        left,
+                        right: left + scaled(16, l.dpi),
+                        top: mid - half,
+                        bottom: mid + half,
+                    },
+                    arrow,
+                );
             }
         }
     });
@@ -653,7 +814,10 @@ mod tests {
     use super::*;
     #[test]
     fn feed_orders_newest_first_and_clamps_when_notifications_disappear() {
-        let mut feed = Feed { capacity: MAX_ROWS, ..Default::default() };
+        let mut feed = Feed {
+            capacity: MAX_ROWS,
+            ..Default::default()
+        };
         let row = |time| Item {
             id: time as u32,
             app_id: String::new(),
@@ -663,9 +827,9 @@ mod tests {
         };
         feed.replace_items(vec![row(2), row(1), row(3)], 3);
         assert_eq!(feed.items[0].time, 3);
-        feed.offset = 1;
+        feed.scroll.offset = 1.0;
         feed.replace_items(vec![row(1)], 1);
-        assert_eq!(feed.offset, 0);
+        assert_eq!(feed.scroll.offset, 0.0);
         feed.replace_items(vec![], 0);
         assert_eq!(feed.message, "No new notifications");
         feed.replace_items(vec![], 1);
@@ -692,7 +856,13 @@ mod tests {
     fn dismissal_uses_windows_id_and_does_not_remove_similar_rows() {
         let mut feed = Feed::default();
         for id in [42, 17] {
-            feed.items.push(Item { id, app_id: "app".into(), app: "App".into(), time: 1, summary: "Hello".into() });
+            feed.items.push(Item {
+                id,
+                app_id: "app".into(),
+                app: "App".into(),
+                time: 1,
+                summary: "Hello".into(),
+            });
         }
         feed.removed(Some(17));
         assert_eq!(feed.items.len(), 1);
@@ -718,6 +888,92 @@ mod tests {
         assert_eq!(e.rows(3, 5), 3.0);
         assert_eq!(e.rows(30, 4), 4.0);
         assert_eq!(e.rows(30, 1), 1.0);
+    }
+
+    fn sample(id: u32) -> Item {
+        Item {
+            id,
+            time: id as i64,
+            app_id: "example".into(),
+            app: "Calendar".into(),
+            summary: format!("Design review starts in {id} minutes"),
+        }
+    }
+
+    fn populated(count: u32) -> Feed {
+        let mut f = Feed {
+            capacity: MAX_ROWS,
+            ..Default::default()
+        };
+        f.replace_items((1..=count).map(sample).collect(), count);
+        f
+    }
+
+    #[test]
+    fn small_deltas_accumulate_and_refresh_keeps_the_same_row_in_view() {
+        let mut f = populated(9);
+        assert!(!f.wheel(120));
+        assert!(f.wheel(-120));
+        assert!(f.expansion.expanded);
+        assert_eq!(f.scroll.offset, 0.0);
+        for _ in 0..4 {
+            assert!(f.wheel(-15));
+        }
+        assert_eq!(f.scroll.offset, 0.5);
+        assert!(f.wheel(-120));
+        f.replace_items((1..=10).map(sample).collect(), 10);
+        assert_eq!(f.scroll.offset, 2.5);
+        f.wheel(i16::MIN);
+        assert_eq!(f.scroll.offset, 5.0);
+        f.wheel(i16::MAX);
+        assert_eq!(f.scroll.offset, 0.0);
+        f.replace_items((1..=11).map(sample).collect(), 11);
+        assert_eq!(f.scroll.offset, 0.0);
+    }
+
+    #[test]
+    fn clipped_rows_actions_and_thumb_use_the_same_geometry() {
+        for dpi in [96, 120, 144, 192, 240] {
+            let mut f = populated(9);
+            f.wheel(-120);
+            f.expansion.step(1.0);
+            f.wheel(-60);
+            FEED.with(|cell| cell.replace(f));
+            let l = calendar::cal_layout(dpi);
+            let b = l.notif_body;
+            assert!(l.card.bottom <= scaled(calendar::CAL_HEIGHT, dpi));
+            assert_eq!(hit(&l, b.left, b.top), Some(Target::Row(9)));
+            assert_eq!(hit(&l, b.left, b.bottom - 1), Some(Target::Row(4)));
+            assert_eq!(hit(&l, b.left, b.bottom), Some(Target::Expand));
+            assert_eq!(hit(&l, b.right, b.top), Some(Target::Scrollbar));
+            assert_eq!(
+                hit(&l, b.right - scaled(20, dpi), b.top + scaled(52, dpi)),
+                Some(Target::Dismiss(8))
+            );
+            assert_eq!(hit(&l, b.right - 1, b.top - 1), Some(Target::Clear));
+            FEED.with(|cell| {
+                let mut f = cell.take();
+                assert!(f.begin_drag(&l, b.bottom - 1));
+                assert_eq!(f.scroll.offset, 4.0);
+                assert!(f.drag(&l, b.top - 100));
+                assert_eq!(f.scroll.offset, 0.0);
+                assert!(f.end_drag());
+                assert!(!f.drag(&l, b.bottom));
+            });
+        }
+    }
+
+    #[test]
+    fn short_lists_have_no_scrollbar_or_extra_footer() {
+        for count in 0..=5 {
+            let mut f = populated(count);
+            f.wheel(-120);
+            f.expansion.step(1.0);
+            FEED.with(|cell| cell.replace(f));
+            let l = calendar::cal_layout(96);
+            assert_eq!(l.footer.bottom > l.footer.top, count > 2);
+            FEED.with(|cell| assert!(cell.take().track(&l).is_none()));
+        }
     }
 
     #[test]

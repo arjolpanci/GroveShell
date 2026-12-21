@@ -1291,7 +1291,10 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_MOUSEWHEEL if role == Role::Calendar => {
-            notifications::scroll(hwnd, if (wparam.0 >> 16) as u16 as i16 > 0 { -1 } else { 1 });
+            notifications::scroll(
+                hwnd, (wparam.0 >> 16) as i16,
+                lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32,
+            );
             LRESULT(0)
         }
         WM_MOUSEWHEEL if role == Role::QuickSettings => {
@@ -1299,6 +1302,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            if role == Role::Calendar { calendar::capture_lost(hwnd); }
             if role == Role::QuickSettings { on_quick_settings_mouse_up(); }
             // Mouse capture moved to some other window (or none) without
             // this one seeing the matching `WM_LBUTTONUP` first — see

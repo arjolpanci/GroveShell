@@ -225,10 +225,17 @@ fn target_at(hwnd: HWND, x: i32, y: i32) -> Option<Target> {
 pub(super) fn mouse_down(hwnd: HWND, x: i32, y: i32) {
     let target = target_at(hwnd, x, y);
     POINTER.with(|p| p.borrow_mut().pressed = target);
+    if target == Some(Target::Scrollbar) {
+        notifications::begin_drag(hwnd, y);
+    }
 }
 
 pub(super) fn mouse_up(hwnd: HWND, x: i32, y: i32) {
     let pressed = POINTER.with(|p| p.borrow_mut().pressed.take());
+    if notifications::release_drag(hwnd) {
+        refresh_hover(hwnd);
+        return;
+    }
     // A refresh can move a different notification under the pointer.
     if pressed != target_at(hwnd, x, y) {
         return;
@@ -241,17 +248,25 @@ pub(super) fn mouse_up(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-pub(super) fn wants_hand(hwnd: HWND) -> bool {
+fn under_cursor(hwnd: HWND) -> Option<Target> {
     let mut pt = windows::Win32::Foundation::POINT::default();
     // SAFETY: the point is local and the window belongs to this thread.
     unsafe {
         if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_err()
             || !windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt).as_bool()
         {
-            return false;
+            return None;
         }
     }
-    target_at(hwnd, pt.x, pt.y).is_some()
+    target_at(hwnd, pt.x, pt.y)
+}
+
+pub(super) fn refresh_hover(hwnd: HWND) {
+    set_hover(hwnd, under_cursor(hwnd));
+}
+
+pub(super) fn wants_hand(hwnd: HWND) -> bool {
+    under_cursor(hwnd).is_some_and(|t| t != Target::Scrollbar)
 }
 
 fn set_hover(hwnd: HWND, target: Option<Target>) {
@@ -267,6 +282,10 @@ fn set_hover(hwnd: HWND, target: Option<Target>) {
 
 pub(super) fn mouse_move(hwnd: HWND, x: i32, y: i32) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+    if POINTER.with(|p| p.borrow().pressed == Some(Target::Scrollbar)) && notifications::drag(hwnd, y) {
+        set_hover(hwnd, Some(Target::Scrollbar));
+        return;
+    }
     set_hover(hwnd, target_at(hwnd, x, y));
     let mut tracking = TRACKMOUSEEVENT {
         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -278,7 +297,14 @@ pub(super) fn mouse_move(hwnd: HWND, x: i32, y: i32) {
     unsafe { let _ = TrackMouseEvent(&mut tracking); }
 }
 
+pub(super) fn capture_lost(hwnd: HWND) {
+    notifications::cancel_drag();
+    POINTER.with(|p| p.borrow_mut().pressed = None);
+    refresh_hover(hwnd);
+}
+
 pub(super) fn mouse_leave(hwnd: HWND) {
+    if POINTER.with(|p| p.borrow().pressed == Some(Target::Scrollbar)) { return; }
     POINTER.with(|p| p.borrow_mut().pressed = None);
     set_hover(hwnd, None);
 }
@@ -298,8 +324,12 @@ pub(super) fn highlight(c: &mut dyn Canvas, rect: RECT, dpi: u32, target: Target
 }
 
 pub(super) fn animate(hwnd: HWND) {
+    // Re-arming a running timer postpones its next tick indefinitely on
+    // high-frequency touchpad input.
+    if FRAME_ARMED.with(|a| a.get()) { return; }
     // SAFETY: the timer belongs to the live calendar window.
-    unsafe { SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None); }
+    let id = unsafe { SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None) };
+    FRAME_ARMED.with(|a| a.set(id != 0));
 }
 
 /// The weekday the 1st of `(year, month)` falls on, walked from a month
@@ -492,22 +522,12 @@ pub(crate) fn paint_calendar(hwnd: HWND) {
     }
 }
 
-/// Hides the calendar flyout if it's open. `restore_focus` should be
-/// `true` for an explicit dismiss (toggle-off click, Escape) and
-/// `false` when it's being closed because another flyout is about to
-/// take over (that flyout will own focus next) or because it's losing
-/// activation naturally (the user already clicked something else,
-/// which is already becoming foreground on its own — forcing our
-/// stashed `previous_foreground` back at that moment would fight the
-/// click that just happened).
 /// Timer driving the dropdown reveal, at the same 16ms cadence Quick
 /// Settings uses.
 pub(crate) const CAL_TIMER_ID: usize = 72;
 
 thread_local! {
-    /// The calendar's open/close lifecycle. Shares `flyout::Flyout` with
-    /// Quick Settings so both flyouts unroll with one motion system
-    /// (spec §5).
+    static FRAME_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Closing discards notification data immediately. Keep just the last
     // displayed height so an expanded panel rolls up without snapping.
     static CLOSING_HEIGHT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
@@ -552,11 +572,11 @@ fn apply_reveal(hwnd: HWND, progress: f32) {
 pub(super) fn content_changed(hwnd: HWND) {
     if MOTION.with(|m| m.borrow().phase == super::flyout::FlyoutPhase::Open) {
         apply_reveal(hwnd, 1.0);
+        refresh_hover(hwnd);
     }
 }
 
-/// Advances the reveal one frame. Returns once the flyout has settled, so
-/// the caller can drop the timer and hide the window.
+/// Stop the frame timer once reveal, row expansion and hover have all settled.
 pub(crate) fn tick(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{KillTimer, ShowWindow, SW_HIDE};
     let progress = MOTION.with(|m| {
@@ -584,6 +604,7 @@ pub(crate) fn tick(hwnd: HWND) {
         }
         if !glowing && !resized && !MOTION.with(|m| m.borrow().is_animating()) {
             let _ = KillTimer(hwnd, CAL_TIMER_ID);
+            FRAME_ARMED.with(|a| a.set(false));
         }
         if !MOTION.with(|m| m.borrow().is_visible()) {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -615,11 +636,11 @@ pub(crate) fn hide_calendar(restore_focus: bool) {
         let mut client = RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
         CLOSING_HEIGHT.with(|h| h.set(client.bottom));
+        super::notifications::close(hwnd);
         POINTER.with(|p| p.replace(Pointer::default()));
         super::tooltips::destroy(hwnd);
-        super::notifications::close(hwnd);
         MOTION.with(|m| m.borrow_mut().close());
-        SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None);
+        animate(hwnd);
         if restore_focus && !previous.0.is_null() {
             let _ = SetForegroundWindow(previous);
         }
@@ -673,7 +694,7 @@ pub(crate) fn toggle_calendar() {
         }
         MOTION.with(|m| m.borrow_mut().open());
         apply_reveal(hwnd, 0.0);
-        SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None);
+        animate(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
