@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HWND, SIZE};
@@ -77,12 +78,17 @@ impl AppIcon {
     }
 }
 
+// A shell provider or removable volume may be unavailable briefly. Limit
+// failed lookups during painting while allowing a later rebuild to recover.
+const MISS_TTL: Duration = Duration::from_secs(5);
+
+enum IconEntry {
+    Ready(Rc<AppIcon>),
+    Missing(Instant),
+}
+
 thread_local! {
-    /// Shell parsing name (a path, or `shell:AppsFolder\<AUMID>`) → icon.
-    /// Kept for the process's lifetime: the set is small and an app's
-    /// icon does not change while the shell runs. A failed lookup is
-    /// cached too, so a broken entry is asked once, not on every rebuild.
-    static ICONS: RefCell<HashMap<String, Option<Rc<AppIcon>>>> = RefCell::new(HashMap::new());
+    static ICONS: RefCell<HashMap<String, IconEntry>> = RefCell::new(HashMap::new());
 }
 
 /// The icon for a file: a shortcut, an executable, or anything else the
@@ -174,14 +180,30 @@ pub(crate) fn for_file_type(extension: Option<&str>, is_dir: bool) -> Option<Rc<
 }
 
 fn cached(key: &str, load: impl FnOnce() -> Option<AppIcon>) -> Option<Rc<AppIcon>> {
-    if let Some(hit) = ICONS.with(|c| c.borrow().get(key).cloned()) {
+    let hit = ICONS.with(|c| match c.borrow().get(key)? {
+        IconEntry::Ready(icon) => Some(Some(icon.clone())),
+        IconEntry::Missing(at) if at.elapsed() < MISS_TTL => Some(None),
+        IconEntry::Missing(_) => None,
+    });
+    if let Some(hit) = hit {
         return hit;
     }
-    // Loaded outside the borrow: the shell call can pump messages, and a
-    // re-entrant lookup must not find the cache already borrowed.
-    let icon = load().map(Rc::new);
-    ICONS.with(|c| c.borrow_mut().insert(key.to_string(), icon.clone()));
-    icon
+    // Shell calls may pump messages. Keep the borrow short and preserve a
+    // successful re-entrant lookup even when the outer request fails.
+    let loaded = load();
+    ICONS.with(|c| {
+        let mut cache = c.borrow_mut();
+        if let Some(IconEntry::Ready(icon)) = cache.get(key) {
+            return Some(icon.clone());
+        }
+        let icon = loaded.map(Rc::new);
+        let entry = match &icon {
+            Some(icon) => IconEntry::Ready(icon.clone()),
+            None => IconEntry::Missing(Instant::now()),
+        };
+        cache.insert(key.to_string(), entry);
+        icon
+    })
 }
 
 fn from_shell(parsing_name: &str) -> Option<AppIcon> {
@@ -405,14 +427,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_is_cached() {
-        // SAFETY: as above.
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        }
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-        let path = Path::new(&windir).join("explorer.exe");
-        let (a, b) = (for_path(&path).unwrap(), for_path(&path).unwrap());
+    fn missing_icons_are_throttled_then_retried_and_cached() {
+        let key = "test:transient";
+        assert!(cached(key, || None).is_none());
+        assert!(cached(key, || panic!("retried too soon")).is_none());
+        ICONS.with(|cache| {
+            cache.borrow_mut().insert(key.into(), IconEntry::Missing(Instant::now() - MISS_TTL));
+        });
+        let a = cached(key, || Some(AppIcon {
+            pixels: vec![0; 4],
+            width: 1,
+            height: 1,
+            hicon: HICON::default(),
+            bitmap: RefCell::new(None),
+        })).unwrap();
+        let b = cached(key, || panic!("reloaded a cached icon")).unwrap();
         assert!(Rc::ptr_eq(&a, &b));
     }
 }
