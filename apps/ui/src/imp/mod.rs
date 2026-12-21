@@ -1202,6 +1202,9 @@ unsafe extern "system" fn wndproc(
                         on_overview_hover(&monitor, x, y);
                     }
                 }
+                Role::Calendar => calendar::mouse_move(
+                    hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32,
+                ),
                 Role::QuickSettings => {
                     let x = (lparam.0 as u16 as i16) as i32;
                     let y = ((lparam.0 >> 16) as u16 as i16) as i32;
@@ -1229,6 +1232,7 @@ unsafe extern "system" fn wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSELEAVE => {
+            if role == Role::Calendar { calendar::mouse_leave(hwnd); }
             if role == Role::QuickSettings { quick_settings::mouse_leave(hwnd); }
             if let Role::Bar { .. } = role {
                 on_bar_mouse_leave(hwnd);
@@ -1328,11 +1332,11 @@ unsafe extern "system" fn wndproc(
                     return LRESULT(1);
                 }
             }
-            // The control center: a hand over anything clickable.
+            // Flyouts use a hand over clickable controls.
             // SAFETY: as above.
-            if role == Role::QuickSettings
-                && (lparam.0 & 0xFFFF) as u32 == HTCLIENT
-                && quick_settings::wants_hand(hwnd)
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT
+                && ((role == Role::QuickSettings && quick_settings::wants_hand(hwnd))
+                    || (role == Role::Calendar && calendar::wants_hand(hwnd)))
             {
                 unsafe {
                     if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {

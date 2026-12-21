@@ -16,6 +16,8 @@ use super::overview::close_overview;
 use super::quick_settings::hide_quick_settings;
 use super::canvas::Canvas;
 use super::glyph;
+use super::notifications::Target;
+use groveshell_ui_kit::hover;
 use super::state::{scaled, STATE};
 
 pub(crate) const CAL_WIDTH: i32 = 320;
@@ -40,6 +42,7 @@ const CAL_NOTIF_HEADER_HEIGHT: i32 = 28;
 /// month grid they describe can never disagree — the same rule
 /// `qs_layout` and the settings rows follow.
 pub(crate) struct CalLayout {
+    pub(crate) dpi: u32,
     pub(crate) card: RECT,
     /// The month-and-year title, between the two chevrons.
     pub(crate) header: RECT,
@@ -118,6 +121,7 @@ pub(crate) fn cal_layout(dpi: u32) -> CalLayout {
     };
 
     CalLayout {
+        dpi,
         card,
         header,
         prev,
@@ -185,21 +189,98 @@ pub(crate) fn step_month(hwnd: HWND, delta: i32) {
     }
 }
 
-/// A click inside the flyout. The chevrons and notification access prompt are interactive;
-/// anything else is ignored rather than dismissing, so a stray click on
-/// the grid does not close the panel.
-pub(crate) fn on_calendar_click(hwnd: HWND, x: i32, y: i32) {
-    // SAFETY: plain query on a live window.
-    let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-    let l = cal_layout(dpi);
-    let hit = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-    if hit(l.prev) {
-        step_month(hwnd, -1);
-    } else if hit(l.next) {
-        step_month(hwnd, 1);
-    } else if hit(l.notif_body) {
-        super::notifications::click(hwnd);
+#[derive(Default)]
+struct Pointer {
+    target: Option<Target>,
+    glows: Vec<(Target, f32)>,
+}
+
+thread_local! {
+    static POINTER: std::cell::RefCell<Pointer> = Default::default();
+}
+
+pub(super) fn contains(r: RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn target_at(hwnd: HWND, x: i32, y: i32) -> Option<Target> {
+    // SAFETY: the live calendar owns this message.
+    let l = cal_layout(unsafe { GetDpiForWindow(hwnd) }.max(96));
+    if contains(l.prev, x, y) {
+        Some(Target::Prev)
+    } else if contains(l.next, x, y) {
+        Some(Target::Next)
+    } else {
+        super::notifications::hit(&l, x, y)
     }
+}
+
+pub(super) fn on_calendar_click(hwnd: HWND, x: i32, y: i32) {
+    match target_at(hwnd, x, y) {
+        Some(Target::Prev) => step_month(hwnd, -1),
+        Some(Target::Next) => step_month(hwnd, 1),
+        Some(target) => super::notifications::click(hwnd, target),
+        None => {}
+    }
+}
+
+pub(super) fn wants_hand(hwnd: HWND) -> bool {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    // SAFETY: the point is local and the window belongs to this thread.
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_err()
+            || !windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt).as_bool()
+        {
+            return false;
+        }
+    }
+    target_at(hwnd, pt.x, pt.y).is_some_and(|t| !matches!(t, Target::Row(_)))
+}
+
+fn set_hover(hwnd: HWND, target: Option<Target>) {
+    let changed = POINTER.with(|p| {
+        let mut p = p.borrow_mut();
+        std::mem::replace(&mut p.target, target) != target
+    });
+    if changed {
+        animate(hwnd);
+    }
+}
+
+pub(super) fn mouse_move(hwnd: HWND, x: i32, y: i32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+    set_hover(hwnd, target_at(hwnd, x, y));
+    let mut tracking = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: the request refers to the current mouse message's window.
+    unsafe { let _ = TrackMouseEvent(&mut tracking); }
+}
+
+pub(super) fn mouse_leave(hwnd: HWND) {
+    set_hover(hwnd, None);
+}
+
+pub(super) fn glow(target: Target) -> f32 {
+    POINTER.with(|p| hover::ease(&p.borrow().glows, target))
+}
+
+pub(super) fn highlight(c: &mut dyn Canvas, rect: RECT, dpi: u32, target: Target) {
+    let level = glow(target);
+    let radius = scaled(6, dpi);
+    if level > 0.0 && groveshell_ui_kit::runtime::high_contrast() {
+        c.stroke_round_rect(rect, radius, COLORREF(super::design::color::text()), 1.0);
+    } else {
+        hover::wash(c, rect, radius, super::design::color::surface_raised(), level);
+    }
+}
+
+pub(super) fn animate(hwnd: HWND) {
+    // SAFETY: the timer belongs to the live calendar window.
+    unsafe { SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None); }
 }
 
 /// The weekday the 1st of `(year, month)` falls on, walked from a month
@@ -299,6 +380,8 @@ fn render_calendar(c: &mut dyn Canvas, dpi: u32) {
         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
     );
     c.set_text_color(COLORREF(super::design::color::text_muted()));
+    highlight(c, l.prev, dpi, Target::Prev);
+    highlight(c, l.next, dpi, Target::Next);
     c.glyph(l.prev, glyph::CHEVRON_LEFT);
     c.glyph(l.next, glyph::CHEVRON_RIGHT);
 
@@ -455,10 +538,20 @@ pub(crate) fn tick(hwnd: HWND) {
     if let Some(p) = progress {
         apply_reveal(hwnd, p);
     }
-    if MOTION.with(|m| !m.borrow().is_visible()) {
-        // SAFETY: `hwnd` is a live, process-lifetime window.
-        unsafe {
+    let glowing = POINTER.with(|p| {
+        let mut p = p.borrow_mut();
+        let target = p.target;
+        hover::step_glows(&mut p.glows, target, hover::frame_step())
+    });
+    // SAFETY: all operations target the calendar on its own UI thread.
+    unsafe {
+        if glowing {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        if !glowing && !MOTION.with(|m| m.borrow().is_animating()) {
             let _ = KillTimer(hwnd, CAL_TIMER_ID);
+        }
+        if !MOTION.with(|m| m.borrow().is_visible()) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -485,6 +578,7 @@ pub(crate) fn hide_calendar(restore_focus: bool) {
         // Roll back up rather than vanishing; `tick` hides the window once
         // the phase settles on `Hidden`. Under reduced motion the close is
         // instant and the window is hidden on the next tick immediately.
+        POINTER.with(|p| p.replace(Pointer::default()));
         super::notifications::close(hwnd);
         MOTION.with(|m| m.borrow_mut().close());
         SetTimer(hwnd, CAL_TIMER_ID, super::design::motion::FRAME_INTERVAL_MS, None);

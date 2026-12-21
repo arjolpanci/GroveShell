@@ -16,7 +16,7 @@ use windows::UI::Notifications::{
 };
 
 use super::{
-    calendar::CalLayout,
+    calendar::{self, CalLayout},
     canvas::Canvas,
     design::{color, typography},
     state::{scaled, STATE},
@@ -130,6 +130,7 @@ const PAGE: usize = 2;
 
 #[derive(PartialEq)]
 struct Item {
+    id: u32,
     time: i64,
     app: String,
     summary: String,
@@ -156,6 +157,7 @@ fn item(n: UserNotification) -> Result<Item> {
         .collect::<Vec<_>>()
         .join(" — ");
     Ok(Item {
+        id: n.Id()?,
         time: n.CreationTime()?.UniversalTime,
         app,
         summary,
@@ -328,8 +330,34 @@ fn update(hwnd: HWND, action: impl FnOnce(&mut Feed) -> Result<bool>) {
     }
 }
 
-pub(super) fn click(hwnd: HWND) {
-    if FEED.with(|f| f.borrow().can_request) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Target {
+    Prev,
+    Next,
+    Access,
+    Row(u32),
+}
+
+fn row_rect(body: RECT, i: usize) -> RECT {
+    let height = (body.bottom - body.top) / PAGE as i32;
+    let top = body.top + i as i32 * height;
+    RECT { top, bottom: top + height, ..body }
+}
+
+pub(super) fn hit(l: &CalLayout, x: i32, y: i32) -> Option<Target> {
+    FEED.with(|f| {
+        let f = f.borrow();
+        if f.can_request && calendar::contains(row_rect(l.notif_body, 0), x, y) {
+            return Some(Target::Access);
+        }
+        f.items.iter().skip(f.offset).take(PAGE).enumerate().find_map(|(i, n)| {
+            calendar::contains(row_rect(l.notif_body, i), x, y).then_some(Target::Row(n.id))
+        })
+    })
+}
+
+pub(super) fn click(hwnd: HWND, target: Target) {
+    if target == Target::Access {
         open(hwnd, true);
     }
 }
@@ -365,6 +393,9 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
         let body = l.notif_body;
         let h = (body.bottom - body.top) / PAGE as i32;
         if count == 0 {
+            if f.can_request {
+                calendar::highlight(c, row_rect(body, 0), l.dpi, Target::Access);
+            }
             c.set_text_color(COLORREF(if f.can_request {
                 color::accent()
             } else {
@@ -381,7 +412,10 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             );
         }
         for (i, n) in f.items.iter().skip(f.offset).take(PAGE).enumerate() {
-            let top = body.top + i as i32 * h;
+            let row = row_rect(body, i);
+            calendar::highlight(c, row, l.dpi, Target::Row(n.id));
+            let top = row.top;
+            let body = RECT { left: body.left + scaled(6, l.dpi), ..body };
             c.set_font_size(typography::CAPTION_PX);
             c.set_text_color(COLORREF(color::text_muted()));
             c.text(
@@ -415,6 +449,7 @@ mod tests {
     fn feed_orders_newest_first_and_clamps_when_notifications_disappear() {
         let mut feed = Feed::default();
         let row = |time| Item {
+            id: time as u32,
             time,
             app: String::new(),
             summary: String::new(),
@@ -436,6 +471,7 @@ mod tests {
         feed.apply_access(Access::Unspecified, false).unwrap();
         assert!(feed.can_request && feed.pending.is_none());
         feed.items.push(Item {
+            id: 1,
             time: 0,
             app: String::new(),
             summary: String::new(),
