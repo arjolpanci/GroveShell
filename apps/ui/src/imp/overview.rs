@@ -146,6 +146,12 @@ impl ThumbAnim {
     }
 }
 
+/// A failed initial activation can be retried. Once focus was handed
+/// over, a different foreground app is a newer choice than ours.
+fn keep_foreground(yield_focus: bool, foreground: HWND, overview: HWND, target: Option<HWND>) -> bool {
+    yield_focus && !foreground.is_invalid() && foreground != overview && Some(foreground) != target
+}
+
 /// One workspace's card background rect — fixed once built (`page`
 /// only ever moves via the carousel shift, never animated in place;
 /// see the module docs on why the old "zoom from real position"
@@ -200,8 +206,8 @@ pub(crate) struct OverviewInstance {
     /// desktop, which builds the overview at rest only so the
     /// workspaces can slide under the fingers.
     pub(crate) close_on_carousel_land: bool,
-    /// The close was for launching something: whatever window takes the
-    /// foreground meanwhile is the launch, and is left on top.
+    /// A launch is pending or the initial activation succeeded. Respect
+    /// any later foreground change instead of undoing it on the last tick.
     pub(crate) yield_focus: bool,
     /// A page rebuild was asked for while something was moving, and is
     /// owed once it settles; see `rebuild_open_overview_pages`.
@@ -1014,6 +1020,19 @@ mod placement_tests {
     }
 
     #[test]
+    fn closing_does_not_undo_a_later_focus_change() {
+        let picker = HWND(1 as *mut c_void);
+        let selected = HWND(2 as *mut c_void);
+        let other = HWND(3 as *mut c_void);
+        assert!(keep_foreground(true, other, picker, Some(selected)));
+        assert!(keep_foreground(true, other, picker, None));
+        assert!(!keep_foreground(false, other, picker, Some(selected)));
+        assert!(!keep_foreground(true, picker, picker, Some(selected)));
+        assert!(!keep_foreground(true, HWND::default(), picker, Some(selected)));
+        assert!(!keep_foreground(true, selected, picker, Some(selected)));
+    }
+
+    #[test]
     fn restoring_a_minimized_preview_keeps_its_slot_and_updates_both_endpoints() {
         let slot = r(40, 100, 440, 400);
         let mut thumb = ThumbAnim {
@@ -1454,10 +1473,10 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
         ov.dock_hover = None;
         ov.dock_wave.reset();
         ov.search = Default::default();
-        Some((ov.hwnd, anchor_target))
+        Some((ov.hwnd, anchor_target, duration))
     });
 
-    let Some((overview_hwnd, anchor_target)) = overview_hwnd else {
+    let Some((overview_hwnd, anchor_target, duration)) = overview_hwnd else {
         return;
     };
 
@@ -1495,7 +1514,7 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
             None
         };
         raise_and_activate(target);
-        restack_previews(monitor, target, fallback);
+        restack_previews(monitor, target, fallback, duration);
     }
 
     // SAFETY: `overview_hwnd` is a valid, process-lifetime window.
@@ -1506,7 +1525,7 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
 
 /// Stacks the open overview's previews as the windows are stacked now,
 /// with `top` above the rest whether or not Windows has raised it yet.
-fn restack_previews(monitor: &str, top: HWND, fallback: Option<RECT>) {
+fn restack_previews(monitor: &str, top: HWND, fallback: Option<RECT>, duration: u32) {
     let area = super::monitors::monitors_sorted_by_x().into_iter()
         .find(|m| m.device_name == monitor).map(|m| m.rect);
     let restored = area.and_then(|m| window_home_rect(top, m)
@@ -1530,6 +1549,14 @@ fn restack_previews(monitor: &str, top: HWND, fallback: Option<RECT>) {
                 ov.hwnd, gpu, monitor, ov.carousel.value(), ov.adjustment.value(), thumbs, None,
             );
         }
+        // A slow SW_RESTORE and the first live surface upload shouldn't
+        // consume the flight. Honor reduced motion and a reentrant reopen.
+        if ov.adjustment.transition_target() == Some(0.0) {
+            ov.adjustment.ease_to_at(0.0, duration, Easing::OutQuad, Instant::now());
+        }
+        // SAFETY: foreground query only. Retry at handoff only if Windows
+        // declined the initial request or focus returns to the overview.
+        ov.yield_focus = unsafe { GetForegroundWindow() == top };
         Some(())
     });
 }
@@ -1588,6 +1615,7 @@ fn reopen_overview(monitor: &str) {
         let mut state_ref = s.borrow_mut();
         let state = state_ref.as_mut()?;
         let ov = state.overviews.get_mut(monitor)?;
+        ov.yield_focus = false;
         ov.close_after = None;
         ov.adjustment.ease_to_at(
             1.0,
@@ -1600,6 +1628,9 @@ fn reopen_overview(monitor: &str) {
     if let Some(overview_hwnd) = overview_hwnd {
         // SAFETY: `overview_hwnd` is a valid, process-lifetime window.
         unsafe {
+            // The interrupted close may already have activated its target.
+            let _ = SetForegroundWindow(overview_hwnd);
+            let _ = SetFocus(overview_hwnd);
             SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None);
         }
     }
@@ -4011,7 +4042,6 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                 // Read before hiding, which hands the foreground on.
                 // SAFETY: a plain query.
                 let foreground = unsafe { GetForegroundWindow() };
-                let launched_on_top = yield_focus && !foreground.0.is_null() && foreground != overview_hwnd;
                 // Drop the live previews before hiding: a registration
                 // left alive keeps DWM compositing a thumbnail over a
                 // window that is no longer showing one.
@@ -4061,19 +4091,14 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                         .then_some(prev)
                     })
                 });
-                if launched_on_top {
+                if keep_foreground(yield_focus, foreground, overview_hwnd, target) {
                     // A launch may have arrived under the overview. Its
                     // live surface can animate now without covering the picker.
                     super::placement::animate_foreground();
                 } else if let Some(target) = target {
-                    // `close_overview` already did this when the
-                    // animation started, so in the common case this is a
-                    // no-op that just confirms the result. It still has
-                    // to run: a close can reach here without having gone
-                    // through that path (a carousel slide that lands on
-                    // another workspace), and the window may have been
-                    // activated away from in between.
-                    raise_and_activate(target);
+                    if foreground != target {
+                        raise_and_activate(target);
+                    }
                     super::dock::finish_navigation(target);
                 } else {
                     // Nothing on the workspace we're closing onto to
