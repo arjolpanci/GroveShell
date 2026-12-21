@@ -1248,10 +1248,7 @@ unsafe extern "system" fn wndproc(
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                if dock::on_dash_wheel(monitor, pt.x, pt.y, delta) {
-                    return LRESULT(0);
-                }
-                if search::on_wheel(monitor, delta / 120) {
+                if search::on_wheel(monitor, delta) || dock::on_dash_wheel(monitor, pt.x, pt.y, delta) {
                     return LRESULT(0);
                 }
             }

@@ -259,6 +259,7 @@ pub(crate) fn on_message(lparam: LPARAM) {
         }
     });
     if changed.is_some() {
+        super::keep_selection_visible(&monitor);
         super::super::overview::repaint_chrome(&monitor);
     }
 }

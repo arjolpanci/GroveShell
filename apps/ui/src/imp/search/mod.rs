@@ -259,6 +259,7 @@ pub(crate) fn refresh(monitor: &str) {
             return None;
         }
         let search = &mut ov.search;
+        search.wheel_remainder = 0;
         search.others = others;
         search.selected = 0;
         let total = search.sections.files_total;
@@ -293,24 +294,19 @@ fn load_more_if_needed(monitor: &str) {
     }
 }
 
-/// Mouse wheel over the overview while the full file list is shown.
-/// Returns whether it was used.
-pub(crate) fn on_wheel(monitor: &str, notches: i32) -> bool {
-    let used = super::state::STATE.with(|s| {
+/// Consume the wheel over search, including sub-row touchpad movement.
+pub(crate) fn on_wheel(monitor: &str, delta: i32) -> bool {
+    let changed = super::state::STATE.with(|s| {
         let mut state = s.borrow_mut();
-        let Some(ov) = state.as_mut().and_then(|st| st.overviews.get_mut(monitor)) else { return false };
-        if !ov.search.show_all {
-            return false;
-        }
-        ov.search.move_selection(-notches * 3);
-        true
+        let search = &mut state.as_mut()?.overviews.get_mut(monitor)?.search;
+        search.is_active().then(|| search.wheel(delta))
     });
-    if used {
+    if changed == Some(true) {
         keep_selection_visible(monitor);
         load_more_if_needed(monitor);
         super::overview::repaint_chrome(monitor);
     }
-    used
+    changed.is_some()
 }
 
 /// A key the search panel handles while a query is typed.
@@ -394,21 +390,22 @@ pub(crate) fn on_key(monitor: &str, key: Key) -> bool {
     }
 }
 
-/// Scrolls the full file list so the selected row is on screen.
+/// Group headings and the best match have different heights. Recheck
+/// how many rows fit after each shift of the first visible row.
 fn keep_selection_visible(monitor: &str) {
     let dpi = super::state::reference_dpi();
     super::state::STATE.with(|s| {
         let mut state = s.borrow_mut();
         let Some(ov) = state.as_mut().and_then(|st| st.overviews.get_mut(monitor)) else { return };
-        if !ov.search.show_all {
-            return;
-        }
-        let visible = panel::visible_file_rows(&panel::panel_layout(monitor, dpi, &ov.search));
-        let selected = ov.search.selected;
-        if selected < ov.search.scroll {
-            ov.search.scroll = selected;
-        } else if selected >= ov.search.scroll + visible {
-            ov.search.scroll = selected + 1 - visible;
+        let search = &mut ov.search;
+        search.move_selection(0); // Clamp after asynchronous file results shrink.
+        search.scroll = search.scroll.min(search.selected);
+        while search.scroll < search.selected {
+            let visible = panel::panel_layout(monitor, dpi, search).rows.len().max(1);
+            if search.selected < search.scroll + visible {
+                break;
+            }
+            search.scroll = search.selected + 1 - visible;
         }
     });
 }

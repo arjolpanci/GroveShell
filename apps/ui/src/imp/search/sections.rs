@@ -90,7 +90,9 @@ pub(crate) struct SearchState {
     pub(crate) selected: usize,
     /// The full file list instead of the grouped view.
     pub(crate) show_all: bool,
-    /// First visible row of the full file list.
+    /// Partial wheel deltas from precision scrolling.
+    pub(crate) wheel_remainder: i32,
+    /// First visible result in the current view.
     pub(crate) scroll: usize,
     pub(crate) sections: Sections,
     /// This query's apps, settings, windows and commands.
@@ -153,6 +155,16 @@ impl SearchState {
         self.rows().get(self.selected).copied()
     }
 
+    pub(crate) fn wheel(&mut self, delta: i32) -> bool {
+        // Three rows per 120-unit notch, including smaller touchpad events.
+        self.wheel_remainder += delta;
+        let rows = self.wheel_remainder / 40;
+        self.wheel_remainder %= 40;
+        let before = self.selected;
+        self.move_selection(-rows);
+        self.selected != before
+    }
+
     /// Moves the selection by `delta` rows, stopping at either end.
     pub(crate) fn move_selection(&mut self, delta: i32) {
         let last = self.rows().len().saturating_sub(1) as i64;
@@ -173,6 +185,19 @@ mod tests {
             _ => Target::Uri(title.into()),
         };
         Hit { kind, title: title.into(), subtitle: String::new(), target, score, icon_key: None }
+    }
+
+    #[test]
+    fn small_wheel_deltas_accumulate_in_both_directions() {
+        let mut state = SearchState { query: "q".into(), show_all: true, ..Default::default() };
+        state.all_files = vec![hit(Kind::File, "file", 1.0); 8];
+        assert!(!state.wheel(-15));
+        assert!(state.wheel(-25));
+        assert_eq!(state.selected, 1);
+        assert!(state.wheel(-120));
+        assert_eq!(state.selected, 4);
+        assert!(state.wheel(40));
+        assert_eq!(state.selected, 3);
     }
 
     #[test]

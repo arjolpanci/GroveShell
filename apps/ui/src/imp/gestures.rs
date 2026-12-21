@@ -436,6 +436,11 @@ pub(crate) fn on_scroll(wheel_delta: i16, horizontal: bool, time_ms: u64, monito
     let Some((overview_hwnd, open, progress, carousel, transition_target)) = STATE.with(|s| {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(monitor)?;
+        // Search handles its own wheel messages. The global hook sees
+        // those too, but must leave the underlying workspaces alone.
+        if ov.search.is_active() {
+            return None;
+        }
         let open = !matches!(ov.mode, super::overview::OverviewMode::Closed);
         Some((
             ov.hwnd,

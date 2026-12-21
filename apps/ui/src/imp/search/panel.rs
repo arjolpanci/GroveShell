@@ -66,12 +66,7 @@ pub(crate) fn panel_layout_in(area: RECT, top: i32, dpi: u32, state: &SearchStat
     let mut previous_group = None;
     let row_rect = |y: i32, h: i32| RECT { left: left + s(PAD), top: y, right: right - s(PAD), bottom: y + h };
 
-    for row in state.rows() {
-        if let RowRef::AllFile(i) = row {
-            if i < state.scroll {
-                continue;
-            }
-        }
+    for row in state.rows().into_iter().skip(state.scroll) {
         let group = match row {
             RowRef::Group(g, _) => Some(g),
             RowRef::ShowAll | RowRef::FilesStatus => previous_group.or_else(|| file_group(state)),
@@ -135,10 +130,6 @@ pub(crate) fn row_at(layout: &PanelLayout, x: i32, y: i32) -> Option<RowRef> {
     layout.rows.iter().find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(row, _)| *row)
 }
 
-/// How many full-list rows fit, for paging.
-pub(crate) fn visible_file_rows(layout: &PanelLayout) -> usize {
-    layout.rows.iter().filter(|(r, _)| matches!(r, RowRef::AllFile(_))).count().max(1)
-}
 
 fn label_text(kind: Kind) -> &'static str {
     match kind {
@@ -391,6 +382,17 @@ mod tests {
         let l = panel_layout_in(AREA, 40, 96, &SearchState::default());
         assert!(l.rows.is_empty() && l.labels.is_empty());
         assert_eq!(l.panel.bottom, l.query.bottom + scaled_pad(96));
+    }
+
+    #[test]
+    fn grouped_results_scroll_under_a_fixed_query_field() {
+        let mut state = full_state();
+        let area = RECT { bottom: 320, ..AREA };
+        let first = panel_layout_in(area, 40, 96, &state);
+        state.scroll = 3;
+        let next = panel_layout_in(area, 40, 96, &state);
+        assert_eq!(first.query, next.query);
+        assert_eq!(next.rows[0].0, state.rows()[3]);
     }
 
     #[test]
