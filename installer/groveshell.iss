@@ -133,6 +133,10 @@ var
   ResultCode: Integer;
 begin
   Result := '';
+  { Session-local, automatically closed when setup exits. Only silent
+    updates immediately start another copy of the shell. }
+  if IsUpdate then
+    CreateMutex('Local\GroveShell-LiveUpdate');
   ExtractTemporaryFile('groveshell-cli.exe');
   if not Exec(ExpandConstant('{tmp}\groveshell-cli.exe'), 'prepare-update', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Log('prepare-update could not be started')

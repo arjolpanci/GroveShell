@@ -1794,7 +1794,7 @@ unsafe extern "system" fn wndproc(
                     // restarts. That takes a few seconds and must not be
                     // cut short by whoever is waiting for this process to
                     // exit, so a separate, detached cli does it.
-                    if groveshell_common::touchpad_gestures::reload_pending() {
+                    if groveshell_common::touchpad_gestures::reload_pending() && !groveshell_common::explorer::updating() {
                         restart_explorer_detached();
                     }
                     PostQuitMessage(0);

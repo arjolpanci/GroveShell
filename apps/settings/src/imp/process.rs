@@ -58,7 +58,8 @@ impl ManagedProcesses {
     pub fn spawn_all(&mut self) {
         if self.pid_of("watchdog").is_none() {
             self.watchdog = spawn_hidden("groveshell-watchdog.exe");
-            std::thread::sleep(Duration::from_secs(1));
+            // Host retries heartbeats and the watchdog waits for the
+            // first one before monitoring. Neither needs a startup delay.
         }
         if self.pid_of("host").is_none() {
             self.host = spawn_hidden("groveshell-host.exe");

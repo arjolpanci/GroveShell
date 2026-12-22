@@ -125,13 +125,21 @@ pub fn clear_reload_pending() {
     }
 }
 
+#[cfg(windows)]
 fn mark_reload_pending() {
     if let Ok(p) = pending_path() {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(p, b"");
+        // During an update this Explorer keeps its suppressed swipes.
+        // Never assume a different Explorer (or an old empty marker) did.
+        let pid = crate::explorer::taskbar_pid().filter(|_| crate::explorer::updating());
+        let _ = std::fs::write(p, pid.map(|v| v.to_string()).unwrap_or_default());
     }
+}
+
+fn same_explorer(marker: &str, pid: Option<u32>) -> bool {
+    pid.is_some() && marker.parse::<u32>().ok() == pid
 }
 
 #[cfg(windows)]
@@ -277,6 +285,9 @@ mod imp {
         let Ok(path) = path() else { return failed };
         let Some(live) = current() else { return failed };
         let changed = needs_explorer_restart(&live);
+        if !changed && read(&path).is_some() {
+            return Suppressed { off: true, changed: false };
+        }
         // A record already on disk is from a run that never gave the
         // gestures back: the live zeros are ours, not the user's.
         if read(&path).is_none() && !write(&path, &live) {
@@ -285,7 +296,13 @@ mod imp {
         let off: Vec<Setting> = VALUES.iter().map(|n| (n.to_string(), Some(0))).collect();
         let ok = apply(&off);
         tracing::info!(ok, changed, before = ?live, "touchpad gestures: Windows' swipes switched off");
-        Suppressed { off: ok, changed: ok && changed }
+        let reused = ok && pending_path().ok().and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|marker| same_explorer(&marker, crate::explorer::taskbar_pid()));
+        if reused {
+            clear_reload_pending();
+            tracing::info!("touchpad gestures: kept Explorer running across update");
+        }
+        Suppressed { off: ok, changed: ok && changed && !reused }
     }
 
     /// Turns both swipes back to Windows' defaults (deletes the values),
@@ -323,6 +340,14 @@ pub use imp::{current, restore, set_windows_default, suppress};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_reuses_only_the_explorer_that_kept_swipes_disabled() {
+        assert!(super::same_explorer("42", Some(42)));
+        assert!(!super::same_explorer("42", Some(43)));
+        assert!(!super::same_explorer("", Some(42)));
+        assert!(!super::same_explorer("", None));
+    }
+
     use super::*;
 
     fn both(three: Option<u32>, four: Option<u32>) -> Vec<Setting> {

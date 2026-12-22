@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProces
 const WAIT: Duration = Duration::from_secs(15);
 
 /// The process running the taskbar, if any.
-fn taskbar_pid() -> Option<u32> {
+pub(crate) fn taskbar_pid() -> Option<u32> {
     // SAFETY: plain queries.
     unsafe {
         let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
@@ -40,11 +40,25 @@ fn taskbar_pid() -> Option<u32> {
     }
 }
 
+/// The installer holds this only across an automatic stop/replace/start.
+/// Still restore the registry on exit in case installation fails.
+pub fn updating() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    // SAFETY: query existence only. No mutex ownership or waiting.
+    unsafe {
+        let Ok(handle) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\GroveShell-LiveUpdate")) else {
+            return false;
+        };
+        let _ = CloseHandle(handle);
+        true
+    }
+}
+
 /// Restarts Explorer if touchpad swipes were switched back on since it
 /// last started (see `touchpad_gestures::reload_pending`), so they work
 /// again. Whether it restarted.
 pub fn restart_if_touchpad_pending() -> bool {
-    crate::touchpad_gestures::reload_pending() && taskbar_pid().is_some() && restart()
+    crate::touchpad_gestures::reload_pending() && !updating() && taskbar_pid().is_some() && restart()
 }
 
 /// Restarts Explorer and waits for its taskbar. Returns whether a new
