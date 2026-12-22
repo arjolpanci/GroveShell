@@ -1086,13 +1086,7 @@ impl DockWindow {
             super::dock::ClickAction::Focus(hwnd) | super::dock::ClickAction::Cycle(hwnd) => {
                 super::dock::focus_window_from_dock(hwnd, None)
             }
-            super::dock::ClickAction::Minimize(hwnd) => {
-                super::last_seen::capture_now(hwnd);
-                // SAFETY: minimizing a live top-level window.
-                unsafe {
-                    let _ = ShowWindow(HWND(hwnd as *mut c_void), windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
-                }
-            }
+            super::dock::ClickAction::Minimize(hwnd) => super::genie::minimize_from_dock(hwnd),
             super::dock::ClickAction::Launch => {
                 super::dock_bounce::start_launch(super::dock::bounce_key(app));
                 if let Some(path) = &app.launch_path {

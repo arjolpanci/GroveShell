@@ -18,8 +18,9 @@
 //! back until the effect has played; a window restored from Alt+Tab or a
 //! notification simply appears.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::time::Instant;
 
 use windows::core::w;
@@ -27,8 +28,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_INTERPOLATION_MODE_LINEAR};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, KillTimer, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HTTRANSPARENT,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, IsIconic, KillTimer, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HTTRANSPARENT,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -167,9 +168,8 @@ struct Run {
     started: Option<Instant>,
     duration_ms: u32,
     then: Option<Box<dyn FnOnce()>>,
-    /// When the effect reached its end: its last frame stays up until
-    /// `linger_ms` after that.
-    finished_at: Option<Instant>,
+    /// When the restore callback returned (or the minimize completed).
+    finished_at: Rc<Cell<Option<Instant>>>,
     linger_ms: u64,
 }
 
@@ -311,7 +311,7 @@ fn play(monitor: RECT, mut run: Run) -> Result<(), Run> {
             // same window playing over the first.
             if let Some(index) = overlay.runs.iter().position(|old| old.owner == run.owner) {
                 let old = overlay.runs.remove(index);
-                if old.finished_at.is_none() && old.genie == run.genie {
+                if old.finished_at.get().is_none() && old.genie == run.genie {
                     let p = old.progress(Instant::now());
                     run.initial_progress = if old.reverse == run.reverse { p } else { 1.0 - p };
                     run.source = old.source;
@@ -413,10 +413,26 @@ fn draw_genie(
     }
 }
 
+// SW_RESTORE can pump messages or block for longer than the entire fade.
+// Only this run shares the clock with its callback, so a reversal while
+// the app is restoring cannot start a fade on the replacement animation.
+fn hand_over(restore: impl FnOnce(), finished_at: &Cell<Option<Instant>>) {
+    restore();
+    finished_at.set(Some(Instant::now()));
+}
+
+// Allow for a pixel or two of DPI rounding between the placement and
+// the visible frame. A maximize, snap or drag invalidates the old image.
+fn covers_restored_frame(snapshot: RECT, live: RECT) -> bool {
+    snapshot.left.abs_diff(live.left) <= 2 && snapshot.top.abs_diff(live.top) <= 2
+        && snapshot.right.abs_diff(live.right) <= 2 && snapshot.bottom.abs_diff(live.bottom) <= 2
+}
+
 /// One frame on overlay `hwnd`: draws every run where it is now, and
 /// finishes the runs that are done.
 fn frame(hwnd: HWND) {
-    let finished: Vec<Box<dyn FnOnce()>> = OVERLAYS.with(|o| {
+    let mut hide = false;
+    let finished = OVERLAYS.with(|o| {
         let mut overlays = o.borrow_mut();
         let Some(overlay) = overlays.iter_mut().find(|ov| ov.hwnd == hwnd) else { return Vec::new() };
         if overlay.runs.is_empty() && overlay.ping.is_none() && overlay.opening.is_none() {
@@ -425,6 +441,20 @@ fn frame(hwnd: HWND) {
         // Sample once so a slow draw cannot skip the final frame.
         let now = Instant::now();
         let origin = overlay.monitor;
+        // A rejected minimize or a quick external restore must not leave
+        // a second copy flying over the live window. The first draw is
+        // deliberately made before the dock minimizes it.
+        overlay.runs.retain(|run| {
+            let target = HWND(run.owner as _);
+            if run.reverse {
+                // DWM may not have published a frame yet. Keep the cover
+                // until it does, subject to the normal bounded fade.
+                return run.finished_at.get().is_none()
+                    || visible_frame(target).is_none_or(|live| covers_restored_frame(run.window, live));
+            }
+            // SAFETY: query only. A destroyed window is no longer iconic.
+            run.started.is_none() || unsafe { IsIconic(target).as_bool() }
+        });
         if overlay.opening.as_ref().is_some_and(|opening| !opening.draw(now)) {
             overlay.opening = None;
         }
@@ -461,7 +491,7 @@ fn frame(hwnd: HWND) {
                     }
                     let Some(picture) = made.as_ref() else { continue };
                     let (pw, ph) = (*width as f32, *height as f32);
-                    let elapsed = run.finished_at.map_or(0.0, |at| now.duration_since(at).as_secs_f32() * 1000.0);
+                    let elapsed = run.finished_at.get().map_or(0.0, |at| now.duration_since(at).as_secs_f32() * 1000.0);
                     let opacity = picture_opacity(t, elapsed);
                     if opacity <= 0.0 {
                         continue;
@@ -496,29 +526,31 @@ fn frame(hwnd: HWND) {
                 run.started = Some(presented);
                 continue;
             }
-            if run.finished_at.is_none() && run.progress(now) >= 1.0 {
-                run.finished_at = Some(presented);
-                handovers.extend(run.then.take());
+            if run.finished_at.get().is_none() && run.progress(now) >= 1.0 {
+                if let Some(then) = run.then.take() {
+                    handovers.push((then, Rc::clone(&run.finished_at)));
+                } else if !run.reverse {
+                    run.finished_at.set(Some(presented));
+                }
             }
         }
         overlay
             .runs
-            .retain(|r| r.finished_at.is_none_or(|at| now.saturating_duration_since(at).as_millis() < r.linger_ms as u128));
-        if overlay.runs.is_empty() && overlay.ping.is_none() && overlay.opening.is_none() {
-            // The final picture is already transparent. Avoid a second
-            // compositor commit on the same tick.
-            // SAFETY: this module's own window.
-            unsafe {
-                let _ = KillTimer(hwnd, FRAME_TIMER);
-                super::frame_clock::unsubscribe(hwnd);
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
+            .retain(|r| r.finished_at.get().is_none_or(|at| now.saturating_duration_since(at).as_millis() < r.linger_ms as u128));
+        hide = overlay.runs.is_empty() && overlay.ping.is_none() && overlay.opening.is_none();
         handovers
     });
-    // Outside the borrow: restoring a window re-enters window procedures.
-    for then in finished {
-        then();
+    // Outside the borrow: hiding or restoring can re-enter window procedures.
+    if hide {
+        super::frame_clock::unsubscribe(hwnd);
+        // SAFETY: this module's own window.
+        unsafe {
+            let _ = KillTimer(hwnd, FRAME_TIMER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    for (then, finished_at) in finished {
+        hand_over(then, &finished_at);
     }
 }
 
@@ -564,20 +596,46 @@ pub(crate) fn give_back_system_animation() {
     groveshell_common::min_animate::restore();
 }
 
+fn visible_frame(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let mut frame = RECT::default();
+    // SAFETY: plain queries. The output buffer is a live RECT of the requested size.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        DwmGetWindowAttribute(
+            hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        ).ok()?;
+    }
+    (frame.right > frame.left && frame.bottom > frame.top).then_some(frame)
+}
+
 /// The rect a window minimized from `hwnd` had when it was last shown,
 /// in screen coordinates.
 pub(super) fn normal_rect(hwnd: HWND) -> Option<RECT> {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED};
+    // Before minimize, rcNormalPosition is the *unmaximized* rect.
+    // Use the visible frame that supplied the bitmap while it exists.
+    if let Some(frame) = visible_frame(hwnd) {
+        return Some(frame);
+    }
     let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     // SAFETY: plain queries into live locals.
     unsafe {
         GetWindowPlacement(hwnd, &mut placement).ok()?;
-        // The placement is in work-area coordinates of its monitor.
+        // The placement is in work-area coordinates. The window itself
+        // identifies the pre-minimize monitor even at a display boundary.
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let monitor = MonitorFromRect(&placement.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
-        let _ = GetMonitorInfoW(monitor, &mut info);
-        if placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        if placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0
+            || windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
+        {
             return Some(info.rcWork);
         }
         let dx = info.rcWork.left - info.rcMonitor.left;
@@ -648,6 +706,17 @@ pub(crate) fn on_press(point: windows::Win32::Foundation::POINT) {
     }
 }
 
+/// Submit the covering frame before the application disappears. The
+/// out-of-context WinEvent alone arrives too late for dock actions.
+pub(crate) fn minimize_from_dock(hwnd: isize) {
+    super::last_seen::capture_now(hwnd);
+    on_minimize_start(hwnd);
+    // SAFETY: ordinary minimize of the selected top-level window.
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as _), SW_MINIMIZE);
+    }
+}
+
 /// A window has begun minimizing: plays it into its dock icon (or down
 /// to the bottom of its screen, off the dock's monitor).
 pub(crate) fn on_minimize_start(hwnd: isize) {
@@ -677,7 +746,7 @@ pub(crate) fn on_minimize_start(hwnd: isize) {
             started: None,
             duration_ms: duration(),
             then: None,
-            finished_at: None,
+            finished_at: Rc::default(),
             linger_ms: 0,
         },
     );
@@ -723,7 +792,7 @@ pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Resul
             started: None,
             duration_ms: duration(),
             then: Some(finish),
-            finished_at: None,
+            finished_at: Rc::default(),
             linger_ms: RESTORE_LINGER_MS,
         },
     )
@@ -778,7 +847,15 @@ unsafe extern "system" fn minimize_proc(
     _time: u32,
 ) {
     const OBJID_WINDOW: i32 = 0;
-    if id_object == OBJID_WINDOW && !hwnd.is_invalid() {
+    // SAFETY: query only. Ignore late events for a window already restored.
+    if id_object == OBJID_WINDOW && !hwnd.is_invalid() && IsIconic(hwnd).as_bool() {
+        // The dock already submitted this animation. Do not recapture or
+        // restart it when Windows delivers the matching notification.
+        if OVERLAYS.with(|o| o.borrow().iter().any(|ov| {
+            ov.runs.iter().any(|r| r.owner == hwnd.0 as isize && !r.reverse)
+        })) {
+            return;
+        }
         on_minimize_start(hwnd.0 as isize);
     }
 }
@@ -789,6 +866,26 @@ mod tests {
 
     const FROM: RECT = RECT { left: 200, top: 100, right: 1000, bottom: 700 };
     const TO: RECT = RECT { left: 900, top: 1000, right: 948, bottom: 1048 };
+
+    #[test]
+    fn maximize_or_resize_retires_the_old_restore_picture() {
+        let maximized = RECT { left: 0, top: 32, right: 1920, bottom: 1000 };
+        assert!(covers_restored_frame(FROM, RECT { top: 101, ..FROM }));
+        assert!(!covers_restored_frame(FROM, maximized));
+        assert!(!covers_restored_frame(maximized, FROM));
+        assert!(!covers_restored_frame(FROM, RECT { right: 1200, ..FROM }));
+    }
+
+    #[test]
+    fn restore_keeps_the_snapshot_opaque_through_reentrant_frames() {
+        let finished = Cell::new(None);
+        let mut returned = Instant::now();
+        hand_over(|| {
+            assert_eq!(finished.get(), None);
+            returned = Instant::now();
+        }, &finished);
+        assert!(finished.get().unwrap() >= returned);
+    }
 
     #[test]
     fn timing_starts_after_upload_and_preserves_partial_progress() {

@@ -1025,16 +1025,7 @@ pub(crate) fn run_dock_hotkey(index: usize) {
         .map(|m| m.device_name);
     match action {
         HotkeyAction::Focus(hwnd) => focus_window_from_dock(hwnd, dash.as_deref()),
-        HotkeyAction::Minimize(hwnd) => {
-            super::last_seen::capture_now(hwnd);
-            // SAFETY: minimizing a live top-level window.
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    HWND(hwnd as *mut c_void),
-                    windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
-                );
-            }
-        }
+        HotkeyAction::Minimize(hwnd) => super::genie::minimize_from_dock(hwnd),
         HotkeyAction::Launch(path) => {
             super::dock_bounce::start_launch(path.to_string_lossy().to_lowercase());
             launch_new_instance(&path);
