@@ -6,8 +6,8 @@ use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow,
-    SW_RESTORE,
+    GetForegroundWindow, GetLastActivePopup, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_RESTORE,
 };
 
 /// The UI font sized for the bar at `dpi` (caller owns the handle and
@@ -101,15 +101,51 @@ pub(crate) fn force_foreground(target: HWND) {
 /// while it was the lowest window on screen. So a window owned by
 /// another process can only be brought to the front by activating it.
 pub(crate) fn raise_and_activate(target: HWND) {
-    // SAFETY: `target`'s validity is the caller's precondition, as for
-    // `force_foreground`; if it has since been destroyed these calls are
-    // documented no-ops/failures rather than undefined behavior.
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    // SAFETY: these are queries and activation requests on external HWNDs.
+    // A window can disappear during the dock/overview animation.
     unsafe {
+        if !IsWindow(target).as_bool() {
+            return;
+        }
         if IsIconic(target).as_bool() {
             let _ = ShowWindow(target, SW_RESTORE);
         }
+        // The window model lists owners, but only the modal dialog can
+        // accept input while its owner is disabled.
+        let popup = GetLastActivePopup(target);
+        let active = if !IsWindowEnabled(target).as_bool()
+            && IsWindowVisible(popup).as_bool() && IsWindowEnabled(popup).as_bool()
+        {
+            popup
+        } else {
+            target
+        };
+        // A foreground HWND can still be minimized. In particular a
+        // restore request to a higher-integrity app (Task Manager) can
+        // fail independently of a successful foreground request.
+        if !IsIconic(active).as_bool() && IsWindowVisible(active).as_bool() {
+            force_foreground(active);
+        }
+        if needs_switch(GetForegroundWindow() == active, IsIconic(active).as_bool(), IsWindowVisible(active).as_bool())
+            && IsWindow(active).as_bool()
+        {
+            tracing::debug!(?active, "requesting native window switch after incomplete activation");
+            SwitchToThisWindow(active, true);
+        }
     }
-    force_foreground(target);
+}
+
+fn needs_switch(foreground: bool, minimized: bool, visible: bool) -> bool {
+    !foreground || minimized || !visible
+}
+
+#[test]
+fn activation_requires_a_visible_restored_foreground_window() {
+    assert!(!needs_switch(true, false, true));
+    assert!(needs_switch(true, true, true));
+    assert!(needs_switch(true, false, false));
+    assert!(needs_switch(false, false, true));
 }
 
 /// Simulates "50%-opacity white" over a *known, flat* background color
