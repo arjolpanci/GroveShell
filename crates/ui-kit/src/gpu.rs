@@ -263,6 +263,41 @@ pub fn set_rounded_clip(surface: &GpuSurface, rect: D2D_RECT_F, radius: f32) {
     });
 }
 
+/// Queue a short entrance with the surface's first draw. The compositor
+/// keeps running even while the UI thread is loading icons. Build each
+/// animation to completion before attaching it so a failed call cannot
+/// leave a surface transparent or translated indefinitely.
+pub fn enter(surface: &GpuSurface, offset_y: f32, duration_ms: u32) {
+    if duration_ms == 0 {
+        return;
+    }
+    GPU.with(|g| {
+        let g = g.borrow();
+        let Some(ctx) = g.as_ref() else { return };
+        let seconds = duration_ms as f32 / 1000.0;
+        // SAFETY: the visual and animations belong to this thread's device.
+        // The visual retains the animation after the local handle drops.
+        unsafe {
+            let curve = |from: f32, to: f32| -> windows::core::Result<_> {
+                let animation = ctx.dcomp_device.CreateAnimation()?;
+                // from + (to - from) * (1 - (1 - t / seconds)^3)
+                let slope = (to - from) / seconds;
+                animation.AddCubic(0.0, from, 3.0 * slope, -3.0 * slope / seconds, slope / seconds / seconds)?;
+                animation.End(seconds as f64, to)?;
+                Ok(animation)
+            };
+            if let Ok(slide) = curve(offset_y, 0.0) {
+                let _ = surface.visual.SetOffsetY(&slide);
+            }
+            if let Ok(visual) = surface.visual.cast::<IDCompositionVisual3>() {
+                if let Ok(fade) = curve(0.0, 1.0) {
+                    let _ = visual.SetOpacity(&fade);
+                }
+            }
+        }
+    });
+}
+
 /// Sets a visual's opacity without committing, for callers that set
 /// several things in one frame and commit once.
 pub fn set_opacity_uncommitted(surface: &GpuSurface, opacity: f32) {

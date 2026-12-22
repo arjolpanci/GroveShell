@@ -274,6 +274,8 @@ fn add_monitor(hinstance: HINSTANCE, monitor: &super::monitors::MonitorInfo) -> 
                 );
             }
         });
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
+        let _ = ShowWindow(bar_hwnd, SW_SHOWNA);
         let _ = InvalidateRect(bar_hwnd, None, true);
     }
     Ok(())

@@ -719,6 +719,11 @@ impl DockWindow {
             dock.register_appbar();
         }
         dock.reposition(true);
+        if !autohidden {
+            if let Some(surface) = &dock.gpu {
+                gpu::enter(surface, super::state::scaled(16, dpi) as f32, motion::effective_ms(BASE_MS));
+            }
+        }
         dock.repaint();
         dock.publish_layout();
         super::dock_drop::register(hwnd);

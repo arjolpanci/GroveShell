@@ -288,7 +288,7 @@ pub(crate) fn create_bar_window(
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     let make = |translucent: bool| {
@@ -304,7 +304,8 @@ pub(crate) fn create_bar_window(
                 ex,
                 w!("GroveShellBar"),
                 w!("GroveShell Top Bar"),
-                WS_POPUP | WS_VISIBLE,
+                // The caller shows it once STATE can service WM_PAINT.
+                WS_POPUP,
                 x,
                 y,
                 width,

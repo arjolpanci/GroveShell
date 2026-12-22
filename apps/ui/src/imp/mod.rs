@@ -149,6 +149,7 @@ pub fn main() -> Result<()> {
 
     let _log_guard = groveshell_common::logging::init("ui")?;
     tracing::info!("groveshell-ui starting");
+    let startup = std::time::Instant::now();
 
     let config_path = groveshell_common::paths::data_dir()?.join("config.toml");
     let config = groveshell_config::load_or_default(&config_path);
@@ -318,18 +319,9 @@ pub fn main() -> Result<()> {
             });
         }
 
-        // This shell replaces the Windows taskbar while it runs: hide
-        // it (and give apps its reserved strip back), remembering the
-        // pre-existing work areas to restore at clean shutdown.
-        ORIGINAL_WORK_AREAS.with(|w| *w.borrow_mut() = monitors.iter().map(|m| m.work).collect());
-        tray_icons::prepare();
-        set_windows_taskbar_visible(false);
-        claim_work_areas(&monitors);
-
         let primary = bars.iter().find(|b| b.is_primary).unwrap_or(&bars[0]);
         let primary_bar_hwnd = primary.hwnd;
         let primary_bar_rect = primary.rect;
-        tray_icons::attach_bar(primary_bar_hwnd, primary_bar_rect);
 
         // One Activities overview per monitor now, sized to that monitor's
         // own rect (not the virtual screen) — see the design doc §D. Created
@@ -624,6 +616,32 @@ pub fn main() -> Result<()> {
             });
         });
 
+        // Paint before resolving dock shortcuts and icons.
+        for hwnd in bar_hwnds {
+            STATE.with(|s| {
+                let state = s.borrow();
+                let surface = state.as_ref()
+                    .and_then(|st| st.bars.iter().find(|b| b.hwnd == hwnd))
+                    .and_then(|bar| bar.gpu.as_ref());
+                if let Some(surface) = surface {
+                    let duration = design::motion::effective_ms(design::motion::BASE_MS);
+                    gpu::enter(surface, -0.5 * surface.height() as f32, duration);
+                }
+            });
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = InvalidateRect(hwnd, None, true);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        }
+        tracing::info!(ms = startup.elapsed().as_millis() as u64, "startup: bars painted");
+
+        // Keep Explorer's taskbar available through fallible window
+        // creation, wallpaper preparation and the first bar paint.
+        ORIGINAL_WORK_AREAS.with(|w| *w.borrow_mut() = monitors.iter().map(|m| m.work).collect());
+        tray_icons::prepare();
+        set_windows_taskbar_visible(false);
+        claim_work_areas(&monitors);
+        tray_icons::attach_bar(primary_bar_hwnd, primary_bar_rect);
+
         // Persistent floating desktop docks — created only when the user
         // opted into it (`dock_mode = "always"` or `"autohide"`); the
         // default `"overview"` leaves `AppState.docks` empty. One per
@@ -648,16 +666,6 @@ pub fn main() -> Result<()> {
                     st.docks = docks;
                 }
             });
-        }
-
-        // A `MoveWindow` above may have already triggered and consumed
-        // a `WM_PAINT` for a bar before `STATE` existed, in which case
-        // `wndproc` fell back to `DefWindowProcW` and the primary bar's
-        // labels never actually got drawn. Force one more repaint on
-        // every bar now that `STATE` is ready so they always show up,
-        // regardless of how that first paint landed.
-        for bar_hwnd in bar_hwnds {
-            let _ = InvalidateRect(bar_hwnd, None, true);
         }
 
         // Global workspace-switching hotkeys plus the clock and hot-
@@ -686,6 +694,7 @@ pub fn main() -> Result<()> {
         CAPTURE_TARGET.with(|t| t.set(calendar_hwnd));
         request_desktop_capture();
 
+        tracing::info!(ms = startup.elapsed().as_millis() as u64, "startup: message loop ready");
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
