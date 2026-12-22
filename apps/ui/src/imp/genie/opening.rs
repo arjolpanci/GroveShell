@@ -30,11 +30,13 @@ impl Drop for Opening {
     }
 }
 
-// The real app may already be visible. Start slightly larger to cover
-// it throughout the transition. Dissolve only once the content aligns.
+// The app is already visible. Bring the copy in at exactly the live
+// bounds, settle a small expansion, then dissolve at those same bounds.
+// Starting with an oversized opaque copy made late SHOW events flash.
 fn frame_at(home: RECT, progress: f32) -> (RECT, u8) {
-    let remaining = 1.0 - motion::ease_out_cubic(progress / 0.75);
-    let margin = |span: i32| (span as f32 * 0.024 * remaining).round() as i32;
+    let expand = super::smoothstep(0.12, 0.36, progress);
+    let settle = 1.0 - super::smoothstep(0.36, 0.78, progress);
+    let margin = |span: i32| ((span as f32 * 0.008).min(12.0) * expand * settle).round() as i32;
     let dx = margin(home.right - home.left);
     let dy = margin(home.bottom - home.top);
     let rect = RECT {
@@ -43,7 +45,7 @@ fn frame_at(home: RECT, progress: f32) -> (RECT, u8) {
         right: home.right + dx,
         bottom: home.bottom + dy,
     };
-    let opacity = 1.0 - super::smoothstep(0.75, 1.0, progress);
+    let opacity = super::smoothstep(0.0, 0.12, progress) * (1.0 - super::smoothstep(0.78, 1.0, progress));
     (rect, (opacity * 255.0).round() as u8)
 }
 
@@ -127,21 +129,22 @@ pub(in crate::imp) fn animate_open(target: HWND) {
 mod tests {
     use super::*;
     #[test]
-    fn opening_covers_the_app_until_the_frames_align() {
+    fn opening_starts_and_ends_aligned_with_the_live_app() {
         let home = RECT {
             left: 23,
             top: 0,
             right: 1223,
             bottom: 800,
         };
-        let mut previous = frame_at(home, 0.0).0;
-        assert!(previous.left < home.left);
+        assert_eq!(frame_at(home, 0.0), (home, 0));
+        assert!(frame_at(home, 0.36).0.left < home.left);
+        let mut previous = home;
         for tick in 0..=100 {
             let (r, alpha) = frame_at(home, tick as f32 / 100.0);
-            assert!(previous.left <= r.left && r.left <= home.left);
-            assert!(previous.right >= r.right && r.right >= home.right);
-            assert!(previous.top <= r.top && r.top <= home.top);
-            assert!(previous.bottom >= r.bottom && r.bottom >= home.bottom);
+            assert!(r.left <= home.left && r.right >= home.right);
+            assert!(r.top <= home.top && r.bottom >= home.bottom);
+            assert!((r.left - previous.left).abs() <= 1);
+            assert!((r.top - previous.top).abs() <= 1);
             if alpha < 255 {
                 assert_eq!(r, home);
             }

@@ -230,6 +230,9 @@ fn create_overlay(monitor: RECT) -> Option<Overlay> {
             None,
         )
         .ok()?;
+        // Opening and genie share this HWND. DWM must not replay a
+        // previous monitor-sized frame as the overlay comes and goes.
+        super::disable_native_transitions(hwnd);
         let gpu = gpu::create_surface(hwnd, w, h);
         if gpu.is_none() {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
