@@ -54,6 +54,7 @@ struct Interaction {
     hover: Option<Target>,
     focus: Option<Target>,
     motion: super::flyout::Flyout,
+    reveal_from: i32,
     network_offset: usize,
     /// The window's height easing between two pages (or as a page grows
     /// or shrinks), once the open animation has finished.
@@ -70,7 +71,7 @@ struct Interaction {
 }
 thread_local! {
     static INTERACTION: RefCell<Interaction> = RefCell::new(Interaction {
-        page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), network_offset: 0, tween: None,
+        page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), reveal_from: 0, network_offset: 0, tween: None,
         drag: None, glows: Vec::new(), transition: None, armed: None,
     });
     static BRIGHTNESS: std::cell::Cell<BrightnessSend> = const { std::cell::Cell::new(BrightnessSend { in_flight: None, wanted: None, last_sent: None }) };
@@ -1216,17 +1217,51 @@ fn set_height(hwnd: HWND, height: i32) {
     }
 }
 
-/// Resizes `hwnd` to the flyout's current unroll height (spec §3.4).
-///
-/// The window's top stays pinned under the bar and only its height moves,
-/// unrolling to the current page's height. The content is laid out
-/// against that height, never against the client rect, so it stays put
-/// while the window grows over it and the window bounds clip the rest.
+fn visible_height(hwnd: HWND) -> i32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible};
+    let mut r = RECT::default();
+    // SAFETY: plain queries into a local. A hidden panel keeps its old size.
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() && GetClientRect(hwnd, &mut r).is_ok() {
+            return r.bottom;
+        }
+    }
+    0
+}
+
+/// None means hide directly. Near the end of cubic ease-out the last
+/// few pixels would otherwise linger for several compositor frames.
+fn reveal_height(phase: super::flyout::FlyoutPhase, from: i32, full: i32, p: f32, cutoff: i32) -> Option<i32> {
+    use super::flyout::FlyoutPhase::*;
+    match phase {
+        Hidden => None,
+        Closing => {
+            let h = (from as f32 * (1.0 - p)).round() as i32;
+            (h > cutoff).then_some(h)
+        }
+        Opening => Some(from + ((full - from) as f32 * p).round() as i32),
+        Open => Some(full),
+    }
+}
+
 fn apply_reveal(hwnd: HWND, progress: f32) {
+    // SAFETY: plain query on the flyout window.
     let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-    let full = current_layout(dpi).height;
-    let height = INTERACTION.with(|i| i.borrow().motion.reveal_extent(progress, full));
-    set_height(hwnd, height);
+    let (phase, from) = INTERACTION.with(|i| {
+        let i = i.borrow();
+        (i.motion.phase, i.reveal_from)
+    });
+    let full = if matches!(phase, super::flyout::FlyoutPhase::Opening | super::flyout::FlyoutPhase::Open) {
+        current_layout(dpi).height
+    } else {
+        0
+    };
+    if let Some(height) = reveal_height(phase, from, full, progress, scaled(3, dpi)) {
+        set_height(hwnd, height);
+    } else {
+        // tick hides the HWND without resizing the visible acrylic backdrop.
+        INTERACTION.with(|i| i.borrow_mut().motion.phase = super::flyout::FlyoutPhase::Hidden);
+    }
 }
 
 pub(crate) fn mouse_leave(hwnd: HWND) {
@@ -1443,9 +1478,12 @@ pub(crate) fn hide_quick_settings(restore_focus: bool) {
     // SAFETY: see `hide_calendar`.
     unsafe {
         let _ = ReleaseCapture();
+        let from = visible_height(hwnd);
         let animating = INTERACTION.with(|i| {
             let mut i = i.borrow_mut();
             i.drag = None;
+            i.tween = None;
+            i.reveal_from = from;
             i.motion.close();
             super::media::set_active(false);
             i.motion.is_animating()
@@ -1489,6 +1527,7 @@ pub(crate) fn toggle_quick_settings() {
 
     control_state::request(Action::Refresh);
     super::media::set_active(true);
+    let from = visible_height(hwnd);
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         i.page = Page::Home;
@@ -1499,6 +1538,7 @@ pub(crate) fn toggle_quick_settings() {
         i.glows.clear();
         i.transition = None;
         i.armed = None;
+        i.reveal_from = from;
         i.motion.open();
     });
     // SAFETY: `hwnd` is a valid, process-lifetime window.
@@ -1519,6 +1559,17 @@ pub(crate) fn toggle_quick_settings() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismissal_uses_visible_height_and_hides_before_the_last_strip() {
+        use super::super::flyout::FlyoutPhase::*;
+        assert_eq!(reveal_height(Closing, 180, 500, 0.0, 3), Some(180));
+        assert_eq!(reveal_height(Closing, 180, 600, 0.5, 3), Some(90));
+        assert_eq!(reveal_height(Opening, 90, 500, 0.0, 3), Some(90));
+        assert_eq!(reveal_height(Closing, 180, 500, 0.99, 3), None);
+        assert_eq!(reveal_height(Hidden, 180, 500, 1.0, 3), None);
+        assert_eq!(reveal_height(Open, 0, 500, 0.0, 3), Some(500));
+    }
 
     fn example_snapshot() -> control_state::Snapshot {
         control_state::Snapshot {

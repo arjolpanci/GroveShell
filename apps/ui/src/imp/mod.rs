@@ -553,6 +553,7 @@ pub fn main() -> Result<()> {
         // card and the software corner/shadow it already had.
         apply_surface_material(calendar_hwnd, design::material::Surface::Flyout);
         apply_surface_material(quick_settings_hwnd, design::material::Surface::Flyout);
+        disable_native_transitions(quick_settings_hwnd);
 
         let bar_hwnds: Vec<HWND> = bars.iter().map(|b| b.hwnd).collect();
 
@@ -952,6 +953,22 @@ fn reapply_shell_materials() {
     }
     for hwnd in flyouts {
         apply_surface_material(hwnd, design::material::Surface::Flyout);
+    }
+}
+
+/// Our final frame already closes the surface. A second DWM transition
+/// can keep a snapshot of its last visible bounds on screen.
+fn disable_native_transitions(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    let disabled = windows::Win32::Foundation::TRUE;
+    // SAFETY: shell-owned HWND and a live BOOL of the indicated size.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const windows::Win32::Foundation::BOOL).cast(),
+            std::mem::size_of_val(&disabled) as u32,
+        );
     }
 }
 
