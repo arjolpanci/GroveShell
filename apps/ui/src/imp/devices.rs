@@ -155,7 +155,7 @@ struct State {
     failed: bool,
 }
 thread_local! {static STATE: RefCell<State> = RefCell::new(State::default());}
-const LIMIT: usize = 5;
+const LIMIT: usize = 4;
 
 type Job = (Page, Option<Device>, mpsc::Sender<Result<Vec<Device>>>);
 thread_local! {
@@ -297,6 +297,26 @@ pub(super) fn activate(page: Page, row: Row) {
         _ => request(page, None),
     }
 }
+#[cfg(test)]
+pub(super) fn set_test_devices(page: Page, names: &[&str]) {
+    let list = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Device {
+            id: i.to_string(),
+            name: name.to_string(),
+            active: i == 0,
+        })
+        .collect();
+    STATE.with(|s| {
+        *s.borrow_mut() = State {
+            page: Some(page),
+            list,
+            ..Default::default()
+        }
+    });
+}
+
 #[test]
 fn device_pages_are_bounded_and_removal_requires_confirmation() {
     let list = (0..12)
@@ -315,7 +335,7 @@ fn device_pages_are_bounded_and_removal_requires_confirmation() {
         }
     });
     let first = rows(page);
-    assert_eq!(first.len(), 7);
+    assert_eq!(first.len(), LIMIT + 2);
     activate(page, first[0].clone());
     assert!(label(page, &first[0]).starts_with("Confirm"));
     assert!(!label(page, &first[1]).starts_with("Confirm"));

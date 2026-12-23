@@ -785,7 +785,8 @@ fn detail_links(page: Page) -> Vec<(&'static str, &'static str)> {
     match page {
         Page::Wifi | Page::Home | Page::Power => vec![],
         Page::Bluetooth => vec![
-            ("Connect or pair a device…", "ms-settings:bluetooth"),
+            ("Bluetooth settings", "ms-settings:bluetooth"),
+            ("Manage connected devices", "ms-settings:connecteddevices"),
         ],
         Page::Theme => vec![
             ("Colors and light / dark mode", "ms-settings:personalization-colors"),
@@ -799,7 +800,8 @@ fn detail_links(page: Page) -> Vec<(&'static str, &'static str)> {
         ],
         Page::Battery => vec![("Power and battery settings", "ms-settings:powersleep")],
         Page::Sound => vec![
-            ("Choose an output or input device", "ms-settings:sound"),
+            ("Sound settings", "ms-settings:sound"),
+            ("Volume mixer and app routing", "ms-settings:apps-volume"),
         ],
     }
 }
@@ -1738,6 +1740,24 @@ mod tests {
     }
 
     #[test]
+    fn reordered_devices_cancel_a_press_and_leave_room_for_settings() {
+        let page = Page::Sound;
+        INTERACTION.with(|i| i.borrow_mut().page = page);
+        let mut names = ["Speakers", "USB headset", "Display", "Headphones", "HDMI"];
+        devices::set_test_devices(page, &names);
+        let l = current_layout(144);
+        assert!(l.height <= scaled(QS_MAX_HEIGHT, 144));
+        assert!(rect_of(&l, Target::Link(7)).is_some());
+        let r = rect_of(&l, Target::Link(1)).unwrap();
+        let press = button_at(144, r.left + 1, r.top + 1).unwrap();
+        names.swap(1, 2);
+        devices::set_test_devices(page, &names);
+        assert_ne!(button_at(144, r.left + 1, r.top + 1).unwrap(), press);
+        devices::enter(Page::Home);
+        INTERACTION.with(|i| i.borrow_mut().page = Page::Home);
+    }
+
+    #[test]
     fn battery_line_reads_like_windows() {
         assert_eq!(battery_line(Some(&detail(82, false, Some(13200)))), "82% · 3 h 40 min left");
         assert_eq!(battery_line(Some(&detail(82, false, Some(1500)))), "82% · 25 min left");
@@ -2012,8 +2032,17 @@ mod tests {
                 ("appearance", Page::Theme),
                 ("radios", Page::Airplane),
                 ("sound", Page::Sound),
+                ("battery", Page::Battery),
                 ("power", Page::Power),
             ] {
+                if matches!(page, Page::Bluetooth | Page::Sound) {
+                    let names = if page == Page::Sound {
+                        ["Speakers (High Definition Audio)", "Studio Headphones", "Display Audio"]
+                    } else {
+                        ["Wireless Keyboard", "Studio Headphones", "Mouse"]
+                    };
+                    devices::set_test_devices(page, &names);
+                }
                 INTERACTION.with(|i| i.borrow_mut().page = page);
                 for dpi in [96, 144, 192] {
                     let width = scaled(QS_WIDTH, dpi);
