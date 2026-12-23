@@ -28,7 +28,7 @@ use super::session_menu::SessionAction;
 pub(crate) enum Target {
     /// A shortcut or program, opened with the shell.
     Launch(PathBuf),
-    /// A packaged app, by AppUserModelID.
+    /// A registered desktop or packaged app, by shell parsing name.
     AppsFolder(String),
     /// A Settings page or Control Panel item (`ms-settings:…`, `x.cpl`).
     Uri(String),

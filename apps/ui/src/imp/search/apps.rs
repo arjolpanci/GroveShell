@@ -1,4 +1,4 @@
-//! Installed apps: Start-menu shortcuts and packaged (Store) apps.
+//! Installed apps: Start-menu shortcuts and registered Windows apps.
 //!
 //! The list is built on a background thread, which then waits on change
 //! notifications for both Start-menu folders and rebuilds when something
@@ -27,8 +27,8 @@ pub(crate) struct AppItem {
 pub(crate) enum AppSource {
     /// A `.lnk` under a Start-menu Programs folder.
     Shortcut(PathBuf),
-    /// A packaged app's AppUserModelID.
-    Packaged(String),
+    /// A desktop or packaged app's parsing name relative to AppsFolder.
+    AppsFolder(String),
 }
 
 static APPS: Mutex<Option<Arc<Vec<AppItem>>>> = Mutex::new(None);
@@ -85,7 +85,7 @@ fn joined_match(name: &str, joined: &str, compact: &mut String) -> Option<MatchK
 }
 
 /// Ranks `list` against `query`. An app that has both a shortcut and a
-/// packaged entry under the same name appears once, as the shortcut.
+/// shell entry under the same name appears once, as the shortcut.
 pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit> {
     let joined: String = query.words.iter()
         .flat_map(|w| w.chars())
@@ -95,9 +95,9 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
     let mut compact = String::new();
     let mut seen = HashSet::new();
     let shortcuts = list.iter().filter(|a| matches!(a.source, AppSource::Shortcut(_)));
-    let packaged = list.iter().filter(|a| matches!(a.source, AppSource::Packaged(_)));
+    let registered = list.iter().filter(|a| matches!(a.source, AppSource::AppsFolder(_)));
     let mut hits: Vec<Hit> = shortcuts
-        .chain(packaged)
+        .chain(registered)
         .filter_map(|app| {
             let name = fold(&app.name);
             let quality = match_folded_title(&app.name, &name, query)
@@ -107,7 +107,7 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
             }
             let (target, icon_key) = match &app.source {
                 AppSource::Shortcut(p) => (Target::Launch(p.clone()), p.to_string_lossy().into_owned()),
-                AppSource::Packaged(id) => (Target::AppsFolder(id.clone()), format!(r"shell:AppsFolder\{id}")),
+                AppSource::AppsFolder(id) => (Target::AppsFolder(id.clone()), format!(r"shell:AppsFolder\{id}")),
             };
             let boost = usage_id(&target).map(|id| usage.boost(&id, now)).unwrap_or(0.0);
             Some(Hit {
@@ -152,14 +152,20 @@ fn enumerate() -> Vec<AppItem> {
     for dir in start_menu_dirs() {
         collect_shortcuts(&dir, &mut apps);
     }
-    apps.extend(packaged_apps());
+    apps.extend(registered_apps());
     apps
 }
 
-/// Packaged apps from `shell:AppsFolder`: the items whose parsing name is
-/// an AppUserModelID (`Package_publisher!App`). The folder also lists
-/// desktop apps, but those are the Start-menu shortcuts already found.
-fn packaged_apps() -> Vec<AppItem> {
+// AppsFolder also contains desktop apps with no Start-menu shortcut.
+// Their IDs need not contain the package/application separator '!'.
+fn registered_app(name: String, id: String) -> Option<AppItem> {
+    if name.trim().is_empty() || id.trim().is_empty() {
+        return None;
+    }
+    Some(AppItem { name, source: AppSource::AppsFolder(id) })
+}
+
+fn registered_apps() -> Vec<AppItem> {
     use windows::core::w;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
@@ -195,8 +201,8 @@ fn packaged_apps() -> Vec<AppItem> {
             let (Some(name), Some(id)) = (take(SIGDN_NORMALDISPLAY), take(SIGDN_PARENTRELATIVEPARSING)) else {
                 continue;
             };
-            if id.contains('!') && !name.is_empty() {
-                apps.push(AppItem { name, source: AppSource::Packaged(id) });
+            if let Some(app) = registered_app(name, id) {
+                apps.push(app);
             }
         }
     }
@@ -273,7 +279,43 @@ mod tests {
     }
 
     fn pkg(name: &str) -> AppItem {
-        AppItem { name: name.into(), source: AppSource::Packaged(format!("{name}_x!App")) }
+        AppItem { name: name.into(), source: AppSource::AppsFolder(format!("{name}_x!App")) }
+    }
+
+    #[test]
+    fn desktop_registration_without_a_shortcut_is_searchable_and_launchable() {
+        let id = "Docker.DockerForWindows.Settings";
+        let app = registered_app("Docker Desktop".into(), id.into()).unwrap();
+        for text in ["docker", "desktop", "DockerDesktop", "desktop dock"] {
+            let hits = rank_apps(std::slice::from_ref(&app), &Query::parse(text), &UsageHistory::default(), 0);
+            assert_eq!(hits[0].target, Target::AppsFolder(id.into()));
+            assert_eq!(hits[0].icon_key.as_deref(), Some(r"shell:AppsFolder\Docker.DockerForWindows.Settings"));
+        }
+        assert!(registered_app(" ".into(), id.into()).is_none());
+        assert!(registered_app("Docker Desktop".into(), String::new()).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires Docker Desktop registered in the current Windows profile"]
+    fn installed_docker_search() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+        let start = std::time::Instant::now();
+        // SAFETY: this test thread balances COM initialization, and the
+        // shell item is released before uninitializing. No app is launched.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let list = enumerate();
+            eprintln!("{} entries in {:?}", list.len(), start.elapsed());
+            for text in ["docker", "desktop"] {
+                let hits = rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
+                eprintln!("{text}: {:?}", hits.iter().take(5).map(|h| &h.title).collect::<Vec<_>>());
+                let app = hits.iter().find(|h| h.title == "Docker Desktop").expect("missing Docker Desktop");
+                let path = windows::core::HSTRING::from(app.icon_key.as_ref().unwrap());
+                let _: IShellItem = SHCreateItemFromParsingName(&path, None).unwrap();
+            }
+            CoUninitialize();
+        }
     }
 
     #[test]
