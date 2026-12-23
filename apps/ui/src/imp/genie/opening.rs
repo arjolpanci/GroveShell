@@ -86,6 +86,7 @@ pub(in crate::imp) fn animate_open(target: HWND) {
         return;
     };
     let monitor = monitor_of(bounds);
+    if super::super::fullscreen::fills(bounds, monitor) { return; }
     let Some((home, crop)) = overview::window_home_rect(target, monitor) else {
         return;
     };

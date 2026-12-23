@@ -680,7 +680,7 @@ pub(crate) fn on_press(point: windows::Win32::Foundation::POINT) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, SendMessageTimeoutW, WindowFromPoint, GA_ROOT, HTMINBUTTON, SMTO_ABORTIFHUNG, WM_NCHITTEST,
     };
-    if !effect_wanted() {
+    if !effect_wanted() || super::fullscreen::point_covered(point) {
         return;
     }
     // SAFETY: plain queries; the hit test is bounded and skips a hung app.
@@ -726,6 +726,7 @@ pub(crate) fn on_minimize_start(hwnd: isize) {
     let handle = HWND(hwnd as *mut c_void);
     let Some(window) = normal_rect(handle) else { return };
     let monitor = monitor_of(window);
+    if super::fullscreen::fills(window, monitor) { return; }
     let dock = super::desktop_dock::icon_for_window(hwnd, monitor);
     let on_dock_monitor = dock.is_some();
     let dpi = super::dock::screen_context(handle).2;
@@ -763,6 +764,7 @@ pub(crate) fn restore_from_dock(hwnd: isize, finish: Box<dyn FnOnce()>) -> Resul
     let handle = HWND(hwnd as *mut c_void);
     let Some(window) = normal_rect(handle) else { return Err(finish) };
     let monitor = monitor_of(window);
+    if super::fullscreen::fills(window, monitor) { return Err(finish); }
     let dock = super::desktop_dock::icon_for_window(hwnd, monitor);
     let Some(source) = source_for(hwnd) else {
         // Tray apps and windows already minimized at shell startup may

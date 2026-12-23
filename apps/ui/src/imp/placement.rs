@@ -121,6 +121,10 @@ fn fit(r: RECT, from: RECT, to: RECT) -> RECT {
     }
 }
 
+fn owns_display(window: RECT, monitors: &[MonitorInfo]) -> bool {
+    monitors.iter().any(|m| super::fullscreen::fills(window, m.rect))
+}
+
 fn relocate(w: &mut WindowRecord, from: &MonitorInfo, to: &MonitorInfo) -> bool {
     let h = HWND(w.hwnd as _);
     // SAFETY: validate identity immediately before operating on the
@@ -133,6 +137,10 @@ fn relocate(w: &mut WindowRecord, from: &MonitorInfo, to: &MonitorInfo) -> bool 
         }
         let mut r = RECT::default();
         if GetWindowRect(h, &mut r).is_err() {
+            return false;
+        }
+        // A game can switch modes after the workspace snapshot.
+        if super::fullscreen::fills(r, from.rect) || super::fullscreen::fills(r, to.rect) {
             return false;
         }
         if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
@@ -191,11 +199,16 @@ pub(super) fn place(w: &mut WindowRecord, monitors: &[MonitorInfo]) -> Option<De
     let arrival = ARRIVALS.with(|q| q.borrow_mut().remove(&w.hwnd))
         .filter(|a| a.pid == w.pid && a.at.elapsed() < Duration::from_secs(3));
     let launch = pending_launch::take_match(w.pid, w.exe_name.as_deref());
+    // Consume the launch hint, but leave a fullscreen app on the display
+    // and at the resolution it chose. The tracker assigns it there.
+    let r = w.rect;
+    if owns_display(RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, monitors) {
+        return None;
+    }
     // An initial scan of already-open windows has neither signal.
     let opened = arrival.as_ref().map(|a| a.at).or_else(|| launch.as_ref().map(|_| Instant::now()));
     let target = launch.or_else(|| arrival.map(|a| a.target)).or_else(pending_launch::cursor_target)?;
     let to = monitors.iter().find(|m| m.device_name == target.0)?;
-    let r = w.rect;
     let source = super::monitors::monitor_index_for_center(
         monitors,
         (r.left + r.right) / 2,
@@ -239,6 +252,16 @@ mod tests {
         assert!(!take_opening(&mut queued, 2, 99, now));
         assert!(!take_opening(&mut queued, 3, 30, now + OPEN_GRACE));
         assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn fullscreen_launch_keeps_the_games_display_and_resolution() {
+        let rect = RECT { left: -2560, top: -200, right: 0, bottom: 1240 };
+        let work = RECT { top: -140, bottom: 1120, ..rect };
+        let monitors = [MonitorInfo { rect, work, is_primary: false, dpi: 144, device_name: "left".into() }];
+        assert!(owns_display(rect, &monitors));
+        assert!(owns_display(RECT { right: 1920, ..rect }, &monitors));
+        assert!(!owns_display(work, &monitors));
     }
 
     #[test]

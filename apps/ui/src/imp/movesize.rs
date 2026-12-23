@@ -263,6 +263,9 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         if msg == WM_LBUTTONDOWN {
             // SAFETY: as above.
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            if super::fullscreen::point_covered(info.pt) {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             if let Some(bar) = super::state::primary_bar_hwnd() {
                 let packed = ((info.pt.y as u16 as isize) << 16) | info.pt.x as u16 as isize;
                 // SAFETY: posting to a live window; a lost post only means

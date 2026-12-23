@@ -87,7 +87,7 @@ pub(crate) fn capture_due(since_focus: Duration, since_capture: Option<Duration>
 
 /// Whether `window` covers its whole `monitor` (a game, a full-screen video).
 pub(crate) fn is_fullscreen(window: RECT, monitor: RECT) -> bool {
-    window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom
+    super::fullscreen::fills(window, monitor)
 }
 
 /// The size a `width` x `height` capture is kept at: shrunk to fit
