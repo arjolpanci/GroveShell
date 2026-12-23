@@ -206,6 +206,8 @@ pub(crate) struct OverviewGpuState {
     /// that mapping twice.
     pub(crate) thumbs: Vec<ThumbVisual>,
     pub(crate) chrome: GpuSurface,
+    pub(crate) scrim: Option<GpuSurface>,
+    scrim_color: std::cell::Cell<Option<u32>>,
     /// The dash, lifted out of `chrome` so it can slide on the
     /// adjustment independently of the rest of the chrome. Populated in
     /// the dock-binding task; `None` until then, which `update_transforms`
@@ -327,6 +329,13 @@ pub(crate) fn create(hwnd: HWND, width: i32, height: i32) -> Option<OverviewGpuS
             raise_child(root.visual(), strip.visual());
         }
     }
+    // A solid layer under search. Animate opacity without rerasterizing results.
+    let scrim = gpu::create_child_surface(8, 8);
+    if let Some(layer) = &scrim {
+        gpu::set_opacity_uncommitted(layer, 0.);
+        // SAFETY: this child belongs to the same compositor as the root.
+        unsafe { raise_child(root.visual(), layer.visual()); }
+    }
     // Re-raise the chrome so it stays above the dash.
     // SAFETY: as above.
     unsafe {
@@ -342,6 +351,8 @@ pub(crate) fn create(hwnd: HWND, width: i32, height: i32) -> Option<OverviewGpuS
         cards: Vec::new(),
         thumbs: Vec::new(),
         chrome,
+        scrim,
+        scrim_color: Default::default(),
         dash,
         dash_natural: RectF::new(0.0, 0.0, width as f64, height as f64),
         strip,
@@ -431,7 +442,10 @@ pub(crate) fn set_card_glow(state: &OverviewGpuState, monitor: &str, page: Optio
         // SAFETY: same device and lifetime as `root`.
         unsafe {
             raise_child(state.root.visual(), glow.visual());
-            raise_child(state.root.visual(), state.chrome.visual());
+            if let Some(layer) = state.scrim.as_ref() {
+            raise_child(state.root.visual(), layer.visual());
+        }
+        raise_child(state.root.visual(), state.chrome.visual());
         }
     }
     let Some(glow) = slot.as_ref() else { return };
@@ -549,6 +563,9 @@ fn restack(state: &OverviewGpuState) {
         }
         if let Some(strip) = state.strip.as_ref() {
             raise_child(state.root.visual(), strip.visual());
+        }
+        if let Some(layer) = state.scrim.as_ref() {
+            raise_child(state.root.visual(), layer.visual());
         }
         raise_child(state.root.visual(), state.chrome.visual());
     }
@@ -1334,6 +1351,18 @@ pub(crate) fn paint_root(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
     // Shared corner radius for the search panel and the drag ghost.
     let thumb_radius = scaled(8, dpi) as f32;
 
+    let layout = super::search::panel::panel_layout(monitor, dpi, &ov.search);
+    if let Some(layer) = &gpu.scrim {
+        let color = super::design::color::surface_base();
+        if gpu.scrim_color.replace(Some(color)) != Some(color) {
+            gpu::redraw(layer, |ctx| gpu::fill_rect(ctx, D2D_RECT_F { left: 0., top: 0., right: 8., bottom: 8. }, color));
+        }
+        let target = RectF::new(0., layout.panel.top as f64, gpu.chrome.width() as f64, gpu.chrome.height() as f64);
+        let transform = surface_transform(RectF::new(0., 0., 8., 8.), target);
+        // SAFETY: the visual and transform are live for this call.
+        unsafe { let _ = layer.visual().SetTransform2(&transform); }
+        gpu::set_opacity_uncommitted(layer, ov.search_dim.value() as f32 * 0.94);
+    }
     gpu::redraw(&gpu.chrome, |ctx: &ID2D1DeviceContext| {
         // Nothing else clears this surface, and it is drawn on every
         // frame of a drag at a rect that moves with the cursor. Without
@@ -1346,8 +1375,7 @@ pub(crate) fn paint_root(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
 
         // While a query is typed the panel replaces the workspaces: a
         // near-opaque scrim hides the cards, previews and dash beneath.
-        let layout = super::search::panel::panel_layout(monitor, dpi, &ov.search);
-        if ov.search.is_active() {
+        if gpu.scrim.is_none() && ov.search.is_active() {
             let full = D2D_RECT_F { left: 0.0, top: layout.panel.top as f32, right: gpu.chrome.width() as f32, bottom: gpu.chrome.height() as f32 };
             gpu::fill_rect_alpha(ctx, full, super::design::color::surface_base(), 0.94);
         }

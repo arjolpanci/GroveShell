@@ -232,6 +232,8 @@ pub(crate) struct OverviewInstance {
     pub(crate) dock_wave: super::dock::DockWave,
     /// Type-to-search: the query, its results and the selection.
     pub(crate) search: super::search::sections::SearchState,
+    pub(crate) search_dim: Adjustment,
+    opened: bool,
     /// When the composed overview may show itself, after being opened.
     ///
     /// DWM takes a frame or two to start drawing a newly registered live
@@ -278,6 +280,8 @@ impl OverviewInstance {
             dock_hover: None,
             dock_wave: super::dock::DockWave::new(),
             search: Default::default(),
+            search_dim: Adjustment::new(0., 1., 0.),
+            opened: false,
             reveal_at: None,
             ease_on_reveal: false,
             gpu: super::overview_gpu::create(hwnd, width, height),
@@ -1164,6 +1168,7 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
                 ov.dock_apps = dock_apps;
                 ov.dock_hover = None;
                 ov.dock_wave.reset();
+                ov.opened = false;
                 ov.mode = OverviewMode::Live { thumbs, cards };
                 // Start at the desktop and ease to the picker. At 0.0
                 // every preview sits exactly on its real window, so the
@@ -1473,6 +1478,7 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
         ov.dock_hover = None;
         ov.dock_wave.reset();
         ov.search = Default::default();
+        ov.search_dim.set_value(0.);
         Some((ov.hwnd, anchor_target, duration))
     });
 
@@ -2649,30 +2655,50 @@ pub(crate) fn on_overview_char(monitor: &str, ch: u32) {
     super::search::editor::on_char(monitor, ch as u16);
 }
 
+fn retarget_search(dim: &mut Adjustment, active: bool, ms: u32, now: Instant) {
+    let target = if active { 1. } else { 0. };
+    if ms == 0 { dim.set_value(target); return; }
+    if dim.transition_target().unwrap_or(dim.value()) != target {
+        dim.tick(now);
+        dim.ease_to_at(target, ms, Easing::OutSine, now);
+    }
+}
+
 /// Repaints what search draws on: the chrome surface (or, without a GPU,
 /// the whole overview).
 pub(crate) fn repaint_chrome(monitor: &str) {
-    let Some((overview_hwnd, searching)) = STATE.with(|s| {
+    let Some((overview_hwnd, searching, start_timer)) = STATE.with(|s| {
         let mut state = s.borrow_mut();
         let ov = state.as_mut()?.overviews.get_mut(monitor)?;
         if ov.search.is_active() && ov.hover_thumb.is_some() {
             ov.clear_thumb_hover();
         }
-        Some((ov.hwnd, ov.search.is_active()))
+        let active = ov.search.is_active();
+        let was_running = ov.search_dim.is_transitioning();
+        let duration = if ov.gpu.as_ref().is_some_and(|g| g.scrim.is_some()) {
+            super::design::motion::effective_ms(super::design::motion::FAST_MS)
+        } else { 0 };
+        retarget_search(&mut ov.search_dim, active, duration, Instant::now());
+        Some((ov.hwnd, active, !was_running && ov.search_dim.is_transitioning()))
     }) else {
         return;
     };
+    if start_timer {
+        // SAFETY: timer belongs to the live overview and stops when motion settles.
+        if unsafe { SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None) } == 0 {
+            STATE.with(|s| {
+                if let Some(ov) = s.borrow_mut().as_mut().and_then(|st| st.overviews.get_mut(monitor)) {
+                    ov.search_dim.set_value(if searching { 1. } else { 0. });
+                }
+            });
+        }
+    }
     super::thumbnails::set_hidden(overview_hwnd, searching);
     let gpu_repainted = STATE.with(|s| {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(monitor)?;
         let gpu = ov.gpu.as_ref()?;
         super::overview_gpu::paint_root(gpu, monitor, ov);
-        super::overview_gpu::paint_dash(gpu, monitor, ov);
-        {
-            let (pages, current) = strip_pages(monitor);
-            super::overview_gpu::paint_strip_if_changed(gpu, monitor, pages, current);
-        }
         Some(())
     });
     if gpu_repainted.is_none() {
@@ -3811,7 +3837,8 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                     focus_after: ov.close_after.take(),
                     yield_focus: std::mem::take(&mut ov.yield_focus),
                 })
-            } else if (1.0 - progress).abs() <= f64::EPSILON {
+            } else if !ov.opened && (1.0 - progress).abs() <= f64::EPSILON {
+                ov.opened = true;
                 Some(Completion::Opened)
             } else {
                 None
@@ -3841,7 +3868,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                 .dock_hover
                 .is_some_and(|(_, started)| progress_dur(started, WINDOW_HOVER_GLOW_DURATION) < 1.0);
         let pop_active = ov.window_pop_anim.is_some();
-        let keep_timer = fade_running
+        let keep_timer = ov.search_dim.tick(now) | fade_running
             || waiting_to_reveal
             || carousel_running
             || ov.adjustment.gesture_in_progress()
@@ -3917,6 +3944,9 @@ pub(crate) fn on_animation_tick(monitor: &str) {
             OverviewMode::Live { thumbs, .. } => thumbs,
             OverviewMode::Closed => &[],
         };
+        if let Some(layer) = &gpu.scrim {
+            super::gpu::set_opacity_uncommitted(layer, ov.search_dim.value() as f32 * 0.94);
+        }
         super::overview_gpu::update_transforms(ov.hwnd, gpu, monitor, carousel_offset, progress, thumbs, ov.ghost());
         // The drag-pop ghost's scale and the dock's hover-glow both
         // ease continuously while active, so — unlike every other
@@ -4180,6 +4210,23 @@ mod tests {
         t.confirm_swipe(480.0, carousel_snap_points(5), 2.0, 2.0);
         t.update(100.0);
         assert_eq!(t.end(3.0).end_progress, 3.0);
+    }
+
+    #[test]
+    fn search_reverses_without_restarting_on_each_keystroke() {
+        let mut dim = Adjustment::new(0., 1., 0.);
+        let start = Instant::now();
+        super::retarget_search(&mut dim, true, 100, start);
+        super::retarget_search(&mut dim, true, 100, start + Duration::from_millis(40));
+        let mid = start + Duration::from_millis(50);
+        dim.tick(mid);
+        let level = dim.value();
+        assert!(level > 0.6 && level < 0.8);
+        super::retarget_search(&mut dim, false, 100, mid);
+        assert_eq!(dim.value(), level);
+        super::retarget_search(&mut dim, true, 0, mid);
+        assert_eq!(dim.value(), 1.);
+        assert!(!dim.is_transitioning());
     }
 
     #[test]
