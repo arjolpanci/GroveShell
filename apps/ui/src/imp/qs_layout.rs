@@ -27,6 +27,7 @@ pub(crate) enum Page {
     Theme,
     Airplane,
     Sound,
+    Battery,
     /// Sleep, restart, shut down and sign out, opened from the footer's
     /// power button.
     Power,
@@ -49,6 +50,7 @@ pub(crate) enum Target {
     Mute,
     Volume,
     SoundMore,
+    Battery,
     MediaOpen,
     MediaPrev,
     MediaPlayPause,
@@ -202,6 +204,10 @@ pub(crate) fn layout(dpi: u32, page: Page, presence: Presence) -> PanelLayout {
             y += s(32);
         } else {
             y += s(8);
+            if page == Page::Battery {
+                out.summary = Some(rect(left, y, right, y + s(28)*3));
+                y += s(28)*3;
+            }
             let n = presence.link_count as i32;
             for i in 0..n {
                 let top = y + i * s(44);
@@ -228,6 +234,7 @@ pub(crate) fn layout(dpi: u32, page: Page, presence: Presence) -> PanelLayout {
         let lock = square_left_of(power.left - s(8), mid, button);
         let settings = square_left_of(lock.left - s(8), mid, button);
         out.battery = Some(rect(left, y, settings.left - s(8), y + s(32)));
+        targets.push((Target::Battery, out.battery.unwrap()));
         targets.push((Target::Settings, settings));
         targets.push((Target::Lock, lock));
         targets.push((Target::Power, power));
@@ -258,7 +265,7 @@ mod tests {
     use super::*;
 
     const DPIS: [u32; 5] = [96, 120, 144, 192, 240];
-    const PAGES: [Page; 7] = [Page::Home, Page::Wifi, Page::Bluetooth, Page::Theme, Page::Airplane, Page::Sound, Page::Power];
+    const PAGES: [Page; 8] = [Page::Battery, Page::Home, Page::Wifi, Page::Bluetooth, Page::Theme, Page::Airplane, Page::Sound, Page::Power];
     const TOGGLES: [Toggle; 4] = [Toggle::Wifi, Toggle::Bluetooth, Toggle::Theme, Toggle::Airplane];
 
     fn full() -> Presence {

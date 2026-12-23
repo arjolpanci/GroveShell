@@ -599,6 +599,7 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
         c.fill_rect(d, COLORREF(super::design::color::stroke()));
     }
     if let Some(r) = l.battery {
+        hover::wash(c, r, s(6), super::design::color::surface_raised(), glow(Target::Battery));
         let detail = battery_detail();
         let low = detail.as_ref().is_some_and(|d| !d.charging && d.percent <= QS_LOW_BATTERY_PERCENT);
         let color = if low { COLORREF(0x004040FF) } else if detail.is_none() { muted } else { text };
@@ -697,7 +698,7 @@ fn paint_media(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, card: RECT, info: 
 /// The horizontal run of a slider's track inside its row: inset by the
 /// thumb's radius so the thumb never pokes out of the row at 0 or 100.
 fn slider_track(row: RECT, dpi: u32) -> (i32, i32) {
-    (row.left + scaled(10, dpi), row.right - scaled(10, dpi))
+    (row.left + scaled(10, dpi), row.right - scaled(56, dpi))
 }
 
 /// Windows 11's slider: a thin track, the filled part in the accent, and
@@ -707,6 +708,10 @@ fn draw_slider(c: &mut dyn Canvas, dpi: u32, row: RECT, percent: u32, lift: f32)
     let s = |v: i32| scaled(v, dpi);
     let (left, right) = slider_track(row, dpi);
     let mid = (row.top + row.bottom) / 2;
+    c.set_font_size(12);
+    c.set_text_color(COLORREF(super::design::color::text()));
+    c.text(RECT { left: right + s(12), ..row }, &format!("{}%", percent.min(100)),
+        DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_RIGHT);
     let h = s(4);
     let track = RECT { left, top: mid - h / 2, right, bottom: mid - h / 2 + h };
     c.fill_round_rect(track, h / 2, COLORREF(super::design::color::surface_overlay()));
@@ -787,6 +792,7 @@ fn detail_links(page: Page) -> Vec<(&'static str, &'static str)> {
             ("Wi-Fi settings", "ms-settings:network-wifi"),
             ("Bluetooth settings", "ms-settings:bluetooth"),
         ],
+        Page::Battery => vec![("Power and battery settings", "ms-settings:powersleep")],
         Page::Sound => vec![
             ("Choose an output or input device", "ms-settings:sound"),
             ("Volume mixer and app routing", "ms-settings:apps-volume"),
@@ -802,6 +808,7 @@ fn page_title(page: Page) -> &'static str {
         Page::Airplane => "Radios",
         Page::Sound => "Sound output",
         Page::Power => "Power",
+        Page::Battery => "Power and battery",
         Page::Home => "",
     }
 }
@@ -874,6 +881,26 @@ fn paint_details(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snap
     if page == Page::Power {
         paint_power(c, dpi, l);
         return;
+    }
+    if page == Page::Battery {
+        if let Some(area) = l.summary {
+            let mut status = SYSTEM_POWER_STATUS::default();
+            // SAFETY: status is writable and lives through this synchronous call.
+            let ok = unsafe { GetSystemPowerStatus(&mut status) }.is_ok();
+            let source = match (ok, status.ACLineStatus) {
+                (true, 1) => "Plugged in",
+                (true, 0) => "On battery",
+                _ => "Power source unknown",
+            };
+            let saver = if !ok { "Energy saver unavailable" } else if status.SystemStatusFlag == 1 {
+                "Energy saver on"
+            } else { "Energy saver off" };
+            let line = battery_detail().as_ref().map(|d| battery_line(Some(d))).unwrap_or_else(|| "No battery reading".into());
+            for (i, label) in [line.as_str(), source, saver].into_iter().enumerate() {
+                let top = area.top + s(28) * i as i32;
+                c.text(RECT { left: area.left + s(12), top, bottom: top + s(28), ..area }, label, DT_SINGLELINE | DT_VCENTER);
+            }
+        }
     }
     for (index, (label, _)) in detail_links(page).into_iter().enumerate() {
         let Some(rect) = rect_of(l, Target::Link(index)) else { continue };
@@ -984,6 +1011,7 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
             hide_quick_settings(false);
             super::session_menu::execute(super::session_menu::SessionAction::Lock);
         }
+        Target::Battery => change_page(hwnd, Page::Battery),
         Target::Power => change_page(hwnd, Page::Power),
         Target::Link(index) if page == Page::Power => {
             let Some(&(_, _, action)) = POWER_ROWS.get(index) else { return };
