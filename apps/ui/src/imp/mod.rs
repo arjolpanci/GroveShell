@@ -1331,7 +1331,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_CAPTURECHANGED => {
             if role == Role::Calendar { calendar::capture_lost(hwnd); }
-            if role == Role::QuickSettings { on_quick_settings_mouse_up(); }
+            if role == Role::QuickSettings { quick_settings::capture_lost(hwnd); }
             // Mouse capture moved to some other window (or none) without
             // this one seeing the matching `WM_LBUTTONUP` first — see
             // `on_overview_capture_lost`'s doc comment for why an
@@ -1417,7 +1417,7 @@ unsafe extern "system" fn wndproc(
                     hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32,
                 ),
                 Role::QuickSettings => {
-                    on_quick_settings_mouse_up();
+                    on_quick_settings_mouse_up(hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
                 }
                 Role::Dock => {
                     // Detached: `on_click` calls `SetForegroundWindow` /

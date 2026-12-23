@@ -42,12 +42,33 @@ use super::qs_layout::{layout, rect_of, Page, PanelLayout, Presence, Target, Tog
 use super::session_menu::{needs_confirm, SessionAction};
 use super::state::{scaled, STATE};
 use std::cell::RefCell;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, SetTimer, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
 };
 
 pub(crate) const QS_TIMER_ID: usize = 71;
+
+/// Wi-Fi rows can be reordered or change action during a scan.
+#[derive(Debug, PartialEq, Eq)]
+struct Press {
+    page: Page,
+    target: Target,
+    network: Option<(String, String, bool, bool)>,
+}
+
+fn button_at(dpi: u32, x: i32, y: i32) -> Option<Press> {
+    let page = INTERACTION.with(|i| i.borrow().page);
+    let target = super::qs_layout::hit(&current_layout(dpi), x, y)?;
+    let network = if let Target::Network(index) = target {
+        let networks = visible_networks();
+        let n = networks.get(index)?;
+        Some((n.name.clone(), n.profile.clone(), n.connected, n.connectable))
+    } else {
+        None
+    };
+    Some(Press { page, target, network })
+}
 
 struct Interaction {
     page: Page,
@@ -61,6 +82,7 @@ struct Interaction {
     tween: Option<HeightTween>,
     /// The slider the pointer is dragging, if any.
     drag: Option<Target>,
+    press: Option<Press>,
     /// How lit each recently hovered target is, 0..1: easing up for the
     /// one under the pointer, back down for the ones it left.
     glows: Vec<(Target, f32)>,
@@ -72,7 +94,7 @@ struct Interaction {
 thread_local! {
     static INTERACTION: RefCell<Interaction> = RefCell::new(Interaction {
         page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), reveal_from: 0, network_offset: 0, tween: None,
-        drag: None, glows: Vec::new(), transition: None, armed: None,
+        drag: None, press: None, glows: Vec::new(), transition: None, armed: None,
     });
     static BRIGHTNESS: std::cell::Cell<BrightnessSend> = const { std::cell::Cell::new(BrightnessSend { in_flight: None, wanted: None, last_sent: None }) };
 }
@@ -891,10 +913,15 @@ fn target_radius(target: Target, r: RECT, dpi: u32) -> i32 {
 }
 
 fn draw_focus(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout) {
-    let (hover, focus) = INTERACTION.with(|i| {
+    let (hover, focus, pressed) = INTERACTION.with(|i| {
         let i = i.borrow();
-        (i.hover, i.focus)
+        (i.hover, i.focus, i.press.as_ref().map(|p| p.target).filter(|t| Some(*t) == i.hover))
     });
+    if let Some(target) = pressed {
+        if let Some(rect) = rect_of(l, target) {
+            c.stroke_round_rect(rect, target_radius(target, rect, dpi), COLORREF(super::design::color::text()), scaled(2, dpi) as f32);
+        }
+    }
     // Hover lights things up (`raised`, `wash`, `row_background`); only
     // high contrast, whose palette has no tints, rings it instead. Focus
     // always gets the accent ring, so the keyboard's place is never lost.
@@ -1043,7 +1070,7 @@ fn repeated_activation(key: u32, flags: isize) -> bool {
 }
 
 pub(crate) fn on_key(hwnd: HWND, key: u32, flags: isize) -> bool {
-    if repeated_activation(key, flags) {
+    if repeated_activation(key, flags) || INTERACTION.with(|i| i.borrow().press.is_some() && matches!(key, 13 | 32)) {
         return true;
     }
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
@@ -1369,33 +1396,36 @@ pub(crate) fn toggle_mute() {
     let _ = with_volume(|v| unsafe { v.SetMute(!muted, std::ptr::null()) });
 }
 
-/// A press inside the panel: toggles and buttons fire immediately; a
-/// press anywhere in the volume row (not just the thin track) starts a
-/// slider drag, cleared on release regardless of where the pointer ends
-/// up (standard slider feel).
+/// Buttons commit on release. Sliders follow the pointer immediately.
 pub(crate) fn on_quick_settings_mouse_down(hwnd: HWND, x: i32, y: i32) {
-    // SAFETY: `hwnd` is the window currently handling this click.
+    // SAFETY: hwnd is the panel receiving this event.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let l = current_layout(dpi);
-    let page = INTERACTION.with(|i| i.borrow().page);
-    let Some(target) = super::qs_layout::hit(&l, x, y) else {
-        return;
-    };
-    INTERACTION.with(|i| i.borrow_mut().focus = Some(target));
-    if matches!(target, Target::Volume | Target::Brightness) {
-        INTERACTION.with(|i| i.borrow_mut().drag = Some(target));
-        unsafe {
-            SetCapture(hwnd);
+    let Some(press) = button_at(dpi, x, y) else { return };
+    let target = press.target;
+    let slider = matches!(target, Target::Volume | Target::Brightness);
+    INTERACTION.with(|i| {
+        let mut i = i.borrow_mut();
+        if i.focus != Some(target) {
+            i.armed = None;
         }
-        if let Some(row) = rect_of(&l, target) {
+        i.focus = Some(target);
+        i.hover = Some(target);
+        i.drag = slider.then_some(target);
+        i.press = (!slider).then_some(press);
+    });
+    // SAFETY: capture may reenter the window procedure. No borrow is held.
+    unsafe {
+        let _ = SetCapture(hwnd);
+        if GetCapture() != hwnd {
+            capture_lost(hwnd);
+            return;
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+    if slider {
+        if let Some(row) = rect_of(&current_layout(dpi), target) {
             apply_slider_drag(target, row, dpi, x);
         }
-    } else {
-        activate(hwnd, page, target);
-    }
-    // SAFETY: `hwnd` is a valid, process-lifetime window.
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, true);
     }
 }
 
@@ -1403,15 +1433,13 @@ pub(crate) fn on_quick_settings_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let l = current_layout(dpi);
     let next = super::qs_layout::hit(&l, x, y);
-    INTERACTION.with(|i| {
-        let mut i = i.borrow_mut();
-        if i.hover != next {
-            i.hover = next;
-            unsafe {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+    let changed = INTERACTION.with(|i| std::mem::replace(&mut i.borrow_mut().hover, next) != next);
+    if changed {
+        // SAFETY: invalidate the panel receiving this mouse event.
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
         }
-    });
+    }
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
         let mut tracking = TRACKMOUSEEVENT {
@@ -1434,10 +1462,46 @@ pub(crate) fn on_quick_settings_mouse_move(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-pub(crate) fn on_quick_settings_mouse_up() {
-    INTERACTION.with(|i| i.borrow_mut().drag = None);
+fn finish_press(released: Option<Press>) -> Option<Press> {
+    INTERACTION.with(|i| {
+        let mut i = i.borrow_mut();
+        i.drag = None;
+        let pressed = i.press.take()?;
+        if released.as_ref() == Some(&pressed) {
+            Some(pressed)
+        } else {
+            i.focus = None;
+            i.armed = None;
+            None
+        }
+    })
+}
+
+pub(crate) fn capture_lost(hwnd: HWND) {
+    finish_press(None);
+    mouse_leave(hwnd);
+}
+
+pub(crate) fn on_quick_settings_mouse_up(hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: never release a different window's capture.
+    let dpi = unsafe {
+        if GetCapture() != hwnd {
+            capture_lost(hwnd);
+            return;
+        }
+        GetDpiForWindow(hwnd).max(96)
+    };
+    let released = button_at(dpi, x, y);
+    let hover = released.as_ref().map(|p| p.target);
+    let click = finish_press(released);
+    // SAFETY: clear the press first. ReleaseCapture sends WM_CAPTURECHANGED.
     unsafe {
         let _ = ReleaseCapture();
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+    INTERACTION.with(|i| i.borrow_mut().hover = hover);
+    if let Some(press) = click {
+        activate(hwnd, press.page, press.target);
     }
 }
 
@@ -1490,11 +1554,14 @@ pub(crate) fn hide_quick_settings(restore_focus: bool) {
     };
     // SAFETY: see `hide_calendar`.
     unsafe {
-        let _ = ReleaseCapture();
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
         let from = visible_height(hwnd);
         let animating = INTERACTION.with(|i| {
             let mut i = i.borrow_mut();
             i.drag = None;
+            i.press = None;
             i.tween = None;
             i.reveal_from = from;
             i.motion.close();
@@ -1764,6 +1831,50 @@ mod tests {
         assert!(!presence(Page::Wifi, &snap).summary);
         snap.wifi = Some(false);
         assert!(presence(Page::Wifi, &snap).summary);
+    }
+
+    #[test]
+    fn button_release_requires_the_original_control_and_page() {
+        for dpi in [96, 144, 192] {
+            INTERACTION.with(|i| i.borrow_mut().page = Page::Power);
+            let l = current_layout(dpi);
+            let point = |t| {
+                let r = rect_of(&l, t).unwrap();
+                ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+            };
+            let (x, y) = point(Target::Link(2));
+            let (other_x, other_y) = point(Target::Link(1));
+            let press = || {
+                let button = button_at(dpi, x, y).unwrap();
+                INTERACTION.with(|i| i.borrow_mut().press = Some(button));
+            };
+            press();
+            assert!(finish_press(button_at(dpi, -1, y)).is_none());
+            press();
+            assert!(finish_press(button_at(dpi, other_x, other_y)).is_none());
+            press();
+            assert!(finish_press(None).is_none());
+            assert!(finish_press(button_at(dpi, x, y)).is_none());
+            press();
+            assert_eq!(finish_press(button_at(dpi, x, y)).unwrap().target, Target::Link(2));
+            press();
+            INTERACTION.with(|i| i.borrow_mut().page = Page::Theme);
+            assert!(finish_press(button_at(dpi, x, y)).is_none());
+        }
+    }
+
+    #[test]
+    fn wifi_scan_cannot_switch_the_network_under_a_press() {
+        let mut snap = example_snapshot();
+        control_state::set_test_snapshot(snap.clone());
+        INTERACTION.with(|i| i.borrow_mut().page = Page::Wifi);
+        let r = rect_of(&current_layout(96), Target::Network(0)).unwrap();
+        let at = || button_at(96, r.left + 5, r.top + 5);
+        let original = at().unwrap();
+        INTERACTION.with(|i| i.borrow_mut().press = Some(original));
+        snap.networks.swap(0, 1);
+        control_state::set_test_snapshot(snap);
+        assert!(finish_press(at()).is_none());
     }
 
     #[test]
