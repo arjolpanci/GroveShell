@@ -237,6 +237,32 @@ fn compute(monitor: &str, query: &str) -> Vec<Hit> {
     hits
 }
 
+/// A background enumeration completed. Update only the app provider,
+/// leaving pending file requests and the user's current query intact.
+pub(crate) fn apps_changed() {
+    let active = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let Some(st) = state.as_ref() else { return Vec::new() };
+        st.overviews.iter()
+            .filter(|(_, ov)| ov.search.is_active())
+            .map(|(monitor, ov)| (monitor.clone(), ov.search.query.clone()))
+            .collect::<Vec<_>>()
+    });
+    for (monitor, query) in active {
+        let q = Query::parse(&query);
+        let hits = with_usage(|u| apps::app_hits(&q, u, now_secs()));
+        let changed = super::state::STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let ov = state.as_mut()?.overviews.get_mut(&monitor)?;
+            (ov.search.query == query).then(|| ov.search.replace_apps(hits))
+        });
+        if changed.is_some() {
+            keep_selection_visible(&monitor);
+            super::overview::repaint_chrome(&monitor);
+        }
+    }
+}
+
 /// Rebuilds the panel for the overview's current query and repaints.
 /// Called after every edit to the query.
 pub(crate) fn refresh(monitor: &str) {

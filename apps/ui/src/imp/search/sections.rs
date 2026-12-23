@@ -110,9 +110,28 @@ impl SearchState {
         !self.query.is_empty()
     }
 
+    pub(crate) fn replace_apps(&mut self, mut apps: Vec<Hit>) {
+        self.others.retain(|h| h.kind != Kind::App);
+        apps.append(&mut self.others);
+        self.others = apps;
+        self.rebuild(self.sections.files_total, self.sections.files_state);
+    }
+
     /// Regroups the current results, keeping the file count and state.
     pub(crate) fn rebuild(&mut self, files_total: usize, files_state: FilesState) {
+        // Row zero follows Best match. Once the user navigates away
+        // from it, keep their chosen target as providers finish.
+        let selected = if self.selected > 0 && !self.show_all {
+            self.selected_row().and_then(|row| self.hit(row)).map(|hit| hit.target.clone())
+        } else {
+            None
+        };
         self.sections = build_sections(self.others.clone(), self.files.clone(), files_total, files_state);
+        if let Some(target) = selected {
+            if let Some(index) = self.rows().iter().position(|row| self.hit(*row).is_some_and(|h| h.target == target)) {
+                self.selected = index;
+            }
+        }
     }
 
     pub(crate) fn rows(&self) -> Vec<RowRef> {
@@ -185,6 +204,28 @@ mod tests {
             _ => Target::Uri(title.into()),
         };
         Hit { kind, title: title.into(), subtitle: String::new(), target, score, icon_key: None }
+    }
+
+    #[test]
+    fn first_app_snapshot_updates_the_current_query_without_restarting_files() {
+        let mut state = SearchState {
+            query: "desktop".into(),
+            file_query_id: 7,
+            others: vec![hit(Kind::Setting, "Remote Desktop", 20.5)],
+            files: vec![hit(Kind::Folder, "Desktop", 40.2)],
+            ..Default::default()
+        };
+        state.rebuild(1, FilesState::Ready);
+        state.replace_apps(vec![hit(Kind::App, "Docker Desktop", 40.38)]);
+        assert_eq!(state.sections.best.as_ref().unwrap().title, "Docker Desktop");
+        assert_eq!(state.file_query_id, 7);
+        assert_eq!(state.sections.files_state, FilesState::Ready);
+        assert_eq!(state.files.len(), 1);
+        state.move_selection(1);
+        let selection = state.hit(state.selected_row().unwrap()).unwrap().target.clone();
+        state.replace_apps(vec![hit(Kind::App, "Docker Desktop", 40.38), hit(Kind::App, "Desktop Tools", 30.6)]);
+        assert_eq!(state.hit(state.selected_row().unwrap()).unwrap().target, selection);
+        assert_eq!(state.others.len(), 3);
     }
 
     #[test]

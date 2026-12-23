@@ -692,6 +692,7 @@ pub fn main() -> Result<()> {
         apply_touchpad_gestures(primary_bar_hwnd, touchpad_gestures);
         // So the first Activities press already has the real desktop to
         // show, not the stand-in.
+        search::apps::start(calendar_hwnd);
         CAPTURE_TARGET.with(|t| t.set(calendar_hwnd));
         request_desktop_capture();
 
@@ -1282,6 +1283,10 @@ unsafe extern "system" fn wndproc(
         }
         last_seen::WM_LAST_SEEN => {
             last_seen::on_message(lparam);
+            LRESULT(0)
+        }
+        search::apps::WM_SEARCH_APPS => {
+            search::apps_changed();
             LRESULT(0)
         }
         search::files::WM_SEARCH_FILES => {

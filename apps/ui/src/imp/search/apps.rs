@@ -10,6 +10,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use std::time::Duration;
 
 use groveshell_search_core::query::{fold, MatchKind, Query};
@@ -36,10 +38,13 @@ static STARTED: Once = Once::new();
 /// How long to wait for a change before rebuilding anyway.
 const REFRESH_EVERY: Duration = Duration::from_secs(600);
 
+pub(crate) const WM_SEARCH_APPS: u32 = WM_APP + 0x2B;
+
 /// Starts the background enumeration, once. Safe to call repeatedly.
-pub(crate) fn start() {
+pub(crate) fn start(receiver: HWND) {
+    let receiver = receiver.0 as isize;
     STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new().name("search-apps".into()).spawn(watch_loop);
+        let spawned = std::thread::Builder::new().name("search-apps".into()).spawn(move || watch_loop(receiver));
         if let Err(e) = spawned {
             tracing::warn!(error = ?e, "could not start the app list thread");
         }
@@ -49,7 +54,6 @@ pub(crate) fn start() {
 /// Apps matching `query`, best first. Empty until the first enumeration
 /// finishes (a fraction of a second after startup).
 pub(crate) fn app_hits(query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit> {
-    start();
     let list = APPS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     rank_apps(&list, query, usage, now)
 }
@@ -230,7 +234,7 @@ fn registered_apps() -> Vec<AppItem> {
     apps
 }
 
-fn watch_loop() {
+fn watch_loop(receiver: isize) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
     use windows::Win32::Storage::FileSystem::{
@@ -266,6 +270,12 @@ fn watch_loop() {
         tracing::debug!(apps = list.len(), "app list rebuilt");
         if let Ok(mut slot) = APPS.lock() {
             *slot = Some(Arc::new(list));
+        }
+        // SAFETY: this is the UI thread's long-lived calendar window.
+        // No pointer travels with the message. Read the latest list and
+        // current query on receipt, even if several installs raced.
+        unsafe {
+            let _ = PostMessageW(HWND(receiver as *mut _), WM_SEARCH_APPS, WPARAM(0), LPARAM(0));
         }
         if handles.is_empty() {
             std::thread::sleep(REFRESH_EVERY);
