@@ -27,6 +27,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
@@ -582,6 +583,8 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
     });
 
     let start = POPOVER.with(|p| p.borrow().as_ref().map(|p| frame_geometry(p).0)).unwrap_or(rect);
+    // Populate the surface before showing it, including on a reused window.
+    paint();
     // SAFETY: `hwnd` is this module's own window.
     unsafe {
         let _ = SetWindowPos(
@@ -601,7 +604,9 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             SetTimer(hwnd, REFRESH_TIMER, REFRESH_MS, None);
         }
     }
-    paint();
+    // With motion disabled the picker is already full size. Register
+    // live thumbnails now, without waiting for a timer message.
+    on_frame(hwnd);
     if !by_hover {
         super::util::force_foreground(hwnd);
     }
@@ -819,6 +824,18 @@ fn offset(r: RECT, dy: i32) -> RECT {
     RECT { top: r.top + dy, bottom: r.bottom + dy, ..r }
 }
 
+/// Scale panel coordinates before applying the surface's BeginDraw offset.
+/// DirectComposition can place even a full redraw anywhere in its atlas.
+fn panel_transform(base: Matrix3x2, scale: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: base.M11 * scale,
+        M12: base.M12 * scale,
+        M21: base.M21 * scale,
+        M22: base.M22 * scale,
+        ..base
+    }
+}
+
 fn paint() {
     POPOVER.with(|p| {
         let p = p.borrow();
@@ -830,16 +847,11 @@ fn paint() {
             gpu::clear_transparent(ctx);
             // The panel is laid out at full size and drawn scaled into the
             // window as it grows or shrinks.
-            // SAFETY: setting the transform between BeginDraw/EndDraw.
+            let mut base = Matrix3x2::default();
+            // SAFETY: the context is live inside gpu::redraw's draw bracket.
             unsafe {
-                ctx.SetTransform(&windows::Foundation::Numerics::Matrix3x2 {
-                    M11: scale,
-                    M12: 0.0,
-                    M21: 0.0,
-                    M22: scale,
-                    M31: 0.0,
-                    M32: 0.0,
-                });
+                ctx.GetTransform(&mut base);
+                ctx.SetTransform(&panel_transform(base, scale));
             }
             let full = RECT { left: 0, top: 0, right: p.size.0, bottom: p.size.1 };
             let alpha = if p.backdrop { FILL_ALPHA_BACKDROP } else { FILL_ALPHA_PLAIN };
@@ -945,7 +957,7 @@ fn paint() {
             }
             // SAFETY: as above.
             unsafe {
-                ctx.SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+                ctx.SetTransform(&base);
             }
         });
     });
@@ -1205,6 +1217,16 @@ mod tests {
     use super::*;
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+    #[test]
+    fn picker_scaling_preserves_the_surface_origin_even_at_rest() {
+        let base = Matrix3x2 { M31: 1024.0, M32: 512.0, ..Matrix3x2::identity() };
+        for scale in [MIN_SCALE, 0.5, 1.0] {
+            let transform = panel_transform(base, scale);
+            assert_eq!((transform.M31, transform.M32), (1024.0, 512.0));
+            assert_eq!((transform.M11, transform.M22), (scale, scale));
+        }
+    }
 
     #[test]
     fn popover_sits_centered_above_icon() {
