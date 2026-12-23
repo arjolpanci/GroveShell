@@ -69,14 +69,14 @@ pub(crate) fn panel_layout_in(area: RECT, top: i32, dpi: u32, state: &SearchStat
     let mut previous_group = None;
     let row_rect = |y: i32, h: i32| RECT { left: left + s(PAD), top: y, right: right - s(PAD), bottom: y + h };
 
-    let message = if state.is_active() && !state.show_all && state.sections.best.is_none()
+    let message = if state.is_active() && !state.show_all && state.sections.best.is_none() && (state.query.len() > 0 || state.sections.groups.is_empty())
         && y + s(ROW_HEIGHT) + s(PAD) <= max_bottom
     {
-        let text = match state.sections.files_state {
+        let text = if state.query.is_empty() { "Type to find apps, files and settings" } else { match state.sections.files_state {
             FilesState::Pending => "Searching…",
             FilesState::Ready => "No results found",
             _ => "No matches in apps, settings, windows or commands",
-        };
+        }};
         let rect = row_rect(y, s(ROW_HEIGHT));
         y = rect.bottom;
         Some((rect, text))
@@ -279,7 +279,12 @@ pub(crate) fn paint_results(
     }
     c.set_font_size(11);
     for (kind, r) in &layout.labels {
-        c.text(inset(*r), label_text(*kind), flags);
+        let label = match (state.query.is_empty(), kind) {
+            (true, Kind::App) => "FREQUENT APPS",
+            (true, Kind::File) => "RECENT FILES THIS SESSION",
+            _ => label_text(*kind),
+        };
+        c.text(inset(*r), label, flags);
     }
     let selected = state.selected_row();
     for (row, r) in &layout.rows {

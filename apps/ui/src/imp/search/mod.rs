@@ -112,6 +112,22 @@ thread_local! {
     static USAGE: std::cell::RefCell<Option<UsageHistory>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    // Don't persist a second copy of the file service's private history.
+    static RECENT: std::cell::RefCell<Vec<Hit>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn remember_document(hit: &Hit) {
+    if hit.kind == Kind::File {
+        RECENT.with(|r| {
+            let mut docs = r.borrow_mut();
+            docs.retain(|d| d.target != hit.target);
+            docs.insert(0, hit.clone());
+            docs.truncate(5);
+        });
+    }
+}
+
 fn usage_path() -> Option<PathBuf> {
     groveshell_common::paths::data_dir().ok().map(|d| d.join("search-usage.json"))
 }
@@ -144,6 +160,7 @@ fn record_use(target: &Target) {
 /// `groveshell-search`).
 pub(crate) fn clear_usage() {
     files::clear_history();
+    RECENT.with(|r| r.borrow_mut().clear());
     USAGE.with(|u| *u.borrow_mut() = Some(UsageHistory::default()));
     if let Some(path) = usage_path() {
         let _ = std::fs::remove_file(path);
@@ -255,6 +272,7 @@ pub(crate) fn apps_changed() {
             .collect::<Vec<_>>()
     });
     for (monitor, query) in active {
+        if query.is_empty() { refresh(&monitor); continue; }
         let q = Query::parse(&query);
         let hits = with_usage(|u| apps::app_hits(&q, u, now_secs()));
         let changed = super::state::STATE.with(|s| {
@@ -277,7 +295,7 @@ pub(crate) fn refresh(monitor: &str) {
     }) else {
         return;
     };
-    let others = if query.is_empty() { Vec::new() } else { compute(monitor, &query) };
+    let others = if query.is_empty() { with_usage(|u| apps::frequent(u, now_secs())) } else { compute(monitor, &query) };
     let files_state = match files::last_status() {
         Some(s) if s.has_status_row() => s,
         _ => sections::FilesState::Pending,
@@ -290,6 +308,9 @@ pub(crate) fn refresh(monitor: &str) {
         }
         let search = &mut ov.search;
         search.begin_query(others, files_state);
+        if query.is_empty() {
+            search.suggest(RECENT.with(|r| r.borrow().clone()));
+        }
         (!query.is_empty()).then_some((ov.hwnd, search.file_query_id))
     });
     if let Some((hwnd, id)) = ask {
@@ -465,7 +486,9 @@ pub(crate) fn activate_row(monitor: &str, row: sections::RowRef, open_folder: bo
             let picked = super::state::STATE.with(|s| {
                 let mut state = s.borrow_mut();
                 let ov = state.as_mut()?.overviews.get_mut(monitor)?;
-                let target = ov.search.hit(row)?.target.clone();
+                let hit = ov.search.hit(row)?;
+                if !open_folder { remember_document(hit); }
+                let target = hit.target.clone();
                 ov.search = sections::SearchState::default();
                 Some((target, ov.hwnd))
             });

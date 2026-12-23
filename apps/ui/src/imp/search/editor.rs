@@ -250,12 +250,13 @@ pub(crate) fn mouse_down(monitor: &str, x: i32, y: i32) -> bool {
         if x < query.left || x >= query.right || y < query.top || y >= query.bottom {
             return None;
         }
+        let initial = !ov.search.is_active();
         let pos = panel::position_at(query, &mut ov.search, dpi, x);
         ov.search.editor.place(pos, held(VK_SHIFT));
         ov.search.editor.dragging = true;
-        Some(ov.hwnd)
+        Some((ov.hwnd, initial))
     });
-    let Some(owner) = owner else {
+    let Some((owner, initial)) = owner else {
         return false;
     };
     // SAFETY: the live overview owns the field. Focus and capture can
@@ -264,7 +265,7 @@ pub(crate) fn mouse_down(monitor: &str, x: i32, y: i32) -> bool {
         let _ = SetFocus(owner);
         SetCapture(owner);
     }
-    overview::repaint_chrome(monitor);
+    if initial { super::refresh(monitor); } else { overview::repaint_chrome(monitor); }
     true
 }
 

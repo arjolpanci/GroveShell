@@ -109,7 +109,18 @@ pub(crate) struct SearchState {
 
 impl SearchState {
     pub(crate) fn is_active(&self) -> bool {
-        !self.query.is_empty()
+        !self.query.is_empty() || self.editor.focused
+    }
+
+    pub(super) fn suggest(&mut self, docs: Vec<Hit>) {
+        self.sections = Sections::default();
+        if !self.others.is_empty() {
+            self.sections.groups.push((Kind::App, self.others.clone()));
+        }
+        if !docs.is_empty() {
+            self.sections.files_total = docs.len();
+            self.sections.groups.push((Kind::File, docs));
+        }
     }
 
     /// Never leave an old file selectable while a new query is pending.
@@ -151,7 +162,7 @@ impl SearchState {
     }
 
     pub(crate) fn rows(&self) -> Vec<RowRef> {
-        if self.query.is_empty() {
+        if !self.is_active() {
             return Vec::new();
         }
         if self.show_all {
@@ -355,6 +366,15 @@ mod tests {
         state.move_selection(2);
         assert_eq!(state.hit(RowRef::AllFile(2)).unwrap().title, "f2");
         assert_eq!(state.hit(state.selected_row().unwrap()).unwrap().title, "f2");
+    }
+
+    #[test]
+    fn focused_empty_field_shows_suggestions_without_file_setup() {
+        let mut state = SearchState::default();
+        state.editor.focused = true;
+        state.suggest(vec![hit(Kind::File, "note.txt", 1.)]);
+        assert_eq!(state.rows(), vec![RowRef::Group(0, 0)]);
+        assert!(state.sections.best.is_none());
     }
 
     #[test]

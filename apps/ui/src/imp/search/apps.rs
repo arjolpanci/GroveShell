@@ -200,8 +200,17 @@ fn aliases_only_match_installed_products() {
     assert!(alias_matches("screenshots", "snipping tool"));
 }
 
+pub(super) fn frequent(usage: &UsageHistory, now: u64) -> Vec<Hit> {
+    let list = APPS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    ranked(&list, &Query::parse(""), usage, now, true)
+}
+
 pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit> {
-    if query.words.is_empty() || !query.extensions.is_empty() || !query.path_words.is_empty() {
+    ranked(list, query, usage, now, false)
+}
+
+fn ranked(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64, suggestions: bool) -> Vec<Hit> {
+    if (!suggestions && query.words.is_empty()) || !query.extensions.is_empty() || !query.path_words.is_empty() {
         return Vec::new();
     }
     let joined: String = query.words.iter().flat_map(|w| w.chars()).filter(|&c| !app_separator(c)).collect();
@@ -213,7 +222,7 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
                 .max(joined_match(name, &joined, &app.compact))
                 .or_else(|| alias_matches(&joined, name).then_some(MatchKind::WordStart))
                 .or_else(|| abbreviated(name, &joined).then_some(MatchKind::WordStart));
-            if quality.is_none() && !typo_match(name, query) {
+            if !suggestions && quality.is_none() && !typo_match(name, query) {
                 return None;
             }
             let (target, icon_key) = match &app.source {
@@ -221,11 +230,12 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
                 AppSource::AppsFolder(id) => (Target::AppsFolder(id.clone()), format!(r"shell:AppsFolder\{id}")),
             };
             let boost = usage_id(&target).map(|id| usage.boost(&id, now)).unwrap_or(0.0);
-            let score = match quality {
+            if suggestions && boost <= 0.0 { return None; }
+            let score = if suggestions { boost } else { match quality {
                 Some(quality) => app_score(name, query, quality, boost),
                 // Even a frequently used correction stays below literal matches.
                 None => score(Kind::App, MatchKind::Substring, boost.min(0.25), 4.0),
-            };
+            }};
             Some(Hit {
                 kind: Kind::App,
                 title: app.name.clone(),
@@ -237,6 +247,7 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
         })
         .collect();
     hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    if suggestions { hits.truncate(4); }
     hits
 }
 
@@ -539,6 +550,17 @@ mod tests {
         let hits = rank_apps(&list, &Query::parse("fire"), &UsageHistory::default(), 0);
         assert_eq!(hits.len(), 1);
         assert!(matches!(hits[0].target, Target::Launch(_)));
+    }
+
+    #[test]
+    fn suggestions_require_actual_usage() {
+        let list = [lnk("One"), lnk("Two")];
+        let mut usage = UsageHistory::default();
+        let hit = rank_apps(&list, &Query::parse("two"), &usage, 0).remove(0);
+        usage.record(&usage_id(&hit.target).unwrap(), 1);
+        let hits = ranked(&list, &Query::parse(""), &usage, 2, true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Two");
     }
 
     #[test]
