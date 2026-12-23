@@ -7,6 +7,7 @@
 //! with that process through `groveshell_search_core`.
 
 pub(crate) mod apps;
+mod answers;
 pub(crate) mod catalog;
 pub(crate) mod commands;
 pub(crate) mod editor;
@@ -35,6 +36,7 @@ pub(crate) enum Target {
     Window(isize),
     Command(SessionAction),
     File(PathBuf),
+    Copy(String),
 }
 
 /// One result row.
@@ -99,7 +101,7 @@ pub(crate) fn usage_id(target: &Target) -> Option<String> {
             groveshell_window_model::describe(*hwnd).and_then(|r| r.exe_name).map(|e| format!("window:{}", fold(&e)))
         }
         Target::Command(a) => Some(format!("command:{a:?}")),
-        Target::File(_) => None,
+        Target::File(_) | Target::Copy(_) => None,
     }
 }
 
@@ -201,6 +203,9 @@ pub(crate) fn activate(monitor: &str, overview_hwnd: HWND, target: &Target, open
             super::overview::focus_window_from_search(monitor, HWND(*hwnd as *mut c_void));
             return;
         }
+        Target::Copy(value) => {
+            if !copy_text(overview_hwnd, value) { return; }
+        }
         Target::Command(action) => {
             super::overview::close_overview(monitor, None);
             super::session_menu::confirm_and_execute(overview_hwnd, *action);
@@ -234,6 +239,7 @@ fn compute(monitor: &str, query: &str) -> Vec<Hit> {
     });
     let windows = with_usage(|u| window_hits(monitor, &q, u, now));
     hits.extend(windows);
+    hits.extend(answers::answer(query));
     hits
 }
 

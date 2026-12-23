@@ -183,6 +183,23 @@ fn deduplicate(apps: &mut Vec<AppItem>) {
     apps.retain(|app| seen.insert(app.folded.clone()));
 }
 
+fn alias_matches(alias: &str, name: &str) -> bool {
+    match alias {
+        "browser" => matches!(name, "google chrome" | "firefox" | "mozilla firefox" | "microsoft edge" | "brave" | "vivaldi" | "opera"),
+        "terminal" => matches!(name, "command prompt" | "powershell" | "windows powershell"),
+        "editor" => matches!(name, "notepad" | "notepad++" | "visual studio code" | "sublime text" | "zed"),
+        "screenshots" | "screenshot" => matches!(name, "snipping tool" | "snip & sketch"),
+        _ => false,
+    }
+}
+
+#[test]
+fn aliases_only_match_installed_products() {
+    assert!(alias_matches("browser", "firefox"));
+    assert!(!alias_matches("browser", "uninstall firefox"));
+    assert!(alias_matches("screenshots", "snipping tool"));
+}
+
 pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit> {
     if query.words.is_empty() || !query.extensions.is_empty() || !query.path_words.is_empty() {
         return Vec::new();
@@ -194,6 +211,7 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
             let name = app.folded.as_str();
             let quality = match_folded_title(&app.name, name, query)
                 .max(joined_match(name, &joined, &app.compact))
+                .or_else(|| alias_matches(&joined, name).then_some(MatchKind::WordStart))
                 .or_else(|| abbreviated(name, &joined).then_some(MatchKind::WordStart));
             if quality.is_none() && !typo_match(name, query) {
                 return None;
