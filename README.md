@@ -14,8 +14,11 @@ empty so you have somewhere to start.
 
 ![Activities with window previews, workspace thumbnails and the dock](media/activities-overview.png)
 
-Type to search apps, windows, settings and files. Try `explorer` to find
-**File Explorer**. Press **Enter** to open the top result.
+Type to search apps, windows, settings and files. Try `explorer` for
+**File Explorer**, `vs code` for **Visual Studio Code**, or `docker` and
+`desktop` for **Docker Desktop**. Search also recognizes a single typo
+in longer app words, such as `dokcer`. Press **Enter** to open the top
+result.
 
 ![Searching for explorer in Activities](media/search.png)
 

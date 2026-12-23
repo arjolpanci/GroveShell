@@ -24,6 +24,16 @@ use super::{match_folded_title, usage_id, Hit, Target};
 pub(crate) struct AppItem {
     pub(crate) name: String,
     pub(crate) source: AppSource,
+    folded: String,
+    compact: String,
+}
+
+impl AppItem {
+    fn new(name: String, source: AppSource) -> Self {
+        let folded = fold(&name);
+        let compact = folded.chars().filter(|&c| !app_separator(c)).collect();
+        Self { name, source, folded, compact }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,13 +77,11 @@ fn app_separator(c: char) -> bool {
 
 /// Match a joined query at a word boundary only. For example, "insightsh"
 /// can start at "Insights Hub", but "tsh" should not bridge those words.
-fn joined_match(name: &str, joined: &str, compact: &mut String) -> Option<MatchKind> {
+fn joined_match(name: &str, joined: &str, compact: &str) -> Option<MatchKind> {
     if joined.is_empty() || joined.len() > name.len() {
         return None;
     }
-    compact.clear();
-    compact.extend(name.chars().filter(|&c| !app_separator(c)));
-    if compact.as_str() == joined {
+    if compact == joined {
         return Some(MatchKind::Whole);
     }
     if compact.starts_with(joined) {
@@ -167,32 +175,27 @@ fn app_score(name: &str, query: &Query, quality: MatchKind, boost: f32) -> f32 {
     score(Kind::App, quality, boost, 0.0)
 }
 
-/// Ranks `list` against `query`. An app that has both a shortcut and a
-/// shell entry under the same name appears once, as the shortcut.
+/// Resolve duplicates once on the worker, keeping Start-menu shortcuts
+/// (and their launch arguments) ahead of same-named shell registrations.
+fn deduplicate(apps: &mut Vec<AppItem>) {
+    apps.sort_by_key(|app| matches!(app.source, AppSource::AppsFolder(_)));
+    let mut seen = HashSet::new();
+    apps.retain(|app| seen.insert(app.folded.clone()));
+}
+
 pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit> {
     if query.words.is_empty() || !query.extensions.is_empty() || !query.path_words.is_empty() {
         return Vec::new();
     }
-    let joined: String = query.words.iter()
-        .flat_map(|w| w.chars())
-        .filter(|&c| !app_separator(c))
-        .collect();
-    // Reuse the scratch space across the entire catalog on each keystroke.
-    let mut compact = String::new();
-    let mut seen = HashSet::new();
-    let shortcuts = list.iter().filter(|a| matches!(a.source, AppSource::Shortcut(_)));
-    let registered = list.iter().filter(|a| matches!(a.source, AppSource::AppsFolder(_)));
-    let mut hits: Vec<Hit> = shortcuts
-        .chain(registered)
+    let joined: String = query.words.iter().flat_map(|w| w.chars()).filter(|&c| !app_separator(c)).collect();
+    let mut hits: Vec<Hit> = list
+        .iter()
         .filter_map(|app| {
-            let name = fold(&app.name);
-            let quality = match_folded_title(&app.name, &name, query)
-                .max(joined_match(&name, &joined, &mut compact))
-                .or_else(|| abbreviated(&name, &joined).then_some(MatchKind::WordStart));
-            if quality.is_none() && !typo_match(&name, query) {
-                return None;
-            }
-            if seen.contains(&name) {
+            let name = app.folded.as_str();
+            let quality = match_folded_title(&app.name, name, query)
+                .max(joined_match(name, &joined, &app.compact))
+                .or_else(|| abbreviated(name, &joined).then_some(MatchKind::WordStart));
+            if quality.is_none() && !typo_match(name, query) {
                 return None;
             }
             let (target, icon_key) = match &app.source {
@@ -201,11 +204,10 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
             };
             let boost = usage_id(&target).map(|id| usage.boost(&id, now)).unwrap_or(0.0);
             let score = match quality {
-                Some(quality) => app_score(&name, query, quality, boost),
+                Some(quality) => app_score(name, query, quality, boost),
                 // Even a frequently used correction stays below literal matches.
                 None => score(Kind::App, MatchKind::Substring, boost.min(0.25), 4.0),
             };
-            seen.insert(name);
             Some(Hit {
                 kind: Kind::App,
                 title: app.name.clone(),
@@ -229,7 +231,7 @@ pub(crate) fn collect_shortcuts(dir: &Path, out: &mut Vec<AppItem>) {
             collect_shortcuts(&path, out);
         } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                out.push(AppItem { name: stem.to_string(), source: AppSource::Shortcut(path.clone()) });
+                out.push(AppItem::new(stem.to_string(), AppSource::Shortcut(path)));
             }
         }
     }
@@ -238,7 +240,7 @@ pub(crate) fn collect_shortcuts(dir: &Path, out: &mut Vec<AppItem>) {
 fn start_menu_dirs() -> Vec<PathBuf> {
     ["APPDATA", "ProgramData"]
         .iter()
-        .filter_map(|var| std::env::var_os(var))
+        .filter_map(std::env::var_os)
         .map(|base| PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs"))
         .collect()
 }
@@ -249,6 +251,7 @@ fn enumerate() -> Vec<AppItem> {
         collect_shortcuts(&dir, &mut apps);
     }
     apps.extend(registered_apps());
+    deduplicate(&mut apps);
     apps
 }
 
@@ -258,7 +261,7 @@ fn registered_app(name: String, id: String) -> Option<AppItem> {
     if name.trim().is_empty() || id.trim().is_empty() {
         return None;
     }
-    Some(AppItem { name, source: AppSource::AppsFolder(id) })
+    Some(AppItem::new(name, AppSource::AppsFolder(id)))
 }
 
 fn registered_apps() -> Vec<AppItem> {
@@ -309,8 +312,8 @@ fn watch_loop(receiver: isize) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
     use windows::Win32::Storage::FileSystem::{
-        FindFirstChangeNotificationW, FindNextChangeNotification,
-        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_FILE_NAME,
     };
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::System::Threading::WaitForMultipleObjects;
@@ -377,11 +380,11 @@ mod tests {
     use std::path::PathBuf;
 
     fn lnk(name: &str) -> AppItem {
-        AppItem { name: name.into(), source: AppSource::Shortcut(PathBuf::from(format!(r"C:\Start\{name}.lnk"))) }
+        AppItem::new(name.into(), AppSource::Shortcut(PathBuf::from(format!(r"C:\Start\{name}.lnk"))))
     }
 
     fn pkg(name: &str) -> AppItem {
-        AppItem { name: name.into(), source: AppSource::AppsFolder(format!("{name}_x!App")) }
+        AppItem::new(name.into(), AppSource::AppsFolder(format!("{name}_x!App")))
     }
 
     fn best_with_folder(list: &[AppItem], text: &str) -> Hit {
@@ -427,7 +430,8 @@ mod tests {
 
     #[test]
     fn complete_product_words_win_best_match_over_files_and_longer_titles() {
-        let list = [lnk("DesktopTools"), lnk("Azure Virtual Desktop"), lnk("Docker Desktop"), pkg("Docker Toolbox Pro")];
+        let list =
+            [lnk("DesktopTools"), lnk("Azure Virtual Desktop"), lnk("Docker Desktop"), pkg("Docker Toolbox Pro")];
         for text in ["docker", "desktop"] {
             assert_eq!(best_with_folder(&list, text).title, "Docker Desktop");
         }
@@ -512,7 +516,9 @@ mod tests {
 
     #[test]
     fn shortcut_beats_duplicate_appsfolder_item() {
-        let hits = rank_apps(&[pkg("Firefox"), lnk("Firefox")], &Query::parse("fire"), &UsageHistory::default(), 0);
+        let mut list = vec![pkg("Firefox"), lnk("FireFox")];
+        deduplicate(&mut list);
+        let hits = rank_apps(&list, &Query::parse("fire"), &UsageHistory::default(), 0);
         assert_eq!(hits.len(), 1);
         assert!(matches!(hits[0].target, Target::Launch(_)));
     }
@@ -527,7 +533,8 @@ mod tests {
 
     #[test]
     fn initials_find_an_app() {
-        let hits = rank_apps(&[lnk("Visual Studio Code"), lnk("Notepad")], &Query::parse("vsc"), &UsageHistory::default(), 0);
+        let hits =
+            rank_apps(&[lnk("Visual Studio Code"), lnk("Notepad")], &Query::parse("vsc"), &UsageHistory::default(), 0);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Visual Studio Code");
     }
