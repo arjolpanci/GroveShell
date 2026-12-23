@@ -84,9 +84,28 @@ fn joined_match(name: &str, joined: &str, compact: &mut String) -> Option<MatchK
     None
 }
 
+/// A complete product word ("desktop" in "Docker Desktop") should beat
+/// a same-named folder, while the exact app name still wins. Prefer the
+/// most focused name among ties, leaving room for usage to change the order.
+fn app_score(name: &str, query: &Query, quality: MatchKind, boost: f32) -> f32 {
+    if matches!(quality, MatchKind::Prefix | MatchKind::WordStart) {
+        if let [word] = query.words.as_slice() {
+            if word.chars().count() >= 3 && name.split(app_separator).any(|part| part == word) {
+                let extra = name.split(app_separator).filter(|s| !s.is_empty()).count().saturating_sub(2);
+                // Kind offsets in search-core are +0.6 for apps, +0.2 for folders.
+                return score(Kind::App, MatchKind::Whole, boost, 0.0) - 0.22 - 0.04 * extra.min(4) as f32;
+            }
+        }
+    }
+    score(Kind::App, quality, boost, 0.0)
+}
+
 /// Ranks `list` against `query`. An app that has both a shortcut and a
 /// shell entry under the same name appears once, as the shortcut.
 pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64) -> Vec<Hit> {
+    if query.words.is_empty() || !query.extensions.is_empty() || !query.path_words.is_empty() {
+        return Vec::new();
+    }
     let joined: String = query.words.iter()
         .flat_map(|w| w.chars())
         .filter(|&c| !app_separator(c))
@@ -102,7 +121,7 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
             let name = fold(&app.name);
             let quality = match_folded_title(&app.name, &name, query)
                 .max(joined_match(&name, &joined, &mut compact))?;
-            if !seen.insert(name) {
+            if seen.contains(&name) {
                 return None;
             }
             let (target, icon_key) = match &app.source {
@@ -110,11 +129,13 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
                 AppSource::AppsFolder(id) => (Target::AppsFolder(id.clone()), format!(r"shell:AppsFolder\{id}")),
             };
             let boost = usage_id(&target).map(|id| usage.boost(&id, now)).unwrap_or(0.0);
+            let score = app_score(&name, query, quality, boost);
+            seen.insert(name);
             Some(Hit {
                 kind: Kind::App,
                 title: app.name.clone(),
                 subtitle: "App".to_string(),
-                score: score(Kind::App, quality, boost, 0.0),
+                score,
                 target,
                 icon_key: Some(icon_key),
             })
@@ -282,6 +303,35 @@ mod tests {
         AppItem { name: name.into(), source: AppSource::AppsFolder(format!("{name}_x!App")) }
     }
 
+    fn best_with_folder(list: &[AppItem], text: &str) -> Hit {
+        use crate::imp::search::{catalog, sections};
+        let q = Query::parse(text);
+        let usage = UsageHistory::default();
+        let mut hits = rank_apps(list, &q, &usage, 0);
+        hits.extend(catalog::setting_hits(&q, &usage, 0));
+        let folder = Hit {
+            kind: Kind::Folder,
+            title: text.into(),
+            subtitle: String::new(),
+            target: Target::File(text.into()),
+            score: score(Kind::Folder, MatchKind::Whole, 0.0, 0.0),
+            icon_key: None,
+        };
+        sections::build_sections(hits, vec![folder], 1, sections::FilesState::Ready).best.unwrap()
+    }
+
+    #[test]
+    fn complete_product_words_win_best_match_over_files_and_longer_titles() {
+        let list = [lnk("DesktopTools"), lnk("Azure Virtual Desktop"), lnk("Docker Desktop"), pkg("Docker Toolbox Pro")];
+        for text in ["docker", "desktop"] {
+            assert_eq!(best_with_folder(&list, text).title, "Docker Desktop");
+        }
+        assert_eq!(best_with_folder(&[lnk("Docker Desktop"), pkg("Docker")], "docker").title, "Docker");
+        for text in ["docker ext:txt", r"docker C:\work"] {
+            assert!(rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0).is_empty());
+        }
+    }
+
     #[test]
     fn desktop_registration_without_a_shortcut_is_searchable_and_launchable() {
         let id = "Docker.DockerForWindows.Settings";
@@ -310,7 +360,8 @@ mod tests {
             for text in ["docker", "desktop"] {
                 let hits = rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
                 eprintln!("{text}: {:?}", hits.iter().take(5).map(|h| &h.title).collect::<Vec<_>>());
-                let app = hits.iter().find(|h| h.title == "Docker Desktop").expect("missing Docker Desktop");
+                let app = best_with_folder(&list, text);
+                assert_eq!(app.title, "Docker Desktop");
                 let path = windows::core::HSTRING::from(app.icon_key.as_ref().unwrap());
                 let _: IShellItem = SHCreateItemFromParsingName(&path, None).unwrap();
             }
