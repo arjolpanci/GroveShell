@@ -297,7 +297,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 /// Activities overview itself uses. Returns whether a drag started (and
 /// therefore whether the triggering button-down should be swallowed).
 fn start_drag(pt: POINT, is_resize: bool) -> bool {
-    if DRAG.with(|d| d.get().is_some()) {
+    if super::fullscreen::point_covered(pt) || DRAG.with(|d| d.get().is_some()) {
         return false;
     }
     // SAFETY: `pt` came from the mouse hook's own hook struct; a plain
@@ -557,13 +557,19 @@ fn corner_action_is_activities(config: &groveshell_config::Config, index: usize)
     }
 }
 
+fn corner_allowed(config: &groveshell_config::Config, index: usize, fullscreen: bool) -> bool {
+    corner_action_is_activities(config, index)
+        && (!fullscreen || config.hot_corners.get(CORNER_KEYS[index]).is_some_and(|c| !c.disable_in_fullscreen))
+}
+
 pub(crate) fn check_hot_corners() {
+    let monitors = super::monitors::monitors_sorted_by_x();
+    super::fullscreen::update(&monitors, false);
     let mut pt = POINT::default();
     // SAFETY: plain query, no preconditions.
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return;
     }
-    let monitors = super::monitors::monitors_sorted_by_x();
     let hit = monitors.iter().find_map(|m| corner_hit(pt, &m.rect).map(|i| (m, i)));
 
     for i in 0..CORNER_KEYS.len() {
@@ -574,7 +580,7 @@ pub(crate) fn check_hot_corners() {
                 let should_open = STATE.with(|s| {
                     s.borrow()
                         .as_ref()
-                        .map(|st| corner_action_is_activities(&st.config, i))
+                        .map(|st| corner_allowed(&st.config, i, super::fullscreen::covered(m.rect)))
                         .unwrap_or(false)
                 });
                 if should_open {
@@ -666,6 +672,19 @@ mod tests {
             },
         );
         assert!(!corner_action_is_activities(&config, 0));
+    }
+
+    #[test]
+    fn fullscreen_suppresses_default_corners_and_respects_the_override() {
+        let mut config = groveshell_config::Config::default();
+        assert!(!corner_allowed(&config, 0, true));
+        assert!(corner_allowed(&config, 0, false));
+        for disable in [true, false] {
+            config.hot_corners.insert("top_left".into(), groveshell_config::HotCornerConfig {
+                action: "activities".into(), delay_ms: 0, disable_in_fullscreen: disable,
+            });
+            assert_eq!(corner_allowed(&config, 0, true), !disable);
+        }
     }
 
     #[test]

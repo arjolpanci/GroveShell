@@ -28,7 +28,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, IsIconic, KillTimer,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, HWND_TOPMOST,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
     MF_STRING, SWP_NOACTIVATE, SW_SHOWNA, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_TOPALIGN, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -865,17 +865,16 @@ impl DockWindow {
             return;
         }
         self.last_offset = offset;
-        // SAFETY: `self.hwnd` is the live dock window; `SetWindowPos` with
-        // `HWND_TOPMOST` keeps it above ordinary windows without activating.
+        // SAFETY: move our live dock without changing focus or fullscreen stacking.
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                None,
                 self.base_left,
                 self.base_top + offset,
                 self.geo.window_w,
                 self.geo.window_h,
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
             );
         }
     }
@@ -1309,11 +1308,24 @@ impl DockWindow {
         self.repaint();
     }
 
+    pub(super) fn bounds(&self) -> RECT {
+        self.work
+    }
+
     /// One animation frame: advance the autohide slide, ease the wave
     /// toward its target (magnified while hovered, flat otherwise), refresh
     /// the app model periodically, and repaint/reposition only when
     /// something actually changed.
     pub(crate) fn tick(&mut self) {
+        if super::fullscreen::covered(self.work) {
+            // Neither the bottom edge nor an expired hover may bring the
+            // dock back over a game. Leave the AppBar reservation alone.
+            self.cursor_x = None;
+            self.wave_x = None;
+            self.hover_icon = None;
+            self.hover_opened = false;
+            return;
+        }
         self.ticks = self.ticks.wrapping_add(1);
         self.ensure_surface();
         let tick_count = self.ticks;

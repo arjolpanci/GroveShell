@@ -912,6 +912,14 @@ fn frame_geometry(p: &Popover) -> (RECT, Option<f32>, bool) {
     (rect, (!gone).then_some(k + (1.0 - k) * t), moving)
 }
 
+pub(super) fn dismiss_on(screen: RECT) {
+    let local = POPOVER.with(|slot| slot.borrow().as_ref().is_some_and(|p| {
+        p.shown && p.anchor == Some(PopoverAnchor::DesktopDock) &&
+            super::fullscreen::contains(screen, POINT { x: p.icon.left, y: p.icon.top })
+    }));
+    if local { close(); }
+}
+
 pub(crate) fn is_open_for(anchor: &PopoverAnchor) -> bool {
     POPOVER.with(|p| p.borrow().as_ref().is_some_and(|p| p.shown && p.anchor.as_ref() == Some(anchor)))
 }

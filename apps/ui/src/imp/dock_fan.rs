@@ -657,6 +657,15 @@ pub(crate) fn close() {
     }
 }
 
+pub(super) fn dismiss_on(screen: RECT) {
+    let local = FAN.with(|slot| slot.borrow().as_ref().is_some_and(|fan| {
+        super::fullscreen::contains(screen, windows::Win32::Foundation::POINT {
+            x: (fan.rect.left + fan.rect.right) / 2, y: (fan.rect.top + fan.rect.bottom) / 2,
+        })
+    }));
+    if local { close(); }
+}
+
 /// The dock it belongs to has gone. Safe to call while holding `STATE`.
 pub(crate) fn on_anchor_gone() {
     let hwnd = WINDOW.with(|w| w.get());

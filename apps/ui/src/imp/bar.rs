@@ -318,6 +318,7 @@ pub(crate) unsafe fn register_appbar(bar_hwnd: HWND, x: i32, y: i32, width: i32,
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         hWnd: bar_hwnd,
+        uCallbackMessage: super::desktop_dock::APPBAR_CALLBACK_MSG,
         ..Default::default()
     };
     SHAppBarMessage(ABM_NEW, &mut abd);
@@ -803,17 +804,17 @@ pub(crate) fn refresh_bar_indicator() {
     }
 }
 
-/// Puts every bar back above the overview within the topmost band.
+/// Puts the local bar back above the overview within the topmost band.
 /// Needed once at open (the overview is shown and activated *after*
 /// the bars) and again every time the overview is clicked — mouse
 /// activation re-raises the overview above its topmost siblings, which
 /// is exactly how the bar "stopped rendering" the moment a drag
 /// started.
-pub(crate) fn raise_bars_topmost() {
+pub(crate) fn raise_bars_topmost(monitor: &str) {
     let bar_hwnds: Vec<HWND> = STATE.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|st| st.bars.iter().map(|b| b.hwnd).collect())
+            .map(|st| st.bars.iter().filter(|b| b.monitor == monitor).map(|b| b.hwnd).collect())
             .unwrap_or_default()
     });
     // SAFETY: every bar hwnd is a valid, process-lifetime window.

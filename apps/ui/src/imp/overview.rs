@@ -1238,7 +1238,7 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
         let _ = ShowWindow(overview_hwnd, SW_SHOW);
         let _ = SetForegroundWindow(overview_hwnd);
         let _ = SetFocus(overview_hwnd);
-        raise_bars_topmost();
+        raise_bars_topmost(monitor);
         SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None);
     }
 }
@@ -1812,7 +1812,7 @@ pub(crate) fn on_overview_click(monitor: &str, x: i32, y: i32) {
 pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
     // The click that starts this drag just re-activated (and re-raised)
     // the overview — put the bars back on top of it.
-    raise_bars_topmost();
+    raise_bars_topmost(monitor);
     if super::search::editor::mouse_down(monitor, x, y) {
         return;
     }

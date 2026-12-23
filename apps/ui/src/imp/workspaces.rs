@@ -393,6 +393,7 @@ unsafe extern "system" fn win_event_proc(
         super::notifications::position_banner(hwnd, false);
     }
     if event == 0x0003 {
+        super::fullscreen::schedule();
         on_foreground_changed(hwnd);
         if super::placement::waiting_for_focus(hwnd) {
             schedule_window_sync(true);

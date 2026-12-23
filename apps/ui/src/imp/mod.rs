@@ -36,6 +36,7 @@ mod monitor_workspaces;
 mod movesize;
 mod overview;
 mod gestures;
+mod fullscreen;
 mod genie;
 mod overview_layout;
 mod overview_gpu;
@@ -676,6 +677,7 @@ pub fn main() -> Result<()> {
         // it already has a message loop and outlives every flyout).
         // Re-run whenever hotplug promotes a new primary bar, since a
         // destroyed window silently drops everything it owned.
+        fullscreen::update(&monitors, true);
         install_primary_bar_extras(primary_bar_hwnd);
 
         install_win_event_hooks();
@@ -1839,6 +1841,16 @@ unsafe extern "system" fn wndproc(
                     PostQuitMessage(0);
                 }
             }
+            LRESULT(0)
+        }
+        fullscreen::RECHECK if matches!(role, Role::Bar { is_primary: true, .. }) => {
+            fullscreen::update(&monitors::monitors_sorted_by_x(), true);
+            LRESULT(0)
+        }
+        // AppBar notifications are global. Re-evaluate the actual display
+        // after the shell callback instead of lowering every monitor.
+        desktop_dock::APPBAR_CALLBACK_MSG if wparam.0 as u32 == windows::Win32::UI::Shell::ABN_FULLSCREENAPP => {
+            fullscreen::schedule();
             LRESULT(0)
         }
         // Windows AppBar notification for a reserving "always" dock (e.g.
