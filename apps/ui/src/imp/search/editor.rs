@@ -146,7 +146,7 @@ fn edit(monitor: &str, action: impl FnOnce(&mut Editor, &mut String)) {
         let before = (editor.anchor, editor.caret, editor.focused);
         action(editor, query);
         if *query == old {
-            return (before != (editor.anchor, editor.caret, editor.focused)).then_some(false);
+            return (before != (editor.anchor, editor.caret, editor.focused)).then_some(!before.2 && editor.focused);
         }
         *show_all = false;
         *scroll = 0;

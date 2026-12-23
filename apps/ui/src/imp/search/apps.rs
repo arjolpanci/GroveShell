@@ -55,6 +55,7 @@ pub(crate) const WM_SEARCH_APPS: u32 = WM_APP + 0x2B;
 pub(crate) fn start(receiver: HWND) {
     let receiver = receiver.0 as isize;
     STARTED.call_once(|| {
+        super::history::start(receiver);
         let spawned = std::thread::Builder::new().name("search-apps".into()).spawn(move || watch_loop(receiver));
         if let Err(e) = spawned {
             tracing::warn!(error = ?e, "could not start the app list thread");
@@ -218,10 +219,12 @@ fn ranked(list: &[AppItem], query: &Query, usage: &UsageHistory, now: u64, sugge
         .iter()
         .filter_map(|app| {
             let name = app.folded.as_str();
-            let quality = match_folded_title(&app.name, name, query)
+            let quality = if suggestions { None } else {
+                match_folded_title(&app.name, name, query)
                 .max(joined_match(name, &joined, &app.compact))
                 .or_else(|| alias_matches(&joined, name).then_some(MatchKind::WordStart))
-                .or_else(|| abbreviated(name, &joined).then_some(MatchKind::WordStart));
+                .or_else(|| abbreviated(name, &joined).then_some(MatchKind::WordStart))
+            };
             if !suggestions && quality.is_none() && !typo_match(name, query) {
                 return None;
             }

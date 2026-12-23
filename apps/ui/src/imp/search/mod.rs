@@ -8,6 +8,7 @@
 
 pub(crate) mod apps;
 mod answers;
+mod history;
 pub(crate) mod catalog;
 pub(crate) mod commands;
 pub(crate) mod editor;
@@ -106,13 +107,6 @@ pub(crate) fn usage_id(target: &Target) -> Option<String> {
 }
 
 thread_local! {
-    /// What has been opened from search (apps, settings, windows,
-    /// commands), loaded on first use. Files are remembered by
-    /// `groveshell-search` instead.
-    static USAGE: std::cell::RefCell<Option<UsageHistory>> = const { std::cell::RefCell::new(None) };
-}
-
-thread_local! {
     // Don't persist a second copy of the file service's private history.
     static RECENT: std::cell::RefCell<Vec<Hit>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -132,39 +126,19 @@ fn usage_path() -> Option<PathBuf> {
     groveshell_common::paths::data_dir().ok().map(|d| d.join("search-usage.json"))
 }
 
-/// Runs `f` with the usage history, loading it on first use.
-pub(crate) fn with_usage<R>(f: impl FnOnce(&UsageHistory) -> R) -> R {
-    USAGE.with(|u| {
-        let mut u = u.borrow_mut();
-        let history = u.get_or_insert_with(|| usage_path().map(|p| UsageHistory::load(&p)).unwrap_or_default());
-        f(history)
-    })
+fn with_usage<R>(f: impl FnOnce(&UsageHistory) -> R) -> R {
+    f(&history::snapshot())
 }
 
-/// Remembers that `target` was opened, and saves.
 fn record_use(target: &Target) {
-    let Some(id) = usage_id(target) else { return };
-    USAGE.with(|u| {
-        let mut u = u.borrow_mut();
-        let history = u.get_or_insert_with(|| usage_path().map(|p| UsageHistory::load(&p)).unwrap_or_default());
-        history.record(&id, now_secs());
-        if let Some(path) = usage_path() {
-            if let Err(e) = history.save(&path) {
-                tracing::warn!(error = ?e, "could not save search usage");
-            }
-        }
-    });
+    if let Some(id) = usage_id(target) { history::record(id); }
 }
 
-/// Forgets everything opened from search (the files side is cleared by
-/// `groveshell-search`).
 pub(crate) fn clear_usage() {
     files::clear_history();
     RECENT.with(|r| r.borrow_mut().clear());
-    USAGE.with(|u| *u.borrow_mut() = Some(UsageHistory::default()));
-    if let Some(path) = usage_path() {
-        let _ = std::fs::remove_file(path);
-    }
+    history::clear();
+    apps_changed();
 }
 
 /// Open windows on `monitor` whose title or executable matches.
@@ -290,11 +264,12 @@ pub(crate) fn apps_changed() {
 /// Rebuilds the panel for the overview's current query and repaints.
 /// Called after every edit to the query.
 pub(crate) fn refresh(monitor: &str) {
-    let Some(query) = super::state::STATE.with(|s| {
-        s.borrow().as_ref().and_then(|st| st.overviews.get(monitor)).map(|ov| ov.search.query.clone())
+    let Some((query, active)) = super::state::STATE.with(|s| {
+        s.borrow().as_ref().and_then(|st| st.overviews.get(monitor)).map(|ov| (ov.search.query.clone(), ov.search.is_active()))
     }) else {
         return;
     };
+    if !active { super::overview::repaint_chrome(monitor); return; }
     let others = if query.is_empty() { with_usage(|u| apps::frequent(u, now_secs())) } else { compute(monitor, &query) };
     let files_state = match files::last_status() {
         Some(s) if s.has_status_row() => s,
@@ -412,7 +387,7 @@ pub(crate) fn on_key(monitor: &str, key: Key) -> bool {
                 Then::Repaint
             }
             Key::Escape => {
-                *search = sections::SearchState { file_query_id: search.file_query_id, ..Default::default() };
+                *search = sections::SearchState { file_query_id: files::next_query_id(), ..Default::default() };
                 Then::Refresh
             }
         })
@@ -507,7 +482,7 @@ pub(crate) fn activate_row(monitor: &str, row: sections::RowRef, open_folder: bo
                 let hit = ov.search.hit(row)?;
                 if !open_folder { remember_document(hit); }
                 let target = hit.target.clone();
-                ov.search = sections::SearchState::default();
+                if !matches!(target, Target::Copy(_)) { ov.search = sections::SearchState::default(); }
                 Some((target, ov.hwnd))
             });
             if let Some((target, overview_hwnd)) = picked {
