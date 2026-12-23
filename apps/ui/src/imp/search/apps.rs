@@ -10,9 +10,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-use std::time::Duration;
 
 use groveshell_search_core::query::{fold, MatchKind, Query};
 use groveshell_search_core::rank::{score, Kind, UsageHistory};
@@ -88,6 +89,68 @@ fn joined_match(name: &str, joined: &str, compact: &mut String) -> Option<MatchK
     None
 }
 
+/// Initials followed by a word prefix, e.g. "vs code" or "vscode".
+/// Consume consecutive words only, so unrelated letters cannot match.
+fn abbreviated(name: &str, joined: &str) -> bool {
+    let mut rest = joined;
+    for word in name.split(app_separator) {
+        if rest.len() < joined.len() && !rest.is_empty() && word.starts_with(rest) {
+            return true;
+        }
+        let Some(initial) = word.chars().next() else { continue };
+        let Some(next) = rest.strip_prefix(initial) else { return false };
+        rest = next;
+    }
+    false
+}
+
+/// One missing, extra, replaced or transposed character. Compare the
+/// tails at the first mismatch instead of allocating an edit matrix.
+fn one_typo(word: &str, typed: &str) -> bool {
+    let mut a = word.chars();
+    let mut b = typed.chars();
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => continue,
+            (Some(x), Some(y)) => {
+                let (left, right) = (a.as_str(), b.as_str());
+                return left == right
+                    || left.strip_prefix(y) == Some(right)
+                    || right.strip_prefix(x) == Some(left)
+                    || (a.next() == Some(y) && b.next() == Some(x) && a.as_str() == b.as_str());
+            }
+            (Some(_), None) => return a.as_str().is_empty(),
+            (None, Some(_)) => return b.as_str().is_empty(),
+            (None, None) => return false,
+        }
+    }
+}
+
+/// Allow one typo across the query. Short names, numbers and punctuation
+/// are intentional too often to autocorrect (C++, .NET, version numbers).
+fn typo_match(name: &str, query: &Query) -> bool {
+    let mut corrected = false;
+    for typed in &query.words {
+        if name.split(app_separator).any(|word| word.starts_with(typed)) {
+            continue;
+        }
+        if corrected || typed.chars().count() < 5 || !typed.chars().all(char::is_alphabetic) {
+            return false;
+        }
+        if !name.split(app_separator).any(|word| {
+            // Anchor the first character: "dmodel" must not bridge "3D Model".
+            word.chars().next() == typed.chars().next()
+                && word.chars().count() >= 5
+                && word.chars().all(char::is_alphabetic)
+                && one_typo(word, typed)
+        }) {
+            return false;
+        }
+        corrected = true;
+    }
+    corrected
+}
+
 /// A complete product word ("desktop" in "Docker Desktop") should beat
 /// a same-named folder, while the exact app name still wins. Prefer the
 /// most focused name among ties, leaving room for usage to change the order.
@@ -124,7 +187,11 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
         .filter_map(|app| {
             let name = fold(&app.name);
             let quality = match_folded_title(&app.name, &name, query)
-                .max(joined_match(&name, &joined, &mut compact))?;
+                .max(joined_match(&name, &joined, &mut compact))
+                .or_else(|| abbreviated(&name, &joined).then_some(MatchKind::WordStart));
+            if quality.is_none() && !typo_match(&name, query) {
+                return None;
+            }
             if seen.contains(&name) {
                 return None;
             }
@@ -133,7 +200,11 @@ pub(crate) fn rank_apps(list: &[AppItem], query: &Query, usage: &UsageHistory, n
                 AppSource::AppsFolder(id) => (Target::AppsFolder(id.clone()), format!(r"shell:AppsFolder\{id}")),
             };
             let boost = usage_id(&target).map(|id| usage.boost(&id, now)).unwrap_or(0.0);
-            let score = app_score(&name, query, quality, boost);
+            let score = match quality {
+                Some(quality) => app_score(&name, query, quality, boost),
+                // Even a frequently used correction stays below literal matches.
+                None => score(Kind::App, MatchKind::Substring, boost.min(0.25), 4.0),
+            };
             seen.insert(name);
             Some(Hit {
                 kind: Kind::App,
@@ -331,6 +402,30 @@ mod tests {
     }
 
     #[test]
+    fn product_initials_can_be_followed_by_a_word_prefix() {
+        let list = [lnk("Visual Studio Code"), lnk("Visual Studio Community"), pkg("Visual Studio")];
+        for text in ["vs code", "vscode", "vs cod"] {
+            let hits = rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].title, "Visual Studio Code");
+        }
+    }
+
+    #[test]
+    fn a_single_typo_can_find_an_app_without_overriding_literal_matches() {
+        let list = [lnk("Docker Desktop"), pkg("Ducker")];
+        let search = |text| rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0);
+        for text in ["dokcer", "doker", "dockker", "dockar", "docker desktpo", "doker desk"] {
+            assert_eq!(search(text)[0].title, "Docker Desktop", "{text}");
+        }
+        assert_eq!(search("ducker")[0].title, "Ducker");
+        for text in ["dokr", "doker desktpo", "docker missing", "dock3r", "dock+r"] {
+            assert!(search(text).is_empty(), "{text}");
+        }
+        assert!(one_typo("éditeur", "édituer"));
+    }
+
+    #[test]
     fn complete_product_words_win_best_match_over_files_and_longer_titles() {
         let list = [lnk("DesktopTools"), lnk("Azure Virtual Desktop"), lnk("Docker Desktop"), pkg("Docker Toolbox Pro")];
         for text in ["docker", "desktop"] {
@@ -375,6 +470,13 @@ mod tests {
                 let path = windows::core::HSTRING::from(app.icon_key.as_ref().unwrap());
                 let _: IShellItem = SHCreateItemFromParsingName(&path, None).unwrap();
             }
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                for text in ["d", "do", "doc", "dock", "docke", "docker", "desktop", "dokcer", "vs code", "zzz"] {
+                    std::hint::black_box(rank_apps(&list, &Query::parse(text), &UsageHistory::default(), 0));
+                }
+            }
+            eprintln!("Mean app query time: {:?}", start.elapsed() / 100);
             CoUninitialize();
         }
     }
