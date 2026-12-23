@@ -88,6 +88,8 @@ pub(crate) struct SearchState {
     pub(crate) editor: super::editor::Editor,
     /// Index into [`SearchState::rows`].
     pub(crate) selected: usize,
+    /// File setup is an action, never an implicit best match.
+    pub(crate) status_selected: bool,
     /// The full file list instead of the grouped view.
     pub(crate) show_all: bool,
     /// Partial wheel deltas from precision scrolling.
@@ -113,6 +115,7 @@ impl SearchState {
     /// Never leave an old file selectable while a new query is pending.
     pub(crate) fn begin_query(&mut self, others: Vec<Hit>, files_state: FilesState) {
         self.wheel_remainder = 0;
+        self.status_selected = false;
         self.others = others;
         self.selected = 0;
         self.scroll = 0;
@@ -184,7 +187,11 @@ impl SearchState {
     }
 
     pub(crate) fn selected_row(&self) -> Option<RowRef> {
-        self.rows().get(self.selected).copied()
+        let row = *self.rows().get(self.selected)?;
+        if row == RowRef::FilesStatus && !self.status_selected {
+            return None;
+        }
+        Some(row)
     }
 
     pub(crate) fn wheel(&mut self, delta: i32) -> bool {
@@ -192,15 +199,20 @@ impl SearchState {
         self.wheel_remainder += delta;
         let rows = self.wheel_remainder / 40;
         self.wheel_remainder %= 40;
-        let before = self.selected;
+        let before = self.selected_row();
         self.move_selection(-rows);
-        self.selected != before
+        self.selected_row() != before
     }
 
     /// Moves the selection by `delta` rows, stopping at either end.
     pub(crate) fn move_selection(&mut self, delta: i32) {
-        let last = self.rows().len().saturating_sub(1) as i64;
+        let rows = self.rows();
+        let last = rows.len().saturating_sub(1) as i64;
         self.selected = (self.selected as i64 + delta as i64).clamp(0, last) as usize;
+        if delta != 0 {
+            self.status_selected = rows.get(self.selected) == Some(&RowRef::FilesStatus)
+                && (self.selected != 0 || delta > 0);
+        }
     }
 }
 
@@ -281,6 +293,20 @@ mod tests {
         assert_eq!(s.best.as_ref().unwrap().title, "d");
         assert_eq!(s.groups.len(), 1);
         assert_eq!(s.groups[0].0, Kind::File);
+    }
+
+    #[test]
+    fn an_unmatched_query_never_opens_settings_by_default() {
+        let mut state = SearchState { query: "unmatched".into(), ..Default::default() };
+        for status in [FilesState::Off, FilesState::NeedsInstalledCopy, FilesState::NeedsUpdate] {
+            state.begin_query(Vec::new(), status);
+            state.move_selection(0);
+            assert_eq!(state.selected_row(), None);
+            state.move_selection(1);
+            assert_eq!(state.selected_row(), Some(RowRef::FilesStatus));
+            state.move_selection(-1);
+            assert_eq!(state.selected_row(), None);
+        }
     }
 
     #[test]

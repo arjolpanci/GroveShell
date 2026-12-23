@@ -41,7 +41,7 @@ use groveshell_motion::{Adjustment, Easing};
 use super::monitors::monitors_sorted_by_x;
 use super::quick_settings::hide_quick_settings;
 use super::state::{reference_dpi, scaled, STATE, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS};
-use super::util::{bar_font, draw_text_in, ease_out, force_foreground, progress_dur, raise_and_activate};
+use super::util::{draw_text_in, ease_out, force_foreground, progress_dur, raise_and_activate};
 use super::workspaces::commit_workspace_switch;
 
 /// Below this many pixels of horizontal movement, a press-and-release
@@ -3131,55 +3131,12 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 }
             }
 
-            // The search panel: always shown (a hint when empty), with the
-            // results under it once something is typed. Without a GPU it
-            // is plain text — the same rows, no icons.
-            {
-                let layout = super::search::panel::panel_layout(monitor, dpi, &search);
-                let panel = layout.panel;
-                draw_shadow(mem, panel, thumb_radius, 4);
-                let panel_brush = CreateSolidBrush(COLORREF(super::design::color::surface_raised()));
-                let null_pen = GetStockObject(NULL_PEN);
-                let previous_brush = SelectObject(mem, panel_brush);
-                let previous_pen = SelectObject(mem, null_pen);
-                let _ = RoundRect(mem, panel.left, panel.top, panel.right, panel.bottom, thumb_radius * 2, thumb_radius * 2);
-                SelectObject(mem, previous_pen);
-                SelectObject(mem, previous_brush);
-                let _ = DeleteObject(panel_brush);
-
-                let font = bar_font(dpi);
-                let previous_font = SelectObject(mem, font);
-                SetBkMode(mem, TRANSPARENT);
-                let pad = scaled(12, dpi);
-                let inset = |r: &RECT| RECT { left: r.left + pad, top: r.top, right: r.right - pad, bottom: r.bottom };
-                let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-                // SAFETY: the back buffer DC remains live throughout painting.
-                super::search::panel::paint_query(
-                    &mut super::canvas::GdiCanvas::new(mem, dpi), layout.query, &search, dpi,
-                );
-                let selected = search.selected_row();
-                for (row, r) in &layout.rows {
-                    if selected == Some(*row) {
-                        let hl_brush = CreateSolidBrush(COLORREF(super::design::color::surface_overlay()));
-                        FillRect(mem, r, hl_brush);
-                        let _ = DeleteObject(hl_brush);
-                    }
-                    let text = match row {
-                        super::search::sections::RowRef::ShowAll => format!(
-                            "Show all {} files",
-                            super::search::panel::group_thousands(search.sections.files_total)
-                        ),
-                        super::search::sections::RowRef::FilesStatus => {
-                            super::search::panel::status_text(search.sections.files_state).to_string()
-                        }
-                        _ => search.hit(*row).map(|h| h.title.clone()).unwrap_or_default(),
-                    };
-                    SetTextColor(mem, COLORREF(super::design::color::text()));
-                    draw_text_in(mem, inset(r), &text, flags);
-                }
-                SelectObject(mem, previous_font);
-                let _ = DeleteObject(font);
-            }
+            let layout = super::search::panel::panel_layout(monitor, dpi, &search);
+            draw_shadow(mem, layout.panel, thumb_radius, 4);
+            // SAFETY: the back buffer DC remains live throughout painting.
+            super::search::panel::paint_results(
+                &mut super::canvas::GdiCanvas::new(mem, dpi), &layout, &search, dpi, |_, _| false,
+            );
 
             // The dragged window's ghost, last so it rides above all.
             // `scale` eases 0 -> 1 on pickup and 1 -> 0 on drop (see

@@ -316,8 +316,9 @@ pub(crate) fn hover(monitor: &str, x: i32, y: i32) -> bool {
         }
         if let Some(row) = panel::row_at(&layout, x, y) {
             if let Some(index) = search.rows().iter().position(|r| *r == row) {
-                let changed = search.selected != index;
+                let changed = search.selected_row() != Some(row);
                 search.selected = index;
+                search.status_selected = row == super::sections::RowRef::FilesStatus;
                 return Some((Some(IDC_HAND), changed));
             }
         }

@@ -8,13 +8,15 @@ use std::path::Path;
 use std::rc::Rc;
 
 use groveshell_search_core::rank::Kind;
-use windows::Win32::Foundation::RECT;
+use groveshell_ui_kit::canvas::{Canvas, D2DCanvas};
+use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 
 use super::super::app_icons::{self, AppIcon};
 use super::super::design::color;
-use super::super::gpu::{self, TextAlign};
+use super::super::gpu;
 use super::super::state::scaled;
 use super::sections::{FilesState, RowRef, SearchState};
 use super::{Hit, Target};
@@ -37,6 +39,7 @@ pub(crate) struct PanelLayout {
     pub(crate) panel: RECT,
     /// The search box line.
     pub(crate) query: RECT,
+    pub(crate) message: Option<(RECT, &'static str)>,
     /// Section headings ("APPS").
     pub(crate) labels: Vec<(Kind, RECT)>,
     /// Every row that fits, top to bottom.
@@ -66,6 +69,20 @@ pub(crate) fn panel_layout_in(area: RECT, top: i32, dpi: u32, state: &SearchStat
     let mut previous_group = None;
     let row_rect = |y: i32, h: i32| RECT { left: left + s(PAD), top: y, right: right - s(PAD), bottom: y + h };
 
+    let message = if state.is_active() && !state.show_all && state.sections.best.is_none()
+        && y + s(ROW_HEIGHT) + s(PAD) <= max_bottom
+    {
+        let text = match state.sections.files_state {
+            FilesState::Pending => "Searching…",
+            FilesState::Ready => "No results found",
+            _ => "No matches in apps, settings, windows or commands",
+        };
+        let rect = row_rect(y, s(ROW_HEIGHT));
+        y = rect.bottom;
+        Some((rect, text))
+    } else {
+        None
+    };
     for row in state.rows().into_iter().skip(state.scroll) {
         let group = match row {
             RowRef::Group(g, _) => Some(g),
@@ -93,7 +110,7 @@ pub(crate) fn panel_layout_in(area: RECT, top: i32, dpi: u32, state: &SearchStat
         }
     }
     let panel = RECT { left, top, right, bottom: y + s(PAD) };
-    PanelLayout { panel, query, labels, rows }
+    PanelLayout { panel, query, message, labels, rows }
 }
 
 /// Gap between the top bar and the search box (96 DPI).
@@ -201,7 +218,10 @@ pub(crate) fn file_icon_source(path: &Path) -> FileIcon {
 fn glyph_for(hit: &Hit) -> &'static str {
     match hit.kind {
         Kind::Command => groveshell_ui_kit::glyph::STARTUP,
-        _ => groveshell_ui_kit::glyph::SETTINGS,
+        Kind::Setting => groveshell_ui_kit::glyph::SETTINGS,
+        Kind::File => groveshell_ui_kit::glyph::DOCUMENT,
+        Kind::Folder => groveshell_ui_kit::glyph::FOLDER,
+        Kind::App | Kind::Window => groveshell_ui_kit::glyph::OVERVIEW,
     }
 }
 
@@ -215,75 +235,99 @@ pub(super) fn query_band(dpi: u32) -> std::ops::Range<i32> {
 }
 
 mod field;
-pub(crate) use field::{paint_query, position_at};
+pub(crate) use field::position_at;
 
 pub(crate) fn paint_panel(ctx: &ID2D1DeviceContext, layout: &PanelLayout, state: &SearchState, dpi: u32) {
-    let s = |v: i32| scaled(v, dpi);
-    let px = |v: i32| scaled(v, dpi) as f32;
-    gpu::fill_rounded_rect(ctx, d2d(layout.panel), px(CORNER), color::surface_raised());
+    paint_results(&mut D2DCanvas::new(ctx, dpi), layout, state, dpi, |hit, rect| {
+        let Some(icon) = icon_for(hit) else { return false };
+        icon.draw(ctx, d2d(rect));
+        true
+    });
+}
 
-    paint_query(&mut super::super::canvas::D2DCanvas::new(ctx, dpi), layout.query, state, dpi);
-    if !layout.rows.is_empty() {
+fn best_subtitle(hit: &Hit) -> String {
+    let kind = kind_name(hit.kind);
+    if hit.subtitle.is_empty() || hit.subtitle == kind {
+        kind.to_owned()
+    } else {
+        format!("{kind} · {}", hit.subtitle)
+    }
+}
+
+/// Both backends use the same text, grouping, and selection. The fallback
+/// can draw type glyphs without resolving shell icons during a repaint.
+pub(crate) fn paint_results(
+    c: &mut impl Canvas,
+    layout: &PanelLayout,
+    state: &SearchState,
+    dpi: u32,
+    mut draw_icon: impl FnMut(&Hit, RECT) -> bool,
+) {
+    let s = |v| scaled(v, dpi);
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    let inset = |r: RECT| RECT { left: r.left + s(12), right: r.right - s(12), ..r };
+    c.fill_round_rect(layout.panel, s(CORNER), COLORREF(color::surface_raised()));
+    field::paint_query(c, layout.query, state, dpi);
+    if !layout.rows.is_empty() || layout.message.is_some() {
         let line = RECT { top: layout.query.bottom - 1, bottom: layout.query.bottom, ..layout.query };
-        gpu::fill_rect_alpha(ctx, d2d(line), color::stroke(), 0.4);
+        c.fill_round_rect_alpha(line, 0, COLORREF(color::stroke()), 0.4);
     }
-
+    c.set_text_color(COLORREF(color::text_muted()));
+    if let Some((rect, message)) = layout.message {
+        c.set_font_size(13);
+        c.text(inset(rect), message, flags);
+    }
+    c.set_font_size(11);
     for (kind, r) in &layout.labels {
-        let mut r = *r;
-        r.left += s(12);
-        gpu::draw_text_aligned(ctx, d2d(r), label_text(*kind), color::text_muted(), px(11), TextAlign::Leading, true, "Segoe UI Semibold");
+        c.text(inset(*r), label_text(*kind), flags);
     }
-
     let selected = state.selected_row();
     for (row, r) in &layout.rows {
-        let is_selected = selected == Some(*row);
-        if is_selected {
-            gpu::fill_rounded_rect_alpha(ctx, d2d(*r), px(6), color::accent(), 0.9);
+        let active = selected == Some(*row);
+        if active {
+            c.fill_round_rect_alpha(*r, s(6), COLORREF(color::accent()), 0.9);
         }
-        let fg = if is_selected { color::accent_text() } else { color::text() };
-        let muted = if is_selected { color::accent_text() } else { color::text_muted() };
-        let mut text_rect = *r;
-        text_rect.left += s(12);
-        text_rect.right -= s(12);
-
-        match row {
-            RowRef::ShowAll => {
-                let label = format!("Show all {} files ›", group_thousands(state.sections.files_total));
-                gpu::draw_text_aligned(ctx, d2d(text_rect), &label, if is_selected { fg } else { color::accent() }, px(13), TextAlign::Leading, true, "Segoe UI");
-                continue;
+        let fg = COLORREF(if active { color::accent_text() } else { color::text() });
+        let muted = COLORREF(if active { color::accent_text() } else { color::text_muted() });
+        let mut text = inset(*r);
+        if matches!(row, RowRef::ShowAll | RowRef::FilesStatus) {
+            c.set_text_color(if active { fg } else { COLORREF(color::accent()) });
+            c.set_font_size(13);
+            if *row == RowRef::ShowAll {
+                c.text(text, &format!("Show all {} files ›", group_thousands(state.sections.files_total)), flags);
+            } else {
+                c.text(text, status_text(state.sections.files_state), flags);
             }
-            RowRef::FilesStatus => {
-                gpu::draw_text_aligned(ctx, d2d(text_rect), status_text(state.sections.files_state), if is_selected { fg } else { color::accent() }, px(13), TextAlign::Leading, true, "Segoe UI");
-                continue;
-            }
-            _ => {}
+            continue;
         }
         let Some(hit) = state.hit(*row) else { continue };
         let best = *row == RowRef::Best;
-        let icon_size = if best { s(BEST_ICON) } else { s(ICON) };
-        let icon_top = r.top + ((r.bottom - r.top) - icon_size) / 2;
-        let icon_rect = RECT { left: text_rect.left, top: icon_top, right: text_rect.left + icon_size, bottom: icon_top + icon_size };
-        match icon_for(hit) {
-            Some(icon) => icon.draw(ctx, d2d(icon_rect)),
-            None => gpu::draw_text_in_font(ctx, d2d(icon_rect), glyph_for(hit), fg, icon_size as f32 * 0.8, true, "Segoe Fluent Icons"),
+        let size = s(if best { BEST_ICON } else { ICON });
+        let top = r.top + (r.bottom - r.top - size) / 2;
+        let icon = RECT { left: text.left, top, right: text.left + size, bottom: top + size };
+        c.set_text_color(fg);
+        if !draw_icon(hit, icon) {
+            let pad = size / 10;
+            c.glyph(RECT { top: top + pad, bottom: icon.bottom - pad, ..icon }, glyph_for(hit));
         }
-        text_rect.left = icon_rect.right + s(10);
-
+        text.left = icon.right + s(10);
         if best {
-            let mid = (r.top + r.bottom) / 2;
-            let title = RECT { bottom: mid + s(2), ..text_rect };
-            let sub = RECT { top: mid + s(2), ..text_rect };
-            gpu::draw_text_aligned(ctx, d2d(title), &hit.title, fg, px(17), TextAlign::Leading, true, "Segoe UI Semibold");
-            let subtitle = if hit.subtitle.is_empty() { kind_name(hit.kind).to_string() } else { format!("{} · {}", kind_name(hit.kind), hit.subtitle) };
-            gpu::draw_text_aligned(ctx, d2d(sub), &subtitle, muted, px(12), TextAlign::Leading, true, "Segoe UI");
+            let mid = (r.top + r.bottom) / 2 + s(2);
+            c.set_font_size(17);
+            c.text(RECT { top: mid - s(24), bottom: mid, ..text }, &hit.title, flags);
+            c.set_font_size(12);
+            c.set_text_color(muted);
+            c.text(RECT { top: mid, bottom: mid + s(18), ..text }, &best_subtitle(hit), flags);
         } else {
-            // Title on the left, subtitle (folder, breadcrumb) right-aligned
-            // in what is left, both cut with an ellipsis.
-            let split = text_rect.left + (text_rect.right - text_rect.left) * 11 / 20;
-            let title = RECT { right: split, ..text_rect };
-            let sub = RECT { left: split + s(8), ..text_rect };
-            gpu::draw_text_aligned(ctx, d2d(title), &hit.title, fg, px(13), TextAlign::Leading, true, "Segoe UI");
-            gpu::draw_text_aligned(ctx, d2d(sub), &hit.subtitle, muted, px(12), TextAlign::Trailing, true, "Segoe UI");
+            let show_detail = !hit.subtitle.is_empty() && hit.subtitle != kind_name(hit.kind);
+            let split = if show_detail { text.left + (text.right - text.left) * 11 / 20 } else { text.right };
+            c.set_font_size(13);
+            c.text(RECT { right: split, ..text }, &hit.title, flags);
+            if show_detail {
+                c.set_font_size(12);
+                c.set_text_color(muted);
+                c.text(RECT { left: split + s(8), ..text }, &hit.subtitle, flags | DT_RIGHT);
+            }
         }
     }
 }
@@ -337,6 +381,33 @@ mod tests {
 
     fn overlaps(a: &RECT, b: &RECT) -> bool {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn best_match_names_its_kind_only_once() {
+        let mut app = hit(Kind::App, "Docker Desktop", 40.0);
+        app.subtitle = "App".into();
+        assert_eq!(best_subtitle(&app), "App");
+        let mut file = hit(Kind::File, "notes.txt", 40.0);
+        file.subtitle = "Documents".into();
+        assert_eq!(best_subtitle(&file), "File · Documents");
+    }
+
+    #[test]
+    fn empty_results_explain_the_state_without_adding_a_hit_target() {
+        let mut state = SearchState { query: "unknown".into(), ..Default::default() };
+        for dpi in [96, 144, 192] {
+            for status in [FilesState::Pending, FilesState::Ready, FilesState::Off] {
+                state.begin_query(Vec::new(), status);
+                let layout = panel_layout_in(AREA, 40, dpi, &state);
+                let (r, text) = layout.message.unwrap();
+                assert_eq!(text.starts_with("Searching"), status == FilesState::Pending);
+                assert!(r.top >= layout.query.bottom && r.bottom <= layout.panel.bottom);
+                assert_eq!(row_at(&layout, r.left + 5, r.top + 5), None);
+                assert!(layout.labels.iter().all(|(_, label)| !overlaps(label, &r)));
+                assert!(layout.rows.iter().all(|(_, row)| !overlaps(row, &r)));
+            }
+        }
     }
 
     #[test]
