@@ -34,6 +34,20 @@ minimized, hidden or outside the foreground, make one native switch
 request with `SwitchToThisWindow`. Windows retains control over activation.
 Avoid delayed focus retries that could override the next user action.
 
+## Phase 6 update compatibility
+
+The 2.3.0 and 2.4.0 setup logs showed a shutdown helper still holding
+the installed CLI after the UI exited. Setup had already replaced the
+other six executables when it aborted. During the 2.4.0 update the CLI logged
+Explorer's return about 25 seconds after Setup gave up.
+
+After shutdown the temporary CLI checks the installed CLI for exclusive
+write access without modifying it. It waits up to 60 seconds before
+stopping the indexer. A missing file is normal on first install. Setup
+must stop before copying files if preparation fails. Install the CLI
+first to limit the effect of a lock acquired after the check. Never
+terminate the helper while it is restoring Explorer.
+
 ## Verification on Windows
 
 1. Compare the UI log's bar paint and message loop times for cold starts
@@ -44,3 +58,8 @@ Avoid delayed focus retries that could override the next user action.
 3. Cover and minimize Task Manager, then select it from the dock and
    Activities. Check keyboard input, including with a modal dialog open.
    Switch to another app during overview close and verify focus stays there.
+4. Upgrade a pre-2.4 UI with touchpad gestures enabled. Verify Setup
+   waits for the detached CLI to finish and then reaches both run entries.
+   With the installed CLI held open past the deadline, verify all previous
+   binaries remain untouched and the indexer stays available. Release the
+   lock and retry.

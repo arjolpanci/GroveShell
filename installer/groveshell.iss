@@ -89,13 +89,15 @@ Name: "autostart"; Description: "Start GroveShell when I sign in"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
+; An older UI can leave this executable locked during Explorer restart.
+; Replace it first so a new lock after the check cannot split the shell.
+Source: "{#SourceDir}\groveshell-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\groveshell-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\groveshell-watchdog.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\groveshell-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\groveshell-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\groveshell-search.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\groveshell-indexer.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\groveshell-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; DestName: "LICENSE-MIT.txt"
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; DestName: "LICENSE-APACHE.txt"
 
@@ -139,7 +141,9 @@ begin
     CreateMutex('Local\GroveShell-LiveUpdate');
   ExtractTemporaryFile('groveshell-cli.exe');
   if not Exec(ExpandConstant('{tmp}\groveshell-cli.exe'), 'prepare-update', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Log('prepare-update could not be started')
+    Result := Format('Could not start GroveShell update preparation (error %d).', [ResultCode])
   else if ResultCode <> 0 then
-    Log(Format('prepare-update exited with %d', [ResultCode]));
+    Result := Format('GroveShell could not finish shutting down (exit code %d). Wait for Explorer to return and retry setup.', [ResultCode]);
+  if Result <> '' then
+    Log(Result);
 end;

@@ -251,10 +251,35 @@ pub fn remove_indexer() -> Result<()> {
     service.delete().map_err(|e| format!("could not remove the service: {e}"))
 }
 
+/// Older UIs launch the installed CLI to restart Explorer on shutdown.
+/// That process outlives the UI and can hold its image for over 30 s.
+/// Probe the actual destination without creating, truncating or writing
+/// it. Waiting by process name would also wait on Setup's own temp CLI.
+fn wait_for_installed_cli(dir: &Path, timeout: Duration) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = dir.join("groveshell-cli.exe");
+    let started = Instant::now();
+    loop {
+        match std::fs::OpenOptions::new().write(true).share_mode(0).open(&path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    return Err(format!("cannot replace {} after {timeout:?}: {e}", path.display()));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(200)));
+            }
+        }
+    }
+}
+
 /// Before the installer replaces the files: GroveShell stopped, and the
 /// file search service (if installed) stopped so its exe is not locked.
 pub fn prepare_update() -> Result<()> {
     crate::quit::quit();
+    // Leave the indexer running if the helper cannot be replaced.
+    wait_for_installed_cli(&install_dir()?, Duration::from_secs(60))?;
     let manager = manager()?;
     match manager.open_service(SERVICE_NAME, service_access()) {
         Ok(service) => stop_service(&service),
@@ -348,6 +373,48 @@ fn schedule_delete(path: &Path) {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn setup_checks_only_the_installed_helper_and_never_changes_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("groveshell-cli.exe");
+        wait_for_installed_cli(dir.path(), Duration::ZERO).unwrap();
+        assert!(!cli.exists());
+        std::fs::write(&cli, b"old version").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&cli).unwrap();
+        assert!(wait_for_installed_cli(dir.path(), Duration::ZERO).is_err());
+        drop(lock);
+        wait_for_installed_cli(dir.path(), Duration::ZERO).unwrap();
+        assert_eq!(std::fs::read(cli).unwrap(), b"old version");
+    }
+
+    #[test]
+    fn running_helper_blocks_setup_until_it_exits() {
+        use std::process::{Command, Stdio};
+        // A copy of this test binary holds an actual Windows executable
+        // image open until the parent closes its stdin. No shell is stopped.
+        if std::env::var_os("GROVE_TEST_CLI_CHILD").is_some() {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("groveshell-cli.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &cli).unwrap();
+        let mut child = Command::new(cli)
+            .args(["--exact", "install::tests::running_helper_blocks_setup_until_it_exits"])
+            .env("GROVE_TEST_CLI_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let blocked = wait_for_installed_cli(dir.path(), Duration::ZERO);
+        drop(child.stdin.take());
+        let released = wait_for_installed_cli(dir.path(), Duration::from_secs(10));
+        assert!(child.wait().unwrap().success());
+        assert!(blocked.is_err());
+        released.unwrap();
+    }
 
     #[test]
     fn every_shell_executable_is_copied() {
