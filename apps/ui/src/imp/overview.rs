@@ -3118,6 +3118,13 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 for (draw_rect, base_rect, icon, window_count) in &dock_icons {
                     let size = draw_rect.right - draw_rect.left;
                     let _ = DrawIconEx(mem, draw_rect.left, draw_rect.top, *icon, size, size, 0, None, DI_NORMAL);
+                    if *window_count > 4 {
+                        let icon = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: draw_rect.left as f32, top: draw_rect.top as f32,
+                            right: draw_rect.right as f32, bottom: draw_rect.bottom as f32,
+                        };
+                        super::dock::paint_count(&mut super::canvas::GdiCanvas::new(mem, dpi), icon, *window_count, dpi);
+                    }
                     let previous = SelectObject(mem, running_dot_brush);
                     for dot in super::dock::running_dot_rects(*base_rect, *window_count, running_dot_radius, running_dot_gap) {
                         let _ = Ellipse(mem, dot.left, dot.top, dot.right, dot.bottom);

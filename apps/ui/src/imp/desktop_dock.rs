@@ -1017,6 +1017,7 @@ impl DockWindow {
                     let raised = D2D_RECT_F { top: slot.top - lift, bottom: slot.bottom - lift, ..*slot };
                     icon.draw(ctx, raised);
                 }
+                super::dock::paint_count(&mut groveshell_ui_kit::canvas::D2DCanvas::new(ctx, self.dpi), *slot, app.windows.len(), self.dpi);
                 for dot in desktop_dots(*slot, &self.geo, self.dpi, app.windows.len(), dot_radius) {
                     gpu::fill_rounded_rect(ctx, to_d2d(dot), dot_radius as f32, super::design::color::accent());
                 }
@@ -1043,9 +1044,13 @@ impl DockWindow {
     }
 
     /// Pointer moved to window-local `(x, y)`: track it for the wave.
-    pub(crate) fn on_mouse_move(&mut self, x: i32, _y: i32) {
+    pub(crate) fn on_mouse_move(&mut self, x: i32, y: i32) -> String {
         self.cursor_x = Some(x);
         self.wave_x = Some(x);
+        let rects = self.icon_rects();
+        let Some(i) = icon_at(&rects, x) else { return String::new() };
+        if (y as f32) < rects[i].top || y as f32 >= rects[i].bottom { return String::new(); }
+        self.apps.get(i).map(|app| app.name.clone()).unwrap_or_default()
     }
 
     /// The icons as drawn this frame. Clicks are hit-tested against the

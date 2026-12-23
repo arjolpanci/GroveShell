@@ -192,6 +192,7 @@ impl DockDropTarget {
             let target = match &slot {
                 DropSlot::App { launch, windows, .. } => target_for(&super::dock::DockApp {
                     icon: None,
+                    name: String::new(),
                     launch_path: launch.clone(),
                     windows: windows.clone(),
                 }),

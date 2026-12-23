@@ -69,6 +69,7 @@ const DOCK_MAX_APPS: usize = 14;
 /// One dock entry: a pinned shortcut, a running-but-unpinned app, or
 /// both at once (a pinned app that's also currently running).
 pub(crate) struct DockApp {
+    pub(crate) name: String,
     pub(crate) icon: Option<std::rc::Rc<super::app_icons::AppIcon>>,
     /// The pinned shortcut's own path, `ShellExecute`-launched directly
     /// (letting Explorer's own shortcut resolution handle working
@@ -78,6 +79,34 @@ pub(crate) struct DockApp {
     /// Currently-tracked windows for this app, if any; a click focuses
     /// the first one instead of launching when this is non-empty.
     pub(crate) windows: Vec<isize>,
+}
+
+pub(crate) fn count_badge(icon: D2D_RECT_F, count: usize, dpi: u32) -> Option<(D2D_RECT_F, String)> {
+    if count <= 4 { return None; }
+    let label = count.to_string();
+    let height = scaled(16, dpi) as f32;
+    let width = height + scaled(6, dpi) as f32 * (label.len() - 1) as f32;
+    Some((D2D_RECT_F { left: icon.right - width, right: icon.right, top: icon.top, bottom: icon.top + height }, label))
+}
+
+pub(crate) fn paint_count(c: &mut impl groveshell_ui_kit::canvas::Canvas, icon: D2D_RECT_F, count: usize, dpi: u32) {
+    use super::design::color;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_SINGLELINE, DT_VCENTER};
+    if let Some((r, text)) = count_badge(icon, count, dpi) {
+        let r = round_rect(r);
+        c.fill_round_rect(r, (r.bottom - r.top) / 2, COLORREF(color::accent()));
+        c.set_text_color(COLORREF(color::accent_text()));
+        c.set_font_size(11);
+        c.text(r, &text, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+}
+
+#[test]
+fn badges_show_the_exact_count_above_the_dot_limit() {
+    let icon = D2D_RECT_F { left: 0., top: 0., right: 48., bottom: 48. };
+    assert!(count_badge(icon, 4, 96).is_none());
+    assert_eq!(count_badge(icon, 12, 96).unwrap().1, "12");
 }
 
 /// How many of `apps` are pinned (left of the divider, GNOME/macOS-
@@ -730,6 +759,7 @@ pub(crate) fn build_dock_apps(live: &[groveshell_window_model::WindowRecord]) ->
             .or_else(|| target_path.as_deref().and_then(super::app_icons::for_path));
         apps.push(DockApp {
             icon,
+            name: lnk.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
             launch_path: Some(lnk),
             windows,
         });
@@ -779,6 +809,8 @@ pub(crate) fn build_dock_apps(live: &[groveshell_window_model::WindowRecord]) ->
         let icon = super::app_icons::for_window(window.hwnd, window.pid);
         apps.push(DockApp {
             icon,
+            name: window.exe_name.as_deref().and_then(|exe| std::path::Path::new(exe).file_stem())
+                .map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| window.title.clone()),
             launch_path: None,
             windows,
         });
@@ -871,6 +903,8 @@ pub(crate) fn picker_items(
         .into_iter()
         .map(|(hwnd, workspace_label)| super::dock_popover::PickerItem {
             hwnd,
+            // SAFETY: query only. The picker refreshes this if the state changes.
+            minimized: unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as _)).as_bool() },
             title: groveshell_window_model::describe(hwnd).map(|w| w.title).unwrap_or_default(),
             workspace_label,
             icon: icon.clone(),
@@ -1783,9 +1817,9 @@ mod tests {
     #[test]
     fn pinned_count_counts_only_entries_with_a_launch_path() {
         let apps = vec![
-            DockApp { icon: None, launch_path: Some(PathBuf::from("a")), windows: vec![] },
-            DockApp { icon: None, launch_path: Some(PathBuf::from("b")), windows: vec![] },
-            DockApp { icon: None, launch_path: None, windows: vec![1] },
+            DockApp { name: String::new(), icon: None, launch_path: Some(PathBuf::from("a")), windows: vec![] },
+            DockApp { name: String::new(), icon: None, launch_path: Some(PathBuf::from("b")), windows: vec![] },
+            DockApp { name: String::new(), icon: None, launch_path: None, windows: vec![1] },
         ];
         assert_eq!(pinned_count(&apps), 2);
     }
@@ -1905,7 +1939,7 @@ mod tests {
     }
 
     fn app(windows: Vec<isize>, launch: Option<&str>) -> DockApp {
-        DockApp { icon: None, launch_path: launch.map(PathBuf::from), windows }
+        DockApp { name: String::new(), icon: None, launch_path: launch.map(PathBuf::from), windows }
     }
 
     #[test]

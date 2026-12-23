@@ -112,6 +112,7 @@ const FILL_ALPHA_PLAIN: f32 = 0.94;
 /// One window in the picker.
 #[derive(Clone)]
 pub(crate) struct PickerItem {
+    pub(crate) minimized: bool,
     pub(crate) hwnd: isize,
     pub(crate) title: String,
     /// Which workspace it is on, for windows not on the current one.
@@ -296,6 +297,7 @@ struct Popover {
     by_hover: bool,
     /// When the pointer was last over the icon or the panel.
     last_inside: Instant,
+    keyboard: Option<usize>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     glows: Vec<(Hit, f32)>,
@@ -342,12 +344,35 @@ impl Popover {
         Some(RECT { left, right: left + width, top: bottom - scaled(PAGER_HEIGHT, self.dpi), bottom })
     }
 
+    fn navigate(&mut self, key: usize) -> bool {
+        let PopoverContent::Windows(items) = &self.content else { return false };
+        if items.is_empty() || self.rects.is_empty() { return false; }
+        let last = items.len() - 1;
+        let old = self.keyboard.or(match self.hover {
+            Some(Hit::Item(i) | Hit::Close(i)) => Some(i),
+            _ => None,
+        });
+        let index = match key {
+            36 => 0,
+            35 => last,
+            37 | 38 => old.map_or(self.first_item(), |i| i.saturating_sub(1)),
+            _ => old.map_or(self.first_item(), |i| i + 1),
+        }.min(last);
+        let page = index / self.rects.len();
+        let changed = self.turn_page(page as i32 - self.page as i32);
+        self.keyboard = Some(index);
+        self.hover = None;
+        self.pressed = None;
+        changed
+    }
+
     fn turn_page(&mut self, delta: i32) -> bool {
         let page = self.page.saturating_add_signed(delta as isize).min(self.pages() - 1);
         if page == self.page {
             return false;
         }
         self.page = page;
+        self.keyboard = None;
         self.pressed = None;
         self.hover = None;
         self.glows.clear();
@@ -668,6 +693,7 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             opened_at: now,
             by_hover,
             last_inside: now,
+            keyboard: None,
             hover: None,
             pressed: None,
             glows: Vec::new(),
@@ -729,12 +755,17 @@ fn refresh_picker() {
         let PopoverContent::Windows(items) = &mut p.content else { return None };
         let before = items.len();
         let mut keep = Vec::new();
-        for (i, item) in items.iter().enumerate() {
+        let mut changed = false;
+        for (i, item) in items.iter_mut().enumerate() {
+            // SAFETY: IsIconic only queries the handle.
+            let minimized = unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(item.hwnd as _)).as_bool() };
+            changed |= minimized != item.minimized;
+            item.minimized = minimized;
             // SAFETY: a plain query on a handle that may have closed.
             keep.push((i, unsafe { IsWindow(HWND(item.hwnd as *mut c_void)) }.as_bool()));
         }
         if keep.iter().all(|(_, alive)| *alive) {
-            return None;
+            return changed.then_some((before, before));
         }
         let mut index = 0;
         items.retain(|_| {
@@ -756,7 +787,12 @@ fn refresh_picker() {
         p.still_bitmaps.borrow_mut().clear();
         Some((before, items.len()))
     });
-    let Some((_, remaining)) = changed else { return };
+    let Some((before, remaining)) = changed else { return };
+    if before == remaining {
+        sync_previews();
+        paint();
+        return;
+    }
     if remaining < 2 {
         close();
         return;
@@ -771,6 +807,7 @@ fn refresh_picker() {
         p.size = size;
         p.rects = rects;
         p.page = p.page.min(p.pages() - 1);
+        p.keyboard = None;
         p.pressed = None;
         p.glows.clear();
         p.wheel_remainder = 0;
@@ -1123,10 +1160,19 @@ fn paint_content(p: &Popover, c: &mut dyn Canvas, pictures: Pictures<'_>) {
                 c.set_font_size(super::design::typography::BODY_PX);
                 c.set_text_color(COLORREF(super::design::color::text()));
                 c.text(title, &item.title, DT_END_ELLIPSIS | windows::Win32::Graphics::Gdi::DT_SINGLELINE);
-                if let Some(label) = &item.workspace_label {
+                if p.keyboard == Some(i) {
+                    let marker = RECT { top: card.bottom - scaled(3, dpi), ..*card };
+                    c.fill_round_rect(marker, scaled(1, dpi), COLORREF(super::design::color::accent()));
+                }
+                let detail = match (item.minimized, &item.workspace_label) {
+                    (true, Some(label)) => format!("Minimized · {label}"),
+                    (true, None) => "Minimized".into(),
+                    _ => item.workspace_label.clone().unwrap_or_default(),
+                };
+                if !detail.is_empty() {
                     c.set_font_size(super::design::typography::CAPTION_PX);
                     c.set_text_color(COLORREF(super::design::color::text_muted()));
-                    c.text(offset(title, line), label, DRAW_TEXT_FORMAT(0));
+                    c.text(offset(title, line), &detail, DT_END_ELLIPSIS | windows::Win32::Graphics::Gdi::DT_SINGLELINE);
                 }
                 if glow > 0.0 {
                     let close = close_rect(*card, dpi);
@@ -1330,6 +1376,10 @@ fn on_click(x: i32, y: i32) {
             (Hit::Close(_), PopoverContent::Stack { .. }) => None,
         }
     });
+    perform(action);
+}
+
+fn perform(action: Option<Action>) {
     match action {
         Some(Action::Page(delta)) => change_page(delta, 0),
         Some(Action::Pick(hwnd)) => {
@@ -1388,6 +1438,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut p = p.borrow_mut();
                 let p = p.as_mut()?;
                 let over = hit(p, x, y);
+                p.keyboard = None;
                 if std::mem::replace(&mut p.hover, over) == over {
                     return None;
                 }
@@ -1437,6 +1488,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             change_page(0, (wparam.0 >> 16) as i16 as i32);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if matches!(wparam.0, 35..=40) => {
+            let changed = POPOVER.with(|slot| {
+                slot.borrow_mut().as_mut().is_some_and(|p| p.shown && p.navigate(wparam.0))
+            });
+            if changed { sync_previews(); }
+            super::tooltips::update(hwnd, "");
+            paint();
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == 13 && lparam.0 & (1 << 30) == 0 => {
+            let action = POPOVER.with(|slot| {
+                let slot = slot.borrow();
+                let p = slot.as_ref()?;
+                let PopoverContent::Windows(items) = &p.content else { return None };
+                let item = items.get(p.keyboard.unwrap_or_else(|| p.first_item()))?;
+                (p.shown && IsWindow(HWND(item.hwnd as _)).as_bool()).then_some(Action::Pick(item.hwnd))
+            });
+            perform(action);
             LRESULT(0)
         }
         WM_KEYDOWN if matches!(wparam.0, 33 | 34) => {
@@ -1503,10 +1574,27 @@ mod tests {
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
 
+    #[test]
+    fn arrows_follow_previews_across_pages_and_stop_at_edges() {
+        let mut p = test_picker(40, 144, WORK);
+        for i in 0..40 {
+            p.navigate(39);
+            assert_eq!(p.keyboard, Some(i));
+            assert!((p.first_item()..p.first_item() + p.rects.len()).contains(&i));
+        }
+        p.navigate(39);
+        assert_eq!(p.keyboard, Some(39));
+        p.navigate(36);
+        assert_eq!(p.page, 0);
+        p.navigate(37);
+        assert_eq!(p.keyboard, Some(0));
+    }
+
     fn test_picker(count: usize, dpi: u32, work: RECT) -> Popover {
         let items = (0..count).map(|i| PickerItem {
             hwnd: 0,
             title: format!("Window {i}"),
+            minimized: false,
             workspace_label: None,
             icon: None,
         }).collect();
@@ -1530,6 +1618,7 @@ mod tests {
             opened_at: now,
             by_hover: true,
             last_inside: now,
+            keyboard: None,
             hover: None,
             pressed: None,
             glows: Vec::new(),

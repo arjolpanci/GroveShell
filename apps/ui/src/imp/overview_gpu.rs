@@ -725,6 +725,7 @@ pub(crate) fn paint_dash(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
             // `running_dot_rects`), GNOME/macOS-dash-style — following
             // the icon sideways as the wave spreads the row, but staying
             // on the bar while the icon rises above it.
+            super::dock::paint_count(&mut groveshell_ui_kit::canvas::D2DCanvas::new(ctx, dpi), icon_rect, app.windows.len(), dpi);
             let anchor = super::dock::dot_anchor(icon_rect, resting);
             for dot in super::dock::running_dot_rects(anchor, app.windows.len(), running_dot_radius, running_dot_gap) {
                 gpu::fill_rounded_rect(ctx, rect_to_d2d(dot, 0, 0), running_dot_radius as f32, super::design::color::text());

@@ -1247,19 +1247,25 @@ unsafe extern "system" fn wndproc(
                     // STATE's borrow here — no re-entrancy.
                     let x = (lparam.0 & 0xFFFF) as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
-                    STATE.with(|s| {
-                        if let Some(dock) =
-                            s.borrow_mut().as_mut().and_then(|st| st.docks.iter_mut().find(|d| d.hwnd == hwnd))
-                        {
-                            dock.on_mouse_move(x, y);
-                        }
+                    let tip = STATE.with(|s| {
+                        let mut state = s.borrow_mut();
+                        let dock = state.as_mut()?.docks.iter_mut().find(|d| d.hwnd == hwnd)?;
+                        Some(dock.on_mouse_move(x, y))
                     });
+                    if let Some(tip) = tip {
+                        tooltips::update(hwnd, &tip);
+                        use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
+                        let mut tracking = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
+                        let _ = TrackMouseEvent(&mut tracking);
+                    }
                 }
                 _ => {}
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSELEAVE => {
+            if role == Role::Dock { tooltips::update(hwnd, ""); }
             if role == Role::Calendar { calendar::mouse_leave(hwnd); }
             if role == Role::QuickSettings { quick_settings::mouse_leave(hwnd); }
             if let Role::Bar { .. } = role {
@@ -1781,6 +1787,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if role == Role::Dock { tooltips::destroy(hwnd); }
             if let Role::Bar { is_primary, .. } = role {
                 tooltips::destroy(hwnd);
                 unregister_appbar(hwnd);
