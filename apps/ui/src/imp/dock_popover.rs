@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow, IsWindow, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -88,6 +88,7 @@ const CARD_INSET: i32 = 6;
 /// Title line plus the workspace line under the preview.
 const CARD_TEXT_H: i32 = 38;
 const CLOSE_SIZE: i32 = 22;
+const PAGER_HEIGHT: i32 = 36;
 const LIST_W: i32 = 260;
 const ROW_H: i32 = 40;
 const ROW_ICON: i32 = 28;
@@ -179,15 +180,22 @@ pub(crate) fn anchor_gone(current: &mut Option<PopoverAnchor>, gone: &PopoverAnc
 }
 
 /// The picker's size and each card's rect, wrapping to more rows when
-/// the cards would not fit in `max_width`.
-pub(crate) fn picker_layout(count: usize, dpi: u32, max_width: i32) -> ((i32, i32), Vec<RECT>) {
+/// they reach the edge. Reserve the footer only when paging is needed.
+pub(crate) fn picker_layout(count: usize, dpi: u32, max_width: i32, max_height: i32) -> ((i32, i32), Vec<RECT>) {
     let (pad, gap) = (scaled(PAD, dpi), scaled(GAP, dpi));
     let card_w = scaled(PREVIEW_W + 2 * CARD_INSET, dpi);
     let card_h = scaled(CARD_INSET + PREVIEW_H + CARD_TEXT_H, dpi);
     let fit = ((max_width - 2 * pad + gap) / (card_w + gap)).max(1) as usize;
     let columns = count.clamp(1, fit);
-    let rows = count.div_ceil(columns).max(1);
-    let rects = (0..count)
+    let height = |rows: usize| 2 * pad + rows as i32 * (card_h + gap) - gap;
+    let needed = count.div_ceil(columns).max(1);
+    // Use a fixed capacity so closing one window never makes the
+    // remaining cards taller than the existing composition surface.
+    let footer = scaled(PAGER_HEIGHT, dpi);
+    let capacity = ((max_height - footer - 2 * pad + gap) / (card_h + gap)).max(1) as usize;
+    let rows = needed.min(capacity);
+    let footer = if needed > rows { footer } else { 0 };
+    let rects = (0..count.min(rows * columns))
         .map(|i| {
             let (c, r) = ((i % columns) as i32, (i / columns) as i32);
             let left = pad + c * (card_w + gap);
@@ -197,7 +205,7 @@ pub(crate) fn picker_layout(count: usize, dpi: u32, max_width: i32) -> ((i32, i3
         .collect();
     let size = (
         2 * pad + columns as i32 * card_w + (columns as i32 - 1) * gap,
-        2 * pad + rows as i32 * card_h + (rows as i32 - 1) * gap,
+        height(rows) + footer,
     );
     (size, rects)
 }
@@ -264,6 +272,7 @@ pub(crate) fn stack_layout(count: usize, dpi: u32) -> ((i32, i32), Vec<RECT>) {
 enum Hit {
     Item(usize),
     Close(usize),
+    Page(i32),
 }
 
 struct Popover {
@@ -279,6 +288,8 @@ struct Popover {
     size: (i32, i32),
     work: RECT,
     rects: Vec<RECT>,
+    page: usize,
+    wheel_remainder: i32,
     /// Final top-left on screen.
     pos: (i32, i32),
     opened_at: Instant,
@@ -286,6 +297,7 @@ struct Popover {
     /// When the pointer was last over the icon or the panel.
     last_inside: Instant,
     hover: Option<Hit>,
+    pressed: Option<Hit>,
     glows: Vec<(Hit, f32)>,
     /// The window that had the foreground before a click-opened panel
     /// took it: given back when the panel is dismissed with Esc.
@@ -305,6 +317,42 @@ struct Popover {
     /// Converting a window-sized picture on every frame of the grow and
     /// of every hover glow was most of each frame's time.
     still_bitmaps: RefCell<HashMap<isize, ID2D1Bitmap>>,
+}
+
+impl Popover {
+    fn pages(&self) -> usize {
+        match &self.content {
+            PopoverContent::Windows(items) => items.len().div_ceil(self.rects.len().max(1)).max(1),
+            PopoverContent::Stack { .. } => 1,
+        }
+    }
+
+    fn first_item(&self) -> usize {
+        self.page * self.rects.len()
+    }
+
+    fn page_button(&self, direction: i32) -> Option<RECT> {
+        if self.pages() == 1 || (direction < 0 && self.page == 0) || (direction > 0 && self.page + 1 == self.pages()) {
+            return None;
+        }
+        let pad = scaled(PAD, self.dpi);
+        let width = scaled(80, self.dpi);
+        let left = if direction < 0 { pad } else { self.size.0 - pad - width };
+        let bottom = self.size.1 - pad;
+        Some(RECT { left, right: left + width, top: bottom - scaled(PAGER_HEIGHT, self.dpi), bottom })
+    }
+
+    fn turn_page(&mut self, delta: i32) -> bool {
+        let page = self.page.saturating_add_signed(delta as isize).min(self.pages() - 1);
+        if page == self.page {
+            return false;
+        }
+        self.page = page;
+        self.pressed = None;
+        self.hover = None;
+        self.glows.clear();
+        true
+    }
 }
 
 /// Whether two pickers show the same windows, in the same order.
@@ -466,7 +514,8 @@ fn panel_window(size: (i32, i32)) -> Option<(HWND, Option<GpuSurface>, bool)> {
 fn layout(content: &PopoverContent, dpi: u32, work: RECT) -> ((i32, i32), Vec<RECT>) {
     match content {
         PopoverContent::Windows(items) => {
-            picker_layout(items.len(), dpi, work.right - work.left - 2 * scaled(EDGE_MARGIN, dpi))
+            let margin = 2 * scaled(EDGE_MARGIN, dpi);
+            picker_layout(items.len(), dpi, work.right - work.left - margin, work.bottom - work.top - margin)
         }
         PopoverContent::Stack { items, .. } => stack_layout(items.len(), dpi),
     }
@@ -510,6 +559,7 @@ fn sync_previews() {
         let PopoverContent::Windows(items) = &p.content else { return Some((p.hwnd, Vec::new())) };
         let previews = items
             .iter()
+            .skip(p.first_item())
             .zip(&p.rects)
             .filter_map(|(item, card)| {
                 let source = HWND(item.hwnd as *mut c_void);
@@ -612,11 +662,14 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             size,
             work,
             rects,
+            page: 0,
+            wheel_remainder: 0,
             pos: (rect.left, rect.top),
             opened_at: now,
             by_hover,
             last_inside: now,
             hover: None,
+            pressed: None,
             glows: Vec::new(),
             return_focus,
             shown: true,
@@ -717,6 +770,10 @@ fn refresh_picker() {
         let rect = popover_rect(p.icon, size, p.work, scaled(ANCHOR_GAP, p.dpi), scaled(EDGE_MARGIN, p.dpi));
         p.size = size;
         p.rects = rects;
+        p.page = p.page.min(p.pages() - 1);
+        p.pressed = None;
+        p.glows.clear();
+        p.wheel_remainder = 0;
         p.pos = (rect.left, rect.top);
         p.hover = None;
         Some((p.hwnd, rect))
@@ -846,9 +903,18 @@ fn hit(p: &Popover, x: i32, y: i32) -> Option<Hit> {
     if !p.shown || frame_geometry(p).2 {
         return None;
     }
-    let index = p.rects.iter().position(|r| contains(*r, x, y))?;
-    if matches!(p.content, PopoverContent::Windows(_)) && contains(close_rect(p.rects[index], p.dpi), x, y) {
-        return Some(Hit::Close(index));
+    for direction in [-1, 1] {
+        if p.page_button(direction).is_some_and(|r| contains(r, x, y)) {
+            return Some(Hit::Page(direction));
+        }
+    }
+    let slot = p.rects.iter().position(|r| contains(*r, x, y))?;
+    let index = p.first_item() + slot;
+    if let PopoverContent::Windows(items) = &p.content {
+        items.get(index)?;
+        if contains(close_rect(p.rects[slot], p.dpi), x, y) {
+            return Some(Hit::Close(index));
+        }
     }
     Some(Hit::Item(index))
 }
@@ -1012,7 +1078,23 @@ fn paint_content(p: &Popover, c: &mut dyn Canvas, pictures: Pictures<'_>) {
     let radius = scaled(super::design::metrics::RADIUS_CHIP, dpi);
     match &p.content {
         PopoverContent::Windows(items) => {
-            for (i, (item, card)) in items.iter().zip(&p.rects).enumerate() {
+            if p.pages() > 1 {
+                let bottom = p.size.1 - scaled(PAD, dpi);
+                let footer = RECT { left: 0, right: p.size.0, top: bottom - scaled(PAGER_HEIGHT, dpi), bottom };
+                let flags = DT_CENTER | windows::Win32::Graphics::Gdi::DT_VCENTER | windows::Win32::Graphics::Gdi::DT_SINGLELINE;
+                c.set_font_size(super::design::typography::CAPTION_PX);
+                c.set_text_color(COLORREF(super::design::color::text_muted()));
+                c.text(footer, &format!("{} / {}", p.page + 1, p.pages()), flags);
+                c.set_text_color(COLORREF(super::design::color::accent()));
+                for (direction, label) in [(-1, "‹ Previous"), (1, "Next ›")] {
+                    if let Some(r) = p.page_button(direction) {
+                        let glow = groveshell_ui_kit::hover::ease(&p.glows, Hit::Page(direction));
+                        groveshell_ui_kit::hover::wash(c, r, radius, super::design::color::surface_raised(), glow);
+                        c.text(r, label, flags);
+                    }
+                }
+            }
+            for ((i, item), card) in items.iter().enumerate().skip(p.first_item()).zip(&p.rects) {
                 let glow = groveshell_ui_kit::hover::ease(&p.glows, Hit::Item(i))
                     .max(groveshell_ui_kit::hover::ease(&p.glows, Hit::Close(i)));
                 groveshell_ui_kit::hover::wash(c, *card, radius, super::design::color::surface_raised(), glow);
@@ -1040,7 +1122,7 @@ fn paint_content(p: &Popover, c: &mut dyn Canvas, pictures: Pictures<'_>) {
                 };
                 c.set_font_size(super::design::typography::BODY_PX);
                 c.set_text_color(COLORREF(super::design::color::text()));
-                c.text(title, &item.title, DT_END_ELLIPSIS);
+                c.text(title, &item.title, DT_END_ELLIPSIS | windows::Win32::Graphics::Gdi::DT_SINGLELINE);
                 if let Some(label) = &item.workspace_label {
                     c.set_font_size(super::design::typography::CAPTION_PX);
                     c.set_text_color(COLORREF(super::design::color::text_muted()));
@@ -1204,13 +1286,44 @@ enum Action {
     Pick(isize),
     CloseWindow(isize),
     Open(PathBuf),
+    Page(i32),
+}
+
+fn change_page(delta: i32, wheel: i32) {
+    let changed = POPOVER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let p = slot.as_mut()?;
+        if !p.shown || !p.previews_synced || p.pages() == 1 {
+            return None;
+        }
+        let step = if wheel != 0 {
+            p.wheel_remainder += wheel;
+            let steps = -p.wheel_remainder / 120;
+            p.wheel_remainder %= 120;
+            steps
+        } else {
+            p.wheel_remainder = 0;
+            delta
+        };
+        p.turn_page(step).then_some(p.hwnd)
+    });
+    if let Some(hwnd) = changed {
+        super::tooltips::update(hwnd, "");
+        sync_previews();
+        paint();
+    }
 }
 
 fn on_click(x: i32, y: i32) {
     let action = POPOVER.with(|p| {
-        let p = p.borrow();
-        let p = p.as_ref()?;
-        match (hit(p, x, y)?, &p.content) {
+        let mut p = p.borrow_mut();
+        let p = p.as_mut()?;
+        let pressed = p.pressed.take()?;
+        if hit(p, x, y) != Some(pressed) {
+            return None;
+        }
+        match (pressed, &p.content) {
+            (Hit::Page(delta), _) => Some(Action::Page(delta)),
             (Hit::Item(i), PopoverContent::Windows(items)) => Some(Action::Pick(items.get(i)?.hwnd)),
             (Hit::Close(i), PopoverContent::Windows(items)) => Some(Action::CloseWindow(items.get(i)?.hwnd)),
             (Hit::Item(i), PopoverContent::Stack { items, .. }) => Some(Action::Open(items.get(i)?.path.clone())),
@@ -1218,6 +1331,7 @@ fn on_click(x: i32, y: i32) {
         }
     });
     match action {
+        Some(Action::Page(delta)) => change_page(delta, 0),
         Some(Action::Pick(hwnd)) => {
             let dash = POPOVER.with(|p| match p.borrow().as_ref().and_then(|p| p.anchor.clone()) {
                 Some(PopoverAnchor::Dash { monitor }) => Some(monitor),
@@ -1308,9 +1422,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             ensure_frames(hwnd);
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            POPOVER.with(|slot| {
+                if let Some(p) = slot.borrow_mut().as_mut() {
+                    p.pressed = hit(p, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+                }
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
             on_click(x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            change_page(0, (wparam.0 >> 16) as i16 as i32);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if matches!(wparam.0, 33 | 34) => {
+            change_page(if wparam.0 == 33 { -1 } else { 1 }, 0);
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
@@ -1373,36 +1503,35 @@ mod tests {
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
 
-    #[test]
-    fn opaque_picker_paints_both_titles_and_accepts_input_without_a_frame_tick() {
-        use windows::Win32::Graphics::Gdi::{
-            CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject,
-        };
-        let items = ["First window", "Second window"].map(|title| PickerItem {
+    fn test_picker(count: usize, dpi: u32, work: RECT) -> Popover {
+        let items = (0..count).map(|i| PickerItem {
             hwnd: 0,
-            title: title.into(),
+            title: format!("Window {i}"),
             workspace_label: None,
             icon: None,
-        });
-        let dpi = 144;
-        let (size, rects) = picker_layout(items.len(), dpi, WORK.right);
+        }).collect();
+        let content = PopoverContent::Windows(items);
+        let (size, rects) = layout(&content, dpi, work);
         let now = Instant::now();
-        let panel = Popover {
+        Popover {
             hwnd: HWND::default(),
             gpu: None,
             backdrop: false,
             anchor: None,
             icon: RECT::default(),
-            content: PopoverContent::Windows(items.into()),
+            content,
             dpi,
             size,
-            work: WORK,
+            work,
             rects,
+            page: 0,
+            wheel_remainder: 0,
             pos: (0, 0),
             opened_at: now,
             by_hover: true,
             last_inside: now,
             hover: None,
+            pressed: None,
             glows: Vec::new(),
             return_focus: None,
             shown: true,
@@ -1410,7 +1539,101 @@ mod tests {
             previews_synced: false,
             stills: Vec::new(),
             still_bitmaps: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn crowded_picker_keeps_every_window_reachable_and_close_targets_in_sync() {
+        let work = RECT { left: -1280, top: 40, right: 0, bottom: 720 };
+        for dpi in [96, 144, 192] {
+            let mut p = test_picker(37, dpi, work);
+            assert!(p.pages() > 1);
+            let panel = popover_rect(RECT { left: -50, right: 0, top: 660, bottom: 710 }, p.size, work, 12, 8);
+            assert!(panel.left >= work.left && panel.top >= work.top && panel.right <= work.right && panel.bottom <= work.bottom);
+            let mut seen = Vec::new();
+            loop {
+                for card in &p.rects {
+                    let item = hit(&p, card.left + 5, card.top + 5);
+                    let close = close_rect(*card, dpi);
+                    let button = hit(&p, close.left + 1, close.top + 1);
+                    if let Some(Hit::Item(index)) = item {
+                        assert_eq!(button, Some(Hit::Close(index)));
+                        seen.push(index);
+                    } else {
+                        assert_eq!(button, None);
+                    }
+                }
+                let Some(next) = p.page_button(1) else { break };
+                assert_eq!(hit(&p, next.left + 5, next.top + 5), Some(Hit::Page(1)));
+                p.pressed = Some(Hit::Close(0));
+                assert!(p.turn_page(1));
+                assert_eq!(p.pressed, None);
+            }
+            assert_eq!(seen, (0..37).collect::<Vec<_>>());
+            assert!(!p.turn_page(1));
+            assert!(p.turn_page(-100));
+            assert_eq!(p.page, 0);
+            assert!(p.page_button(-1).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "exercises the native popover window procedure on a hidden test window"]
+    fn hidden_picker_handles_clicks_partial_wheel_steps_and_page_keys() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let hwnd = create_window(false).unwrap();
+        let mut panel = test_picker(37, 144, RECT { right: 1280, bottom: 720, ..WORK });
+        panel.hwnd = hwnd;
+        panel.previews_synced = true;
+        let next = panel.page_button(1).unwrap();
+        let pt = LPARAM((((next.top + 4) << 16) | (next.left + 4)) as isize);
+        POPOVER.with(|slot| *slot.borrow_mut() = Some(panel));
+        let page = || POPOVER.with(|slot| slot.borrow().as_ref().unwrap().page);
+        // SAFETY: all messages go synchronously to our own hidden HWND.
+        // The fixture uses null source handles and never opens an app.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), pt);
+            assert_eq!(page(), 0);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), pt);
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), pt);
+            assert_eq!(page(), 1);
+            for expected in [1, 1, 0] {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(40 << 16), LPARAM(0));
+                assert_eq!(page(), expected);
+            }
+            for _ in 0..10 {
+                SendMessageW(hwnd, WM_KEYDOWN, WPARAM(34), LPARAM(0));
+                assert_eq!(page(), 1);
+                SendMessageW(hwnd, WM_KEYDOWN, WPARAM(33), LPARAM(0));
+                assert_eq!(page(), 0);
+            }
+            POPOVER.with(|slot| slot.borrow_mut().take());
+            super::super::thumbnails::clear(hwnd);
+            super::super::tooltips::destroy(hwnd);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn closing_a_window_never_outgrows_the_existing_surface() {
+        for height in [380, 404, 540, 576, 720] {
+            let mut previous = (1000, height);
+            for count in (2..40).rev() {
+                let (size, _) = picker_layout(count, 96, 1000, height);
+                assert!(size.0 <= previous.0 && size.1 <= previous.1);
+                previous = size;
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_picker_paints_both_titles_and_accepts_input_without_a_frame_tick() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject,
         };
+        let panel = test_picker(2, 144, WORK);
+        let size = panel.size;
+        let dpi = panel.dpi;
         // SAFETY: paint into a private memory DC. Restore the selected
         // bitmap before releasing both resources and checking the result.
         let painted = unsafe {
@@ -1480,10 +1703,10 @@ mod tests {
 
     #[test]
     fn picker_wraps_cards_that_do_not_fit() {
-        let ((w1, h1), one_row) = picker_layout(3, 96, 2000);
+        let ((w1, h1), one_row) = picker_layout(3, 96, 2000, 1000);
         assert_eq!(one_row.len(), 3);
         assert!(one_row.iter().all(|r| r.top == one_row[0].top));
-        let ((w2, h2), wrapped) = picker_layout(3, 96, 500);
+        let ((w2, h2), wrapped) = picker_layout(3, 96, 500, 1000);
         assert!(w2 < w1 && h2 > h1);
         assert!(wrapped[2].top > wrapped[0].top);
         assert!(wrapped.iter().all(|r| r.right <= w2));

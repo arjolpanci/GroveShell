@@ -28,6 +28,10 @@ Keep the dock on your desktop, let it hide automatically, or show it only
 in Activities. Scroll over an app to cycle through its windows. Middle-click
 to open another one.
 
+When an app has more windows than fit in the preview panel, use
+**Previous** and **Next** or scroll over the previews. After clicking
+the app to open the panel, **Page Up** and **Page Down** also work.
+
 Click the active app to minimize it. To see the window fold into its icon,
 choose **genie** under **Settings → Dock → Minimize effect**.
 
