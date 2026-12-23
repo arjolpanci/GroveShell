@@ -146,8 +146,8 @@ pub(crate) fn layout_for_state(state: ControlsState, input: &LayoutInput) -> Ove
             }
         }
         ControlsState::WindowPicker => {
-            let strip_top = work.top + search_height + (spacing * STRIP_SPACING_TOP).round();
-            let box_top = strip_top + strip_height + (spacing * STRIP_SPACING_BOTTOM).round();
+            let strip_top = work.top + (spacing * STRIP_SPACING_TOP).round();
+            let box_top = strip_top + strip_height + search_height + (spacing * STRIP_SPACING_BOTTOM).round();
             // `max(0.0)` throughout: on a very short work area the
             // furniture can ask for more room than exists, and a
             // negative height would invert every rect downstream.
@@ -174,7 +174,7 @@ pub(crate) fn layout_for_state(state: ControlsState, input: &LayoutInput) -> Ove
                     work.width(),
                     dash_height,
                 ),
-                search_entry: RectF::from_size(work.left, work.top, work.width(), search_height),
+                search_entry: RectF::from_size(work.left, strip_top + strip_height, work.width(), search_height),
                 search_alpha: 1.0,
                 backdrop_dim: BACKDROP_DIM_MAX as f64,
                 card_radius: input.scaled(CARD_RADIUS_DP),
@@ -214,12 +214,14 @@ pub(crate) fn strip_slots(strip: RectF, page_count: usize, aspect: f64) -> Vec<R
     }
     let h = strip.height().max(0.0);
     let aspect = if aspect > 0.0 { aspect } else { 1.0 };
-    let w = h * aspect;
+    let units = page_count as f64 + (page_count - 1) as f64 * STRIP_GAP_RATIO;
+    let w = (h * aspect).min(strip.width().max(0.0) / units);
+    let h = w / aspect;
     let gap = w * STRIP_GAP_RATIO;
     let total = w * page_count as f64 + gap * (page_count as f64 - 1.0);
     let start = strip.center().0 - total / 2.0;
     (0..page_count)
-        .map(|i| RectF::from_size(start + i as f64 * (w + gap), strip.top, w, h))
+        .map(|i| RectF::from_size(start + i as f64 * (w + gap), strip.center().1 - h / 2.0, w, h))
         .collect()
 }
 
@@ -488,6 +490,19 @@ mod tests {
         assert!((span_center - strip.center().0).abs() < 0.01);
         assert!(slots[0].right <= slots[1].left);
         assert!(slots[1].right <= slots[2].left);
+    }
+
+    #[test]
+    fn crowded_workspaces_fit_above_search() {
+        let l = layout_for_state(ControlsState::WindowPicker, &input());
+        assert!(l.strip.bottom <= l.search_entry.top);
+        assert!(l.search_entry.bottom <= l.workspace_box.top);
+        let slots = strip_slots(l.strip, 64, 2.);
+        for (i, slot) in slots.iter().enumerate() {
+            assert!(slot.left >= l.strip.left - 0.001 && slot.right <= l.strip.right + 0.001);
+            let (x, y) = slot.center();
+            assert_eq!(strip_page_at(l.strip, 64, 2., x, y), Some(i));
+        }
     }
 
     #[test]

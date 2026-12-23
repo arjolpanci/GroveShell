@@ -686,7 +686,7 @@ pub(crate) fn strip_pages(monitor: &str) -> (usize, usize) {
 /// windows do. Parked windows report where they will be once their
 /// workspace is current again; minimized ones are left out, as they are
 /// nowhere on the desktop the miniature stands for.
-pub(crate) fn strip_outlines(monitor: &str) -> Vec<Vec<RECT>> {
+pub(crate) fn strip_outlines(monitor: &str) -> Vec<Vec<(isize, RECT)>> {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 
@@ -730,12 +730,12 @@ pub(crate) fn strip_outlines(monitor: &str) -> Vec<Vec<RECT>> {
                             return None;
                         }
                         let r = super::workspaces::unparked_rect(r);
-                        Some(RECT {
+                        Some((h, RECT {
                             left: r.left - origin.left,
                             top: r.top - origin.top,
                             right: r.right - origin.left,
                             bottom: r.bottom - origin.top,
-                        })
+                        }))
                     }
                 })
                 .collect()
@@ -1698,6 +1698,11 @@ pub(crate) fn on_overview_click(monitor: &str, x: i32, y: i32) {
         ov.search.is_active().then(|| super::search::panel::panel_layout(monitor, reference_dpi(), &ov.search))
     });
     if let Some(layout) = searching {
+        if let Some(page) = strip_hit(monitor, x, y) {
+            super::search::on_key(monitor, super::search::Key::Escape);
+            snap_carousel_to(monitor, page, None);
+            return;
+        }
         if let Some(index) = layout.actions.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
             super::search::shortcut_action(monitor, index);
         } else if let Some(row) = super::search::panel::row_at(&layout, x, y) {
@@ -1964,6 +1969,10 @@ fn repaint_card_hover_diff(
 /// one, deduplicated (usually the same card, meaning one repaint).
 pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
     if super::search::editor::drag(monitor, x, false) { return; }
+    let destination = STATE.with(|s| {
+        s.borrow().as_ref()?.overviews.get(monitor)?.window_drag.as_ref()?;
+        drop_destination(monitor, x, y)
+    });
     enum MoveKind {
         Window { old_page: Option<usize> },
         Dock,
@@ -1988,23 +1997,7 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
         }
 
         if ov.window_drag.is_some() {
-            // Hit-test which card (if any) the pointer sits over now,
-            // before taking `window_drag` mutably — needed for the
-            // hover glow's ease-in, which resets whenever the hovered
-            // card changes. Read-only pass over `ov.mode`/
-            // `ov.carousel.value()` first to avoid borrowing `ov`
-            // both ways at once.
-            let hovered = match &ov.mode {
-                OverviewMode::Live { cards, .. } => {
-                    let (card_rect, pitch) = card_layout(monitor);
-                    cards.iter().find_map(|c| {
-                        let r = displayed_rect(c.rect, c.page, ov.carousel.value(), pitch, card_rect);
-                        (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(c.page)
-                    })
-                }
-                _ => None,
-            };
-
+            let hovered = destination;
             let Some(drag) = ov.window_drag.as_mut() else {
                 unreachable!("just checked window_drag.is_some() above");
             };
@@ -2388,8 +2381,36 @@ pub(crate) fn on_overview_capture_lost(monitor: &str) {
         Some(ov.hwnd)
     });
     if let Some(hwnd) = overview_hwnd {
-        repaint_overview(hwnd);
+        let composed = STATE.with(|s| {
+            let state = s.borrow();
+            let ov = state.as_ref()?.overviews.get(monitor)?;
+            let gpu = ov.gpu.as_ref()?;
+            let OverviewMode::Live { thumbs, .. } = &ov.mode else { return None };
+            super::overview_gpu::set_card_glow(gpu, monitor, None, 0.);
+            super::overview_gpu::paint_root(gpu, monitor, ov);
+            super::overview_gpu::update_transforms(hwnd, gpu, monitor, ov.carousel.value(), ov.adjustment.value(), thumbs, None);
+            Some(())
+        });
+        if composed.is_none() { repaint_overview(hwnd); }
     }
+}
+
+/// The glow and the release must agree even in a gap beside a card.
+fn drop_destination(monitor: &str, x: i32, y: i32) -> Option<usize> {
+    if let Some(page) = strip_hit(monitor, x, y) { return Some(page); }
+    let (card, pitch) = card_layout(monitor);
+    if y < card.top || y >= card.bottom || pitch <= 0 { return None; }
+    STATE.with(|s| {
+        let state = s.borrow();
+        let state = state.as_ref()?;
+        let ov = state.overviews.get(monitor)?;
+        let OverviewMode::Live { cards, .. } = &ov.mode else { return None };
+        let last = cards.len().checked_sub(1)?;
+        let center = (card.left + card.right) / 2;
+        let position = ov.carousel.value() + (x - center) as f64 / pitch as f64;
+        let page = position.round().clamp(0., last as f64);
+        ((position - page).abs() <= 0.5).then_some(page as usize)
+    })
 }
 
 /// A window preview was dragged and released at `(x, y)`: if that's
@@ -2398,45 +2419,11 @@ pub(crate) fn on_overview_capture_lost(monitor: &str) {
 /// its workspace is current). Released anywhere else, the drag just
 /// cancels — the ghost disappears and the preview stays put.
 fn on_window_drop(monitor: &str, drag: WindowDrag, x: i32, y: i32) {
-    // Dropping onto the strip moves the window to that workspace — the
-    // same move the card drop below performs, just aimed at the
-    // miniature instead of the full card.
-    let strip_target = strip_hit(monitor, x, y);
-
+    let destination = drop_destination(monitor, x, y);
     let moved = STATE.with(|s| {
+        let target = destination?;
         let mut state_ref = s.borrow_mut();
         let state = state_ref.as_mut()?;
-        let (card_rect, pitch) = card_layout(monitor);
-        // Same nearest-page snapping as `on_overview_click`, and for the
-        // same reason — a release aimed at a thin sliver of a neighbor
-        // card shouldn't silently cancel just for landing in the gap
-        // next to it instead of exactly on it. Read the overview's mode
-        // and offset first (immutable), releasing that borrow before the
-        // workspace tracker is taken mutably below.
-        let target = match strip_target {
-            // A drop on the strip names its page outright; no snapping.
-            Some(page) => page,
-            None => {
-                let offset = {
-                    let ov = state.overviews.get(monitor)?;
-                    let OverviewMode::Live { cards, .. } = &ov.mode else {
-                        return None;
-                    };
-                    if cards.is_empty() || y < card_rect.top || y >= card_rect.bottom {
-                        return None;
-                    }
-                    ov.carousel.value()
-                };
-                let card_center_x = (card_rect.left + card_rect.right) / 2;
-                let approx_offset = offset + (x - card_center_x) as f64 / pitch as f64;
-                let max_page = state.workspaces.get(monitor)?.workspace_ids().len().saturating_sub(1);
-                let target = approx_offset.round().clamp(0.0, max_page as f64) as usize;
-                if (approx_offset - target as f64).abs() > 0.5 {
-                    return None;
-                }
-                target
-            }
-        };
         let tracker = state.workspaces.get_mut(monitor)?;
         if target == drag.from_page {
             return None;
@@ -2463,6 +2450,12 @@ fn on_window_drop(monitor: &str, drag: WindowDrag, x: i32, y: i32) {
         Some(ov.hwnd)
     });
 
+    STATE.with(|s| {
+        let state = s.borrow();
+        if let Some(gpu) = state.as_ref().and_then(|st| st.overviews.get(monitor)).and_then(|ov| ov.gpu.as_ref()) {
+            super::overview_gpu::set_card_glow(gpu, monitor, None, 0.);
+        }
+    });
     let Some((target, current)) = moved else {
         // Cancelled: nothing to reassign, just let the pop-out play.
         if let Some(overview_hwnd) = overview_hwnd {
@@ -3140,6 +3133,32 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 }
             }
 
+            if let Some(input) = layout_input(monitor) {
+                use super::canvas::Canvas;
+                use super::overview_layout::{layout_for_progress, strip_outline, strip_slots};
+                use groveshell_motion::RectF;
+                let (count, current) = strip_pages(monitor);
+                let slots = strip_slots(layout_for_progress(1., &input).strip, count, input.monitor_aspect);
+                let outlines = strip_outlines(monitor);
+                let mut live = Vec::new();
+                let mut canvas = super::canvas::GdiCanvas::new(mem, dpi);
+                let rect = |r: RectF| RECT { left: r.left.round() as i32, top: r.top.round() as i32,
+                    right: r.right.round() as i32, bottom: r.bottom.round() as i32 };
+                for (page, slot) in slots.into_iter().enumerate() {
+                    canvas.fill_round_rect(rect(slot), scaled(4,dpi), COLORREF(super::design::color::surface_overlay()));
+                    for &(h, r) in outlines.get(page).map(Vec::as_slice).unwrap_or_default() {
+                        let window = RectF::new(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64);
+                        let Some(o) = strip_outline(window, input.monitor, slot) else { continue };
+                        let source = HWND(h as _);
+                        canvas.fill_round_rect(rect(o), scaled(2,dpi), COLORREF(super::design::color::text_muted()));
+                        if super::thumbnails::can_preview(source) { live.push((source, rect(o), None)); }
+                    }
+                    if page == current {
+                        canvas.stroke_round_rect(rect(slot), scaled(4,dpi), COLORREF(super::design::color::accent()), 2.);
+                    }
+                }
+                super::thumbnails::sync_strip(hwnd, &live);
+            }
             let layout = super::search::panel::panel_layout(monitor, dpi, &search);
             draw_shadow(mem, layout.panel, thumb_radius, 4);
             // SAFETY: the back buffer DC remains live throughout painting.

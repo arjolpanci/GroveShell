@@ -304,7 +304,7 @@ pub(crate) fn hover(monitor: &str, x: i32, y: i32) -> bool {
         let mut state = s.borrow_mut();
         let search = &mut state.as_mut()?.overviews.get_mut(monitor)?.search;
         let dpi = reference_dpi();
-        if !search.is_active() && !panel::query_band(dpi).contains(&y) {
+        if !search.is_active() && y < panel::top(dpi) {
             return None;
         }
         let layout = panel::panel_layout(monitor, dpi, search);

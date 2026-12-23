@@ -41,7 +41,7 @@ thread_local! {
     /// destination window -> `(source window, live registration)`, in
     /// the order they were registered. DWM stacks thumbnails in that
     /// order, later ones on top, and offers no way to restack them.
-    static REGISTRY: RefCell<HashMap<isize, Registrations>> =
+    static REGISTRY: RefCell<HashMap<(isize, bool), Registrations>> =
         RefCell::new(HashMap::new());
 }
 
@@ -138,10 +138,20 @@ const RESTACK_OVERLAP: Duration = Duration::from_millis(100);
 /// misplaced one upward are registered again, and each old registration
 /// keeps drawing underneath its new one for [`RESTACK_OVERLAP`].
 pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
+    sync_layer(dest, items, false);
+}
+
+// A source can be visible in both the picker and its workspace miniature.
+// Search hides only the picker. Each layer owns independent registrations.
+pub(super) fn sync_strip(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
+    sync_layer(dest, items, true);
+}
+
+fn sync_layer(dest: HWND, items: &[(HWND, RECT, Option<RECT>)], strip: bool) {
     let now = Instant::now();
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
-        let slot = registry.entry(dest.0 as isize).or_default();
+        let slot = registry.entry((dest.0 as isize, strip)).or_default();
         let wanted: Vec<isize> = items.iter().map(|(h, _, _)| h.0 as isize).collect();
 
         // Anything no longer in `items` (window closed, moved workspace,
@@ -236,7 +246,7 @@ pub(super) fn thumbnail_props(rect: RECT, part: Option<RECT>) -> DWM_THUMBNAIL_P
 pub(crate) fn set_hidden(dest: HWND, hidden: bool) {
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
-        let slot = registry.entry(dest.0 as isize).or_default();
+        let slot = registry.entry((dest.0 as isize, false)).or_default();
         if slot.hidden == hidden {
             return;
         }
@@ -261,8 +271,14 @@ pub(crate) fn set_hidden(dest: HWND, hidden: bool) {
 /// keep DWM compositing previews over a window that is no longer showing
 /// them.
 pub(crate) fn clear(dest: HWND) {
+    for strip in [false, true] {
+        clear_layer(dest, strip);
+    }
+}
+
+fn clear_layer(dest: HWND, strip: bool) {
     REGISTRY.with(|registry| {
-        let Some(slot) = registry.borrow_mut().remove(&(dest.0 as isize)) else {
+        let Some(slot) = registry.borrow_mut().remove(&(dest.0 as isize, strip)) else {
             return;
         };
         let retiring = slot.retiring.into_iter().map(|(_, handle, _)| handle);

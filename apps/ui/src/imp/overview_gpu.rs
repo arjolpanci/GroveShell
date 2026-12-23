@@ -215,6 +215,7 @@ pub(crate) struct OverviewGpuState {
     /// The workspace thumbnail strip. Same arrangement as `dash`.
     pub(crate) strip: Option<GpuSurface>,
     pub(crate) strip_natural: RectF,
+    strip_live: std::cell::RefCell<Vec<(HWND, RECT, Option<RECT>)>>,
     /// The hover ring, drawn once at full strength and then *faded* by
     /// opacity rather than repainted.
     ///
@@ -344,6 +345,7 @@ pub(crate) fn create(hwnd: HWND, width: i32, height: i32) -> Option<OverviewGpuS
         dash,
         dash_natural: RectF::new(0.0, 0.0, width as f64, height as f64),
         strip,
+        strip_live: Default::default(),
         strip_natural: RectF::new(0.0, 0.0, width as f64, height as f64),
         glow: None,
         glow_slot: None,
@@ -771,7 +773,8 @@ pub(crate) fn paint_strip_if_changed(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for page in &outlines {
         page.len().hash(&mut hasher);
-        for r in page {
+        for (hwnd, r) in page {
+            hwnd.hash(&mut hasher);
             (r.left, r.top, r.right, r.bottom).hash(&mut hasher);
         }
     }
@@ -825,7 +828,7 @@ pub(crate) fn paint_strip(
     monitor: &str,
     page_count: usize,
     current: usize,
-    outlines: &[Vec<RECT>],
+    outlines: &[Vec<(isize, RECT)>],
 ) {
     let Some(surface) = gpu.strip.as_ref() else { return };
     let Some(input) = super::overview::layout_input(monitor) else { return };
@@ -837,6 +840,7 @@ pub(crate) fn paint_strip(
     let dpi = reference_dpi();
     let radius = scaled(4, dpi) as f32;
     let outline_radius = scaled(2, dpi) as f32;
+    let mut live = Vec::new();
 
     gpu::redraw(surface, |ctx: &ID2D1DeviceContext| {
         gpu::clear_transparent(ctx);
@@ -870,7 +874,7 @@ pub(crate) fn paint_strip(
             // Bottom window first, so the boxes stack as the windows do.
             // Near-opaque so a box hides the one beneath it rather than
             // blending into a muddle where windows overlap.
-            for window in outlines.get(page).map(Vec::as_slice).unwrap_or(&[]) {
+            for &(source, window) in outlines.get(page).map(Vec::as_slice).unwrap_or(&[]) {
                 let window = RectF::new(
                     window.left as f64,
                     window.top as f64,
@@ -886,6 +890,18 @@ pub(crate) fn paint_strip(
                     right: o.right as f32,
                     bottom: o.bottom as f32,
                 };
+                let hwnd = HWND(source as _);
+                let dest = super::dock::round_rect(o);
+                if super::thumbnails::can_preview(hwnd) {
+                    if dest.right > dest.left && dest.bottom > dest.top {
+                        live.push((hwnd, dest, None));
+                    }
+                } else if let Some(bitmap) = super::overview::slot_scaled_snapshot(
+                    source, dest.right - dest.left, dest.bottom - dest.top,
+                ).and_then(|h| gpu::bitmap_from_hbitmap(ctx, HBITMAP(h as _))) {
+                    gpu::draw_rounded_bitmap(ctx, o, outline_radius, &bitmap);
+                    continue;
+                }
                 gpu::fill_rounded_rect_alpha(ctx, o, outline_radius, 0x00C8C8C8, 0.9);
                 gpu::stroke_rounded_rect(ctx, o, outline_radius, 0x00000000, 0.35, 1.0);
             }
@@ -894,6 +910,14 @@ pub(crate) fn paint_strip(
             }
         }
     });
+    gpu.strip_live.replace(live);
+    if let Some(owner) = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        (ov.adjustment.value() >= 1.0).then_some(ov.hwnd)
+    }) {
+        super::thumbnails::sync_strip(owner, &gpu.strip_live.borrow());
+    }
 }
 
 /// Applies this tick's carousel position/zoom to every card visual —
@@ -1108,6 +1132,13 @@ pub(crate) fn update_transforms(
     // the frame path, which silently turned every preview into a frozen
     // still — the renderer fix and this call belong together.
     super::thumbnails::sync(overview_hwnd, &live);
+    // Keep the moving strip on its backing image until it lands. Native
+    // thumbnails are above the visual tree and cannot inherit its opacity.
+    if progress >= 1.0 {
+        super::thumbnails::sync_strip(overview_hwnd, &gpu_state.strip_live.borrow());
+    } else {
+        super::thumbnails::sync_strip(overview_hwnd, &[]);
+    }
     gpu::commit();
 }
 
@@ -1315,12 +1346,28 @@ pub(crate) fn paint_root(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
 
         // While a query is typed the panel replaces the workspaces: a
         // near-opaque scrim hides the cards, previews and dash beneath.
+        let layout = super::search::panel::panel_layout(monitor, dpi, &ov.search);
         if ov.search.is_active() {
-            let full = D2D_RECT_F { left: 0.0, top: 0.0, right: gpu.chrome.width() as f32, bottom: gpu.chrome.height() as f32 };
+            let full = D2D_RECT_F { left: 0.0, top: layout.panel.top as f32, right: gpu.chrome.width() as f32, bottom: gpu.chrome.height() as f32 };
             gpu::fill_rect_alpha(ctx, full, super::design::color::surface_base(), 0.94);
         }
-        let layout = super::search::panel::panel_layout(monitor, dpi, &ov.search);
         super::search::panel::paint_panel(ctx, &layout, &ov.search, dpi);
+
+        if let Some(page) = ov.window_drag.as_ref().and_then(|d| d.hover_page.filter(|p| *p != d.from_page)) {
+            if let Some(input) = super::overview::layout_input(monitor) {
+                let picker = super::overview_layout::layout_for_progress(1., &input);
+                let slots = super::overview_layout::strip_slots(picker.strip, super::overview::strip_pages(monitor).0, input.monitor_aspect);
+                if let Some(slot) = slots.get(page) {
+                    let mut r = rect_f_to_d2d(*slot);
+                    let pad = scaled(3, dpi) as f32;
+                    r.left -= pad;
+                    r.right += pad;
+                    r.top -= pad;
+                    r.bottom += pad;
+                    gpu::stroke_rounded_rect(ctx, r, pad, super::design::color::accent(), 1., pad);
+                }
+            }
+        }
 
         // The ghost: the window the user is holding. Where DWM can
         // preview the source live, the ghost *is* that live preview,

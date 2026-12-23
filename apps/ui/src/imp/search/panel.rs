@@ -141,12 +141,13 @@ pub(crate) fn top(dpi: u32) -> i32 {
 /// [`panel_layout_in`] for the overview on `monitor`, whose window covers
 /// the whole monitor.
 pub(crate) fn panel_layout(monitor: &str, dpi: u32, state: &SearchState) -> PanelLayout {
-    let area = super::super::monitors::monitors_sorted_by_x()
-        .iter()
-        .find(|m| m.device_name == monitor)
-        .map(|m| RECT { left: 0, top: 0, right: m.rect.right - m.rect.left, bottom: m.rect.bottom - m.rect.top })
-        .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
-    panel_layout_in(area, top(dpi), dpi, state)
+    let (area, y) = super::super::overview::layout_input(monitor).map(|input| {
+        use super::super::overview_layout::{layout_for_state, ControlsState};
+        let picker = layout_for_state(ControlsState::WindowPicker, &input);
+        let area = RECT { left: 0, top: 0, right: input.monitor.width() as i32, bottom: input.monitor.height() as i32 };
+        (area, picker.search_entry.top.round() as i32 + scaled(TOP_GAP, dpi))
+    }).unwrap_or_else(|| (RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, top(dpi)));
+    panel_layout_in(area, y, dpi, state)
 }
 
 fn file_group(state: &SearchState) -> Option<usize> {
@@ -238,11 +239,6 @@ fn glyph_for(hit: &Hit) -> &'static str {
 
 fn d2d(r: RECT) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 }
-}
-
-pub(super) fn query_band(dpi: u32) -> std::ops::Range<i32> {
-    let y = top(dpi) + scaled(PAD, dpi);
-    y..y + scaled(QUERY_HEIGHT, dpi)
 }
 
 mod field;
