@@ -1036,7 +1036,16 @@ fn change_page(hwnd: HWND, page: Page) {
     }
 }
 
-pub(crate) fn on_key(hwnd: HWND, key: u32) -> bool {
+/// Bit 30 of WM_KEYDOWN is set when the key was already down. A held
+/// activation key must never count as a second confirmation.
+fn repeated_activation(key: u32, flags: isize) -> bool {
+    matches!(key, 13 | 32) && flags & (1 << 30) != 0
+}
+
+pub(crate) fn on_key(hwnd: HWND, key: u32, flags: isize) -> bool {
+    if repeated_activation(key, flags) {
+        return true;
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
     let (page, focus) = INTERACTION.with(|i| {
         let i = i.borrow();
@@ -1057,7 +1066,11 @@ pub(crate) fn on_key(hwnd: HWND, key: u32) -> bool {
                 None => if backwards { count - 1 } else { 0 },
                 Some(n) => (n + if backwards { count - 1 } else { 1 }) % count,
             };
-            INTERACTION.with(|i| i.borrow_mut().focus = Some(order[next]));
+            INTERACTION.with(|i| {
+                let mut i = i.borrow_mut();
+                i.armed = None;
+                i.focus = Some(order[next]);
+            });
         }
         13 | 32 => {
             if let Some(target) = focus {
@@ -1761,6 +1774,18 @@ mod tests {
             assert!(rect_of(&l, Target::Link(index)).is_some());
         }
         assert!(rect_of(&l, Target::Link(POWER_ROWS.len())).is_none());
+    }
+
+    #[test]
+    fn holding_an_activation_key_cannot_confirm_a_power_action() {
+        for key in [13, 32] {
+            let events = [1, (1 << 30) | 1, (1 << 30) | 5];
+            assert_eq!(events.iter().filter(|&&flags| !repeated_activation(key, flags)).count(), 1);
+            assert!(!repeated_activation(key, 1), "a new physical press is accepted");
+        }
+        for key in [9, 37, 39] {
+            assert!(!repeated_activation(key, 1 << 30), "navigation and sliders can repeat");
+        }
     }
 
     #[test]

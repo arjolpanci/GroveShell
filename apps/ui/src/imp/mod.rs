@@ -1436,7 +1436,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if role == Role::QuickSettings && quick_settings::on_key(hwnd, wparam.0 as u32) {
+            if role == Role::QuickSettings && quick_settings::on_key(hwnd, wparam.0 as u32, lparam.0) {
                 return LRESULT(0);
             }
             if wparam.0 == VK_ESCAPE.0 as usize {
