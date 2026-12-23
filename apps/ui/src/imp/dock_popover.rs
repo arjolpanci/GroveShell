@@ -18,7 +18,7 @@
 //! nothing here needs them, and staying out keeps the popover clear of
 //! that borrow.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -30,13 +30,13 @@ use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Gdi::{DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1DeviceContext};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, HDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, IsWindow, KillTimer, LoadCursorW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow, IsWindow, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
@@ -277,6 +277,7 @@ struct Popover {
     content: PopoverContent,
     dpi: u32,
     size: (i32, i32),
+    work: RECT,
     rects: Vec<RECT>,
     /// Final top-left on screen.
     pos: (i32, i32),
@@ -336,7 +337,7 @@ thread_local! {
 /// waiting: how a dock click waits out the double-click time.
 pub(crate) fn run_after(delay: Duration, run: Box<dyn FnOnce()>) {
     DEFERRED.with(|d| *d.borrow_mut() = Some(run));
-    if let Some((hwnd, _)) = window() {
+    if let Some(hwnd) = timer_window() {
         // SAFETY: this module's own window.
         unsafe {
             SetTimer(hwnd, DEFER_TIMER, delay.as_millis() as u32, None);
@@ -366,7 +367,7 @@ pub(crate) fn schedule_hover(anchor: PopoverAnchor, index: usize, run: Box<dyn F
         return;
     }
     INTENT.with(|i| *i.borrow_mut() = Some((key, run)));
-    if let Some((hwnd, _)) = window() {
+    if let Some(hwnd) = timer_window() {
         // SAFETY: this module's own window; re-arming resets the wait.
         unsafe {
             SetTimer(hwnd, INTENT_TIMER, HOVER_OPEN_MS, None);
@@ -394,11 +395,20 @@ fn run_hover_intent(hwnd: HWND) {
     HOVER_OPENED.with(|h| *h.borrow_mut() = Some(key));
 }
 
-fn window() -> Option<(HWND, bool)> {
-    let existing = POPOVER.with(|p| p.borrow().as_ref().map(|p| (p.hwnd, p.backdrop)));
-    if existing.is_some() {
-        return existing;
+// A pending hover or delayed click must survive replacing the panel's
+// window. Reuse one hidden timer owner even before the first open.
+fn timer_window() -> Option<HWND> {
+    thread_local! {
+        static TIMER: Cell<Option<HWND>> = const { Cell::new(None) };
     }
+    TIMER.with(|timer| {
+        let hwnd = timer.get().or_else(|| create_window(false))?;
+        timer.set(Some(hwnd));
+        Some(hwnd)
+    })
+}
+
+fn create_window(composed: bool) -> Option<HWND> {
     // SAFETY: registers a class and creates a hidden pop-up owned by this
     // thread; every pointer passed is a static or a live local.
     unsafe {
@@ -415,7 +425,7 @@ fn window() -> Option<(HWND, bool)> {
         // No redirection bitmap, so what the panel leaves clear shows
         // the Acrylic backdrop rather than an opaque GDI surface. Only on
         // the composition path; without it the panel would be invisible.
-        let ex = if gpu::is_enabled() {
+        let ex = if composed {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP
         } else {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST
@@ -435,13 +445,24 @@ fn window() -> Option<(HWND, bool)> {
             None,
         )
         .ok()?;
-        let backdrop = super::design::material::apply(hwnd, super::design::material::Surface::Flyout);
-        Some((hwnd, backdrop))
+        Some(hwnd)
     }
 }
 
-/// Opens the panel above `icon` (screen coordinates) on the monitor whose
-/// work area is `work`, replacing whatever it showed before.
+fn panel_window(size: (i32, i32)) -> Option<(HWND, Option<GpuSurface>, bool)> {
+    if gpu::is_enabled() {
+        let hwnd = create_window(true)?;
+        if let Some(surface) = gpu::create_surface(hwnd, size.0, size.1) {
+            let backdrop = super::design::material::apply(hwnd, super::design::material::Surface::Flyout);
+            return Some((hwnd, Some(surface), backdrop));
+        }
+        // SAFETY: this new hidden HWND has no surface, timers or owner.
+        unsafe { let _ = DestroyWindow(hwnd); }
+    }
+    // A window with WS_EX_NOREDIRECTIONBITMAP cannot show GDI drawing.
+    Some((create_window(false)?, None, false))
+}
+
 fn layout(content: &PopoverContent, dpi: u32, work: RECT) -> ((i32, i32), Vec<RECT>) {
     match content {
         PopoverContent::Windows(items) => {
@@ -509,17 +530,17 @@ fn sync_previews() {
 }
 
 pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, content: PopoverContent, by_hover: bool) {
-    let Some((hwnd, backdrop)) = window() else { return };
     // Already up for these very windows (the pointer came back to the
     // icon, or the icon was clicked while its hover panel showed): leave
     // it be. Opening it again collapsed it into the icon, regrew it and
     // dropped its live previews until the grow had finished.
     let already = POPOVER.with(|p| {
-        p.borrow().as_ref().is_some_and(|p| {
-            p.shown && p.anchor.as_ref() == Some(&anchor) && same_windows(&p.content, &content)
-        })
+        let p = p.borrow();
+        let p = p.as_ref()?;
+        (p.shown && p.anchor.as_ref() == Some(&anchor) && same_windows(&p.content, &content))
+            .then_some(p.hwnd)
     });
-    if already {
+    if let Some(hwnd) = already {
         if !by_hover {
             // A click makes it a clicked-open panel: it takes the
             // foreground and no longer closes when the pointer leaves.
@@ -541,19 +562,42 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
     // SAFETY: a plain query.
     let foreground = unsafe { GetForegroundWindow() };
 
-    super::thumbnails::clear(hwnd);
-    let old_gpu = POPOVER.with(|p| p.borrow_mut().take()).and_then(|mut old| {
+    // A smaller layout fits the existing surface. For a larger one,
+    // prepare a fresh target before retiring the old panel.
+    let reuse = POPOVER.with(|p| p.borrow().as_ref().is_some_and(|p| {
+        p.gpu.as_ref().is_none_or(|g| g.width() >= size.0 && g.height() >= size.1)
+    }));
+    let replacement = if reuse {
+        None
+    } else {
+        let Some(panel) = panel_window(size) else { return };
+        Some(panel)
+    };
+    let old = POPOVER.with(|p| p.borrow_mut().take());
+    let mut return_focus = (!foreground.is_invalid()).then_some(foreground.0 as isize);
+    let panel = old.and_then(|mut old| {
+        super::thumbnails::clear(old.hwnd);
         free_stills(&mut old.stills);
-        if old.size == size {
-            old.gpu
-        } else {
-            None
+        if foreground == old.hwnd {
+            return_focus = old.return_focus;
         }
+        // SAFETY: the old panel is detached from POPOVER. The timer
+        // owner for pending clicks and hover intents is independent.
+        unsafe {
+            let _ = KillTimer(old.hwnd, HOVER_TIMER);
+            let _ = KillTimer(old.hwnd, REFRESH_TIMER);
+            let _ = KillTimer(old.hwnd, ANIM_TIMER);
+            if !reuse {
+                super::tooltips::destroy(old.hwnd);
+                drop(old.gpu);
+                let _ = DestroyWindow(old.hwnd);
+                return None;
+            }
+        }
+        Some((old.hwnd, old.gpu, old.backdrop))
     });
+    let Some((hwnd, gpu, backdrop)) = panel.or(replacement) else { return };
     let now = Instant::now();
-    // The old surface is gone before a new one is made: a window holds
-    // one composition target at a time.
-    let gpu = old_gpu.or_else(|| gpu::create_surface(hwnd, size.0, size.1));
     let stills = take_stills(&content);
     let picker = matches!(content, PopoverContent::Windows(_));
     POPOVER.with(|p| {
@@ -566,6 +610,7 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             content,
             dpi,
             size,
+            work,
             rects,
             pos: (rect.left, rect.top),
             opened_at: now,
@@ -573,7 +618,7 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             last_inside: now,
             hover: None,
             glows: Vec::new(),
-            return_focus: (foreground != hwnd && !foreground.is_invalid()).then_some(foreground.0 as isize),
+            return_focus,
             shown: true,
             closing_at: None,
             previews_synced: false,
@@ -582,7 +627,13 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
         })
     });
 
-    let start = POPOVER.with(|p| p.borrow().as_ref().map(|p| frame_geometry(p).0)).unwrap_or(rect);
+    let (start, moving) = POPOVER.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some(p) = p.as_mut() else { return (rect, false) };
+        let (start, _, moving) = frame_geometry(p);
+        p.previews_synced = !moving;
+        (start, moving)
+    });
     // Populate the surface before showing it, including on a reused window.
     paint();
     // SAFETY: `hwnd` is this module's own window.
@@ -596,7 +647,9 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
             start.bottom - start.top,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        SetTimer(hwnd, ANIM_TIMER, motion::FRAME_INTERVAL_MS, None);
+        if moving {
+            SetTimer(hwnd, ANIM_TIMER, motion::FRAME_INTERVAL_MS, None);
+        }
         if by_hover {
             SetTimer(hwnd, HOVER_TIMER, HOVER_POLL_MS, None);
         }
@@ -606,7 +659,9 @@ pub(crate) fn open(anchor: PopoverAnchor, icon: RECT, work: RECT, dpi: u32, cont
     }
     // With motion disabled the picker is already full size. Register
     // live thumbnails now, without waiting for a timer message.
-    on_frame(hwnd);
+    if picker && !moving {
+        sync_previews();
+    }
     if !by_hover {
         super::util::force_foreground(hwnd);
     }
@@ -656,28 +711,17 @@ fn refresh_picker() {
     let placed = POPOVER.with(|p| {
         let mut p = p.borrow_mut();
         let p = p.as_mut()?;
-        let work = super::dock::screen_context(p.hwnd).1;
-        let (size, rects) = layout(&p.content, p.dpi, work);
-        let rect = popover_rect(p.icon, size, work, scaled(ANCHOR_GAP, p.dpi), scaled(EDGE_MARGIN, p.dpi));
-        let resized = size != p.size;
-        if resized {
-            p.gpu = None;
-        }
+        // Removing cards at fixed DPI and work area can only shrink
+        // the layout. Keep the existing composition target and clip it.
+        let (size, rects) = layout(&p.content, p.dpi, p.work);
+        let rect = popover_rect(p.icon, size, p.work, scaled(ANCHOR_GAP, p.dpi), scaled(EDGE_MARGIN, p.dpi));
         p.size = size;
         p.rects = rects;
         p.pos = (rect.left, rect.top);
         p.hover = None;
-        Some((p.hwnd, rect, resized))
+        Some((p.hwnd, rect))
     });
-    let Some((hwnd, rect, resized)) = placed else { return };
-    if resized {
-        let surface = gpu::create_surface(hwnd, rect.right - rect.left, rect.bottom - rect.top);
-        POPOVER.with(|p| {
-            if let Some(p) = p.borrow_mut().as_mut() {
-                p.gpu = surface;
-            }
-        });
-    }
+    let Some((hwnd, rect)) = placed else { return };
     // SAFETY: this module's own window.
     unsafe {
         let _ = SetWindowPos(
@@ -748,6 +792,9 @@ fn hide(hwnd: HWND) {
 /// `None` for the scale.
 fn frame_geometry(p: &Popover) -> (RECT, Option<f32>, bool) {
     let full = RECT { left: p.pos.0, top: p.pos.1, right: p.pos.0 + p.size.0, bottom: p.pos.1 + p.size.1 };
+    if p.gpu.is_none() {
+        return (full, p.shown.then_some(1.0), false);
+    }
     let k = ((p.icon.right - p.icon.left) as f32 / p.size.0.max(1) as f32).clamp(MIN_SCALE, 0.5);
     let duration = motion::effective_ms(FAST_MS) as f32;
     let progress = |since: Instant| {
@@ -827,20 +874,20 @@ fn offset(r: RECT, dy: i32) -> RECT {
 /// Scale panel coordinates before applying the surface's BeginDraw offset.
 /// DirectComposition can place even a full redraw anywhere in its atlas.
 fn panel_transform(base: Matrix3x2, scale: f32) -> Matrix3x2 {
-    Matrix3x2 {
-        M11: base.M11 * scale,
-        M12: base.M12 * scale,
-        M21: base.M21 * scale,
-        M22: base.M22 * scale,
-        ..base
-    }
+    Matrix3x2 { M11: base.M11 * scale, M12: base.M12 * scale, M21: base.M21 * scale, M22: base.M22 * scale, ..base }
 }
 
 fn paint() {
     POPOVER.with(|p| {
         let p = p.borrow();
         let Some(p) = p.as_ref() else { return };
-        let Some(surface) = p.gpu.as_ref() else { return };
+        let Some(surface) = p.gpu.as_ref() else {
+            // SAFETY: request a WM_PAINT for this panel on the UI thread.
+            unsafe {
+                let _ = InvalidateRect(p.hwnd, None, false);
+            }
+            return;
+        };
         let dpi = p.dpi;
         let Some(scale) = frame_geometry(p).1 else { return };
         gpu::redraw(surface, |ctx| {
@@ -863,104 +910,206 @@ fn paint() {
                 alpha,
             );
             let mut c = D2DCanvas::new(ctx, dpi);
-            let radius = scaled(super::design::metrics::RADIUS_CHIP, dpi);
-            match &p.content {
-                PopoverContent::Windows(items) => {
-                    for (i, (item, card)) in items.iter().zip(&p.rects).enumerate() {
-                        let glow = groveshell_ui_kit::hover::ease(&p.glows, Hit::Item(i)).max(groveshell_ui_kit::hover::ease(&p.glows, Hit::Close(i)));
-                        groveshell_ui_kit::hover::wash(&mut c, *card, radius, super::design::color::surface_raised(), glow);
-                        let preview = preview_rect(*card, dpi);
-                        c.fill_round_rect(preview, radius, COLORREF(super::design::color::surface_overlay()));
-                        // The last picture of a window DWM cannot show live;
-                        // failing that, the app's icon, which also sits under
-                        // a live preview until DWM's first frame.
-                        let still = p.stills.get(i).copied().flatten().and_then(|(w, h, handle)| {
-                            let mut cache = p.still_bitmaps.borrow_mut();
-                            let bitmap = match cache.entry(handle) {
-                                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-                                std::collections::hash_map::Entry::Vacant(e) => e
-                                    .insert(gpu::bitmap_from_hbitmap_opaque(ctx, windows::Win32::Graphics::Gdi::HBITMAP(handle as *mut c_void))?)
-                                    .clone(),
-                            };
-                            Some((w, h, bitmap))
-                        });
-                        if let Some((w, h, bitmap)) = still {
-                            gpu::draw_rounded_bitmap(ctx, d2d(fit_rect(w, h, preview)), radius as f32, &bitmap);
-                        } else if let Some(icon) = &item.icon {
-                            let size = scaled(48, dpi);
-                            let cx = (preview.left + preview.right) / 2;
-                            let cy = (preview.top + preview.bottom) / 2;
-                            icon.draw(
-                                ctx,
-                                d2d(RECT { left: cx - size / 2, top: cy - size / 2, right: cx + size / 2, bottom: cy + size / 2 }),
-                            );
-                        }
-                        let inset = scaled(CARD_INSET, dpi);
-                        let line = scaled(CARD_TEXT_H / 2, dpi);
-                        let title = RECT {
-                            left: card.left + inset,
-                            top: preview.bottom + scaled(2, dpi),
-                            right: close_rect(*card, dpi).left - scaled(4, dpi),
-                            bottom: preview.bottom + scaled(2, dpi) + line,
-                        };
-                        c.set_font_size(super::design::typography::BODY_PX);
-                        c.set_text_color(COLORREF(super::design::color::text()));
-                        c.text(title, &item.title, DT_END_ELLIPSIS);
-                        if let Some(label) = &item.workspace_label {
-                            c.set_font_size(super::design::typography::CAPTION_PX);
-                            c.set_text_color(COLORREF(super::design::color::text_muted()));
-                            c.text(offset(title, line), label, DRAW_TEXT_FORMAT(0));
-                        }
-                        if glow > 0.0 {
-                            let close = close_rect(*card, dpi);
-                            let lit = groveshell_ui_kit::hover::ease(&p.glows, Hit::Close(i));
-                            c.fill_ellipse(close, COLORREF(if lit > 0.5 { 0x002B_11C4 } else { super::design::color::surface_base() }));
-                            c.set_font_size(super::design::typography::CAPTION_PX);
-                            c.set_text_color(COLORREF(super::design::color::text()));
-                            c.glyph(close, "\u{E711}");
-                        }
-                    }
-                }
-                PopoverContent::Stack { items, .. } => {
-                    let grid = items.len() > LIST_MAX;
-                    for (i, (item, cell)) in items.iter().zip(&p.rects).enumerate() {
-                        // The fan: each item rises a beat after the one
-                        // below it, starting from the icon end.
-                        let order = (items.len() - 1 - i) as u32;
-                        let t = motion::ease_out_cubic(rise_progress(p.opened_at, order * STAGGER_MS));
-                        let cell = offset(*cell, ((1.0 - t) * scaled(RISE, dpi) as f32).round() as i32);
-                        groveshell_ui_kit::hover::wash(&mut c, cell, radius, super::design::color::surface_raised(), groveshell_ui_kit::hover::ease(&p.glows, Hit::Item(i)));
-                        c.set_text_color(COLORREF(super::design::color::text()));
-                        if grid {
-                            let size = scaled(TILE_ICON, dpi);
-                            let cx = (cell.left + cell.right) / 2;
-                            let top = cell.top + scaled(10, dpi);
-                            if let Some(icon) = &item.icon {
-                                icon.draw(ctx, d2d(RECT { left: cx - size / 2, top, right: cx + size / 2, bottom: top + size }));
-                            }
-                            c.set_font_size(super::design::typography::CAPTION_PX);
-                            let label = RECT { left: cell.left + scaled(4, dpi), top: top + size + scaled(4, dpi), right: cell.right - scaled(4, dpi), bottom: cell.bottom - scaled(4, dpi) };
-                            c.text(label, &item.label, DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_END_ELLIPSIS.0));
-                        } else {
-                            let size = scaled(ROW_ICON, dpi);
-                            let left = cell.left + scaled(8, dpi);
-                            let top = (cell.top + cell.bottom - size) / 2;
-                            if let Some(icon) = &item.icon {
-                                icon.draw(ctx, d2d(RECT { left, top, right: left + size, bottom: top + size }));
-                            }
-                            c.set_font_size(super::design::typography::BODY_PX);
-                            let label = RECT { left: left + size + scaled(10, dpi), right: cell.right - scaled(8, dpi), ..cell };
-                            c.text(label, &item.label, DT_END_ELLIPSIS);
-                        }
-                    }
-                }
-            }
+            paint_content(p, &mut c, Pictures::Gpu(ctx));
             // SAFETY: as above.
             unsafe {
                 ctx.SetTransform(&base);
             }
         });
     });
+}
+
+/// SAFETY: dc must stay valid for the duration of this paint.
+unsafe fn paint_opaque(p: &Popover, dc: HDC) {
+    let mut c = super::canvas::GdiCanvas::new(dc, p.dpi);
+    let full = RECT { left: 0, top: 0, right: p.size.0, bottom: p.size.1 };
+    c.fill_rect(full, COLORREF(super::design::color::surface_raised()));
+    paint_content(p, &mut c, Pictures::Gdi(dc));
+}
+
+enum Pictures<'a> {
+    Gpu(&'a ID2D1DeviceContext),
+    Gdi(HDC),
+}
+
+impl Pictures<'_> {
+    fn icon(&self, icon: &AppIcon, rect: RECT) {
+        match self {
+            Self::Gpu(ctx) => icon.draw(ctx, d2d(rect)),
+            Self::Gdi(dc) => {
+                use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
+                // SAFETY: the paint DC and the icon are borrowed for this call.
+                unsafe {
+                    let _ = DrawIconEx(
+                        *dc,
+                        rect.left,
+                        rect.top,
+                        icon.hicon(),
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                }
+            }
+        }
+    }
+
+    fn still(&self, p: &Popover, still: Option<(i32, i32, isize)>, preview: RECT, radius: i32) -> bool {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, SelectObject, StretchBlt, HBITMAP, SRCCOPY};
+        let Some((w, h, handle)) = still else { return false };
+        let rect = fit_rect(w, h, preview);
+        let bitmap = HBITMAP(handle as *mut c_void);
+        match self {
+            Self::Gpu(ctx) => {
+                let mut cache = p.still_bitmaps.borrow_mut();
+                let image = match cache.entry(handle) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let Some(image) = gpu::bitmap_from_hbitmap_opaque(ctx, bitmap) else { return false };
+                        e.insert(image)
+                    }
+                };
+                gpu::draw_rounded_bitmap(ctx, d2d(rect), radius as f32, image);
+                true
+            }
+            // SAFETY: the panel owns this bitmap throughout the blit. Restore
+            // the previous selection before releasing the temporary DC.
+            Self::Gdi(dc) => unsafe {
+                let source = CreateCompatibleDC(*dc);
+                if source.is_invalid() {
+                    return false;
+                }
+                let old = SelectObject(source, bitmap);
+                let drawn = !old.is_invalid()
+                    && StretchBlt(
+                        *dc,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        source,
+                        0,
+                        0,
+                        w,
+                        h,
+                        SRCCOPY,
+                    )
+                    .as_bool();
+                if !old.is_invalid() {
+                    SelectObject(source, old);
+                }
+                let _ = DeleteDC(source);
+                drawn
+            },
+        }
+    }
+}
+
+fn paint_content(p: &Popover, c: &mut dyn Canvas, pictures: Pictures<'_>) {
+    let dpi = p.dpi;
+    let radius = scaled(super::design::metrics::RADIUS_CHIP, dpi);
+    match &p.content {
+        PopoverContent::Windows(items) => {
+            for (i, (item, card)) in items.iter().zip(&p.rects).enumerate() {
+                let glow = groveshell_ui_kit::hover::ease(&p.glows, Hit::Item(i))
+                    .max(groveshell_ui_kit::hover::ease(&p.glows, Hit::Close(i)));
+                groveshell_ui_kit::hover::wash(c, *card, radius, super::design::color::surface_raised(), glow);
+                let preview = preview_rect(*card, dpi);
+                c.fill_round_rect(preview, radius, COLORREF(super::design::color::surface_overlay()));
+                // The last picture of a window DWM cannot show live;
+                // failing that, the app's icon, which also sits under
+                // a live preview until DWM's first frame.
+                let still = p.stills.get(i).copied().flatten();
+                if !pictures.still(p, still, preview, radius) {
+                    if let Some(icon) = &item.icon {
+                        let size = scaled(48, dpi);
+                        let left = (preview.left + preview.right - size) / 2;
+                        let top = (preview.top + preview.bottom - size) / 2;
+                        pictures.icon(icon, RECT { left, top, right: left + size, bottom: top + size });
+                    }
+                }
+                let inset = scaled(CARD_INSET, dpi);
+                let line = scaled(CARD_TEXT_H / 2, dpi);
+                let title = RECT {
+                    left: card.left + inset,
+                    top: preview.bottom + scaled(2, dpi),
+                    right: close_rect(*card, dpi).left - scaled(4, dpi),
+                    bottom: preview.bottom + scaled(2, dpi) + line,
+                };
+                c.set_font_size(super::design::typography::BODY_PX);
+                c.set_text_color(COLORREF(super::design::color::text()));
+                c.text(title, &item.title, DT_END_ELLIPSIS);
+                if let Some(label) = &item.workspace_label {
+                    c.set_font_size(super::design::typography::CAPTION_PX);
+                    c.set_text_color(COLORREF(super::design::color::text_muted()));
+                    c.text(offset(title, line), label, DRAW_TEXT_FORMAT(0));
+                }
+                if glow > 0.0 {
+                    let close = close_rect(*card, dpi);
+                    let lit = groveshell_ui_kit::hover::ease(&p.glows, Hit::Close(i));
+                    c.fill_ellipse(
+                        close,
+                        COLORREF(if lit > 0.5 { 0x002B_11C4 } else { super::design::color::surface_base() }),
+                    );
+                    c.set_font_size(super::design::typography::CAPTION_PX);
+                    c.set_text_color(COLORREF(super::design::color::text()));
+                    c.glyph(close, "\u{E711}");
+                }
+            }
+        }
+        PopoverContent::Stack { items, .. } => {
+            let grid = items.len() > LIST_MAX;
+            for (i, (item, cell)) in items.iter().zip(&p.rects).enumerate() {
+                // The fan: each item rises a beat after the one
+                // below it, starting from the icon end.
+                let order = (items.len() - 1 - i) as u32;
+                let t = if p.gpu.is_some() {
+                    motion::ease_out_cubic(rise_progress(p.opened_at, order * STAGGER_MS))
+                } else {
+                    1.0
+                };
+                let cell = offset(*cell, ((1.0 - t) * scaled(RISE, dpi) as f32).round() as i32);
+                groveshell_ui_kit::hover::wash(
+                    c,
+                    cell,
+                    radius,
+                    super::design::color::surface_raised(),
+                    groveshell_ui_kit::hover::ease(&p.glows, Hit::Item(i)),
+                );
+                c.set_text_color(COLORREF(super::design::color::text()));
+                if grid {
+                    let size = scaled(TILE_ICON, dpi);
+                    let cx = (cell.left + cell.right) / 2;
+                    let top = cell.top + scaled(10, dpi);
+                    if let Some(icon) = &item.icon {
+                        pictures
+                            .icon(icon, RECT { left: cx - size / 2, top, right: cx + size / 2, bottom: top + size });
+                    }
+                    c.set_font_size(super::design::typography::CAPTION_PX);
+                    let label = RECT {
+                        left: cell.left + scaled(4, dpi),
+                        top: top + size + scaled(4, dpi),
+                        right: cell.right - scaled(4, dpi),
+                        bottom: cell.bottom - scaled(4, dpi),
+                    };
+                    c.text(label, &item.label, DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_END_ELLIPSIS.0));
+                } else {
+                    let size = scaled(ROW_ICON, dpi);
+                    let left = cell.left + scaled(8, dpi);
+                    let top = (cell.top + cell.bottom - size) / 2;
+                    if let Some(icon) = &item.icon {
+                        pictures.icon(icon, RECT { left, top, right: left + size, bottom: top + size });
+                    }
+                    c.set_font_size(super::design::typography::BODY_PX);
+                    let label =
+                        RECT { left: left + size + scaled(10, dpi), right: cell.right - scaled(8, dpi), ..cell };
+                    c.text(label, &item.label, DT_END_ELLIPSIS);
+                }
+            }
+        }
+    }
 }
 
 /// One frame: the panel growing or shrinking, the stack's fan and the
@@ -976,7 +1125,7 @@ fn on_frame(hwnd: HWND) {
             PopoverContent::Stack { items, .. } => items.len() as u32,
             PopoverContent::Windows(_) => 0,
         };
-        let fanning = rise_progress(p.opened_at, stack_len.saturating_sub(1) * STAGGER_MS) < 1.0;
+        let fanning = p.gpu.is_some() && stack_len > 0 && rise_progress(p.opened_at, stack_len.saturating_sub(1) * STAGGER_MS) < 1.0;
         // Fully open: the live previews can go in now.
         let sync = p.shown && !moving && !p.previews_synced;
         if sync {
@@ -1108,9 +1257,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
-            let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            let dc = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            POPOVER.with(|p| {
+                let p = p.borrow();
+                let Some(p) = p.as_ref().filter(|p| p.hwnd == hwnd && p.gpu.is_none()) else { return };
+                if !dc.is_invalid() {
+                    paint_opaque(p, dc);
+                }
+            });
             let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
-            paint();
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1217,6 +1372,69 @@ mod tests {
     use super::*;
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+    #[test]
+    fn opaque_picker_paints_both_titles_and_accepts_input_without_a_frame_tick() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject,
+        };
+        let items = ["First window", "Second window"].map(|title| PickerItem {
+            hwnd: 0,
+            title: title.into(),
+            workspace_label: None,
+            icon: None,
+        });
+        let dpi = 144;
+        let (size, rects) = picker_layout(items.len(), dpi, WORK.right);
+        let now = Instant::now();
+        let panel = Popover {
+            hwnd: HWND::default(),
+            gpu: None,
+            backdrop: false,
+            anchor: None,
+            icon: RECT::default(),
+            content: PopoverContent::Windows(items.into()),
+            dpi,
+            size,
+            work: WORK,
+            rects,
+            pos: (0, 0),
+            opened_at: now,
+            by_hover: true,
+            last_inside: now,
+            hover: None,
+            glows: Vec::new(),
+            return_focus: None,
+            shown: true,
+            closing_at: None,
+            previews_synced: false,
+            stills: Vec::new(),
+            still_bitmaps: RefCell::new(HashMap::new()),
+        };
+        // SAFETY: paint into a private memory DC. Restore the selected
+        // bitmap before releasing both resources and checking the result.
+        let painted = unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bitmap = CreateBitmap(size.0, size.1, 1, 32, None);
+            let old = SelectObject(dc, bitmap);
+            paint_opaque(&panel, dc);
+            let background = GetPixel(dc, 0, 0);
+            let painted = panel.rects.iter().all(|card| {
+                let r = preview_rect(*card, dpi);
+                let center = GetPixel(dc, (r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                center != background
+                    && (r.bottom..card.bottom).any(|y| (r.left..r.right).any(|x| GetPixel(dc, x, y) != background))
+            });
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            painted
+        };
+        assert!(painted);
+        for (i, card) in panel.rects.iter().enumerate() {
+            assert_eq!(hit(&panel, card.left + 10, card.top + 10), Some(Hit::Item(i)));
+        }
+    }
 
     #[test]
     fn picker_scaling_preserves_the_surface_origin_even_at_rest() {
