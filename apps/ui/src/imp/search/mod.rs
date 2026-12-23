@@ -456,6 +456,24 @@ fn keep_selection_visible(monitor: &str) {
     });
 }
 
+pub(crate) fn shortcut_action(monitor: &str, index: usize) {
+    if index != 1 {
+        activate_row(monitor, sections::RowRef::Best, index == 2, false);
+        return;
+    }
+    let target = super::state::STATE.with(|s| {
+        Some(s.borrow().as_ref()?.overviews.get(monitor)?.search.sections.best.as_ref()?.target.clone())
+    });
+    if let Some(Target::Launch(path)) = target {
+        if super::dock::pinned_paths().contains(&path) {
+            super::dock::unpin_app(&path);
+        } else {
+            super::dock::pin_app(path);
+        }
+        super::overview::rebuild_open_overview_pages(monitor);
+    }
+}
+
 /// Acts on a row: opens a result, expands "Show all", or opens Settings
 /// for the file-search status row.
 pub(crate) fn activate_row(monitor: &str, row: sections::RowRef, open_folder: bool, as_admin: bool) {
@@ -545,6 +563,13 @@ pub(crate) fn show_row_menu(monitor: &str, overview_hwnd: HWND, row: sections::R
         let _ = DestroyMenu(menu);
         chosen.0 as usize
     };
+    // The popup pumps messages, including provider results that can reorder rows.
+    let unchanged = super::state::STATE.with(|s| {
+        let state = s.borrow();
+        let ov = state.as_ref()?.overviews.get(monitor)?;
+        Some(ov.hwnd == overview_hwnd && ov.search.hit(row)?.target == target)
+    });
+    if unchanged != Some(true) { return; }
     match chosen {
         OPEN => activate_row(monitor, row, false, false),
         OPEN_FOLDER => activate_row(monitor, row, true, false),

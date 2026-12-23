@@ -1698,7 +1698,9 @@ pub(crate) fn on_overview_click(monitor: &str, x: i32, y: i32) {
         ov.search.is_active().then(|| super::search::panel::panel_layout(monitor, reference_dpi(), &ov.search))
     });
     if let Some(layout) = searching {
-        if let Some(row) = super::search::panel::row_at(&layout, x, y) {
+        if let Some(index) = layout.actions.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+            super::search::shortcut_action(monitor, index);
+        } else if let Some(row) = super::search::panel::row_at(&layout, x, y) {
             super::search::activate_row(monitor, row, false, false);
         } else {
             let p = layout.panel;

@@ -5,11 +5,11 @@ use windows::Win32::Graphics::Gdi::*;
 
 const SIZE_PX: i32 = 16;
 
-fn stops(text: &str, dpi: u32) -> Vec<(usize, i32)> {
+pub(super) fn stops(text: &str, dpi: u32, size: i32) -> Vec<(usize, i32)> {
     if text.is_empty() {
         return vec![(0, 0)];
     }
-    if let Some(stops) = gpu::caret_stops(text, scaled(SIZE_PX, dpi) as f32) {
+    if let Some(stops) = gpu::caret_stops(text, scaled(size, dpi) as f32) {
         return stops;
     }
     let mut stops = vec![(0, 0)];
@@ -18,7 +18,7 @@ fn stops(text: &str, dpi: u32) -> Vec<(usize, i32)> {
     // UTF-16 buffer, which remains alive throughout measurement.
     unsafe {
         let dc = CreateCompatibleDC(None);
-        let font = groveshell_ui_kit::text::ui_font(SIZE_PX, dpi);
+        let font = groveshell_ui_kit::text::ui_font(size, dpi);
         let old = SelectObject(dc, font);
         let mut unit = 0;
         for (byte, ch) in text.char_indices() {
@@ -37,7 +37,7 @@ fn stops(text: &str, dpi: u32) -> Vec<(usize, i32)> {
 fn line(mut rect: RECT, state: &SearchState, dpi: u32) -> (RECT, Vec<(usize, i32)>) {
     rect.left += scaled(12, dpi);
     rect.right -= scaled(12, dpi);
-    let mut stops = stops(&state.query, dpi);
+    let mut stops = stops(&state.query, dpi, SIZE_PX);
     let caret = at(&stops, state.editor.caret);
     let width = (rect.right - rect.left - scaled(2, dpi)).max(1);
     // Keep the viewport fixed while clicking or dragging within a long line.
@@ -53,7 +53,7 @@ fn line(mut rect: RECT, state: &SearchState, dpi: u32) -> (RECT, Vec<(usize, i32
     (rect, stops)
 }
 
-fn at(stops: &[(usize, i32)], index: usize) -> i32 {
+pub(super) fn at(stops: &[(usize, i32)], index: usize) -> i32 {
     stops
         .iter()
         .find(|(i, _)| *i == index)

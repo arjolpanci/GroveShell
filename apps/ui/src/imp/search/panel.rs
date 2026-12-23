@@ -36,6 +36,7 @@ const CORNER: i32 = 10;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PanelLayout {
+    pub(crate) actions: Vec<RECT>,
     pub(crate) panel: RECT,
     /// The search box line.
     pub(crate) query: RECT,
@@ -65,6 +66,7 @@ pub(crate) fn panel_layout_in(area: RECT, top: i32, dpi: u32, state: &SearchStat
     let query = RECT { left: left + s(PAD), top: top + s(PAD), right: right - s(PAD), bottom: top + s(PAD) + s(QUERY_HEIGHT) };
     let mut y = query.bottom;
     let mut labels = Vec::new();
+    let mut actions = Vec::new();
     let mut rows = Vec::new();
     let mut previous_group = None;
     let row_rect = |y: i32, h: i32| RECT { left: left + s(PAD), top: y, right: right - s(PAD), bottom: y + h };
@@ -105,12 +107,21 @@ pub(crate) fn panel_layout_in(area: RECT, top: i32, dpi: u32, state: &SearchStat
         }
         rows.push((row, row_rect(y, height)));
         y += height;
+        if row == RowRef::Best && matches!(state.hit(row).map(|h| &h.target), Some(Target::Launch(_)))
+            && y + s(36 + PAD) <= max_bottom {
+            let band = row_rect(y, s(36));
+            let w = (band.right - band.left) / 3;
+            for i in 0..3 {
+                actions.push(RECT { left: band.left + i*w, right: band.left + (i+1)*w, ..band });
+            }
+            y = band.bottom;
+        }
         if group.is_some() {
             previous_group = group;
         }
     }
     let panel = RECT { left, top, right, bottom: y + s(PAD) };
-    PanelLayout { panel, query, message, labels, rows }
+    PanelLayout { actions, panel, query, message, labels, rows }
 }
 
 /// Gap between the top bar and the search box (96 DPI).
@@ -286,6 +297,15 @@ pub(crate) fn paint_results(
         };
         c.text(inset(*r), label, flags);
     }
+    if let Some(Target::Launch(path)) = state.sections.best.as_ref().map(|h| &h.target) {
+        let pinned = super::super::dock::pinned_paths().contains(path);
+        let pin = if pinned { "Unpin from dock" } else { "Pin to dock" };
+        c.set_font_size(12);
+        c.set_text_color(COLORREF(color::accent()));
+        for (r, label) in layout.actions.iter().zip(["Open", pin, "Open file location"]) {
+            c.text(inset(*r), label, flags | windows::Win32::Graphics::Gdi::DT_CENTER);
+        }
+    }
     let selected = state.selected_row();
     for (row, r) in &layout.rows {
         let active = selected == Some(*row);
@@ -319,7 +339,9 @@ pub(crate) fn paint_results(
         if best {
             let mid = (r.top + r.bottom) / 2 + s(2);
             c.set_font_size(17);
-            c.text(RECT { top: mid - s(24), bottom: mid, ..text }, &hit.title, flags);
+            let title = RECT { top: mid - s(24), bottom: mid, ..text };
+            c.text(title, &hit.title, flags);
+            underline(c, title, hit, state, dpi, 17, fg);
             c.set_font_size(12);
             c.set_text_color(muted);
             c.text(RECT { top: mid, bottom: mid + s(18), ..text }, &best_subtitle(hit), flags);
@@ -327,12 +349,33 @@ pub(crate) fn paint_results(
             let show_detail = !hit.subtitle.is_empty() && hit.subtitle != kind_name(hit.kind);
             let split = if show_detail { text.left + (text.right - text.left) * 11 / 20 } else { text.right };
             c.set_font_size(13);
-            c.text(RECT { right: split, ..text }, &hit.title, flags);
+            let title = RECT { right: split, ..text };
+            c.text(title, &hit.title, flags);
+            underline(c, title, hit, state, dpi, 13, fg);
             if show_detail {
                 c.set_font_size(12);
                 c.set_text_color(muted);
                 c.text(RECT { left: split + s(8), ..text }, &hit.subtitle, flags | DT_RIGHT);
             }
+        }
+    }
+}
+
+fn underline(c: &mut impl Canvas, r: RECT, hit: &Hit, state: &SearchState, dpi: u32, size: i32, fg: COLORREF) {
+    if state.query.is_empty() || hit.title.len() > 256 { return; }
+    let title = hit.title.to_lowercase();
+    // Only reuse byte offsets if case mapping preserved the original boundaries.
+    if !title.char_indices().map(|(i,_)| i).eq(hit.title.char_indices().map(|(i,_)| i))
+        || title.len() != hit.title.len() { return; }
+    let mut stops = None;
+    for word in state.query.to_lowercase().split_whitespace().take(8) {
+        let Some(start) = title.find(word) else { continue };
+        let xs = stops.get_or_insert_with(|| field::stops(&hit.title, dpi, size));
+        let left = r.left + field::at(xs, start);
+        let right = r.left + field::at(xs, start + word.len());
+        let top = (r.top + r.bottom + scaled(size, dpi)) / 2;
+        if left < right && right <= r.right {
+            c.fill_round_rect_alpha(RECT { left, right, top, bottom: top + scaled(1,dpi) }, 0, fg, 0.85);
         }
     }
 }
@@ -489,6 +532,17 @@ mod tests {
         assert_eq!(file_icon_source(std::path::Path::new(r"C:\Users\me\Recent\report.lnk")), FileIcon::Type(Some("lnk".into())));
         assert_eq!(file_icon_source(std::path::Path::new(r"D:\Tools\app.exe")), FileIcon::Own);
         assert_eq!(file_icon_source(std::path::Path::new(r"D:\notes")), FileIcon::Type(None));
+    }
+
+    #[test]
+    fn shortcut_actions_fit_between_hit_rows() {
+        let mut state = full_state();
+        state.sections.best.as_mut().unwrap().target = Target::Launch("app.lnk".into());
+        for dpi in [96, 144, 192] {
+            let l = panel_layout_in(RECT { right: 1920, bottom: 1080, ..Default::default() }, 0, dpi, &state);
+            assert_eq!(l.actions.len(), 3);
+            assert!(l.actions.iter().all(|r| l.rows.iter().all(|(_, row)| !overlaps(r, row))));
+        }
     }
 
     #[test]
