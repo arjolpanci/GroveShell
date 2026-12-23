@@ -465,26 +465,26 @@ pub(crate) fn dock_running_dot_radius() -> i32 {
 /// (radius/gap supplied by the caller, already DPI-scaled) so it's
 /// testable without a live monitor.
 pub(crate) fn running_dot_rects(slot: RECT, window_count: usize, radius: i32, gap: i32) -> Vec<RECT> {
+    running_dot_row((slot.left + slot.right) / 2, slot.bottom + radius + 2, window_count, radius, gap).collect()
+}
+
+/// Both docks share the count cap and spacing, but place the row at
+/// different heights. Keep the desktop magnification path allocation-free.
+pub(crate) fn running_dot_row(
+    cx: i32,
+    cy: i32,
+    window_count: usize,
+    radius: i32,
+    gap: i32,
+) -> impl Iterator<Item = RECT> {
     let n = window_count.min(DOCK_MAX_RUNNING_DOTS);
-    if n == 0 {
-        return Vec::new();
-    }
     let diameter = radius * 2;
     let total_w = n as i32 * diameter + (n as i32 - 1).max(0) * gap;
-    let cx = (slot.left + slot.right) / 2;
     let start_x = cx - total_w / 2;
-    let dot_y = slot.bottom + radius + 2;
-    (0..n as i32)
-        .map(|i| {
-            let dx = start_x + i * (diameter + gap);
-            RECT {
-                left: dx,
-                top: dot_y - radius,
-                right: dx + diameter,
-                bottom: dot_y + radius,
-            }
-        })
-        .collect()
+    (0..n as i32).map(move |i| {
+        let dx = start_x + i * (diameter + gap);
+        RECT { left: dx, top: cy - radius, right: dx + diameter, bottom: cy + radius }
+    })
 }
 
 thread_local! {

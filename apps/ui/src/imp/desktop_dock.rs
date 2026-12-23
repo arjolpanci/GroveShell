@@ -86,6 +86,20 @@ const BOUNCE_HEIGHT: i32 = 14;
 /// Running-indicator dot radius (96-DPI).
 pub(crate) const RUNNING_DOT_RADIUS: i32 = 3;
 
+/// Follow the wave horizontally, keeping the row in the bottom padding.
+fn desktop_dots(
+    slot: D2D_RECT_F,
+    geo: &PanelGeometry,
+    dpi: u32,
+    count: usize,
+    radius: i32,
+) -> impl Iterator<Item = RECT> {
+    let cx = ((slot.left + slot.right) / 2.0).round() as i32;
+    let cy = geo.baseline_bottom + (geo.window_h - geo.baseline_bottom) / 2;
+    let gap = super::state::scaled(super::dock::DOCK_RUNNING_DOT_GAP, dpi);
+    super::dock::running_dot_row(cx, cy, count, radius, gap)
+}
+
 /// The dock's fixed (resting) panel geometry in the dock window's own
 /// local coordinates, plus each icon's baseline center-x. The window is
 /// sized taller and a little wider than the panel so magnified icons can
@@ -1003,17 +1017,7 @@ impl DockWindow {
                     let raised = D2D_RECT_F { top: slot.top - lift, bottom: slot.bottom - lift, ..*slot };
                     icon.draw(ctx, raised);
                 }
-                // Running indicator: one dot centered under the icon, in
-                // the panel's bottom padding.
-                if !app.windows.is_empty() {
-                    let cx = ((slot.left + slot.right) / 2.0).round() as i32;
-                    let cy = self.geo.baseline_bottom + (self.geo.window_h - self.geo.baseline_bottom) / 2;
-                    let dot = RECT {
-                        left: cx - dot_radius,
-                        top: cy - dot_radius,
-                        right: cx + dot_radius,
-                        bottom: cy + dot_radius,
-                    };
+                for dot in desktop_dots(*slot, &self.geo, self.dpi, app.windows.len(), dot_radius) {
                     gpu::fill_rounded_rect(ctx, to_d2d(dot), dot_radius as f32, super::design::color::accent());
                 }
             }
@@ -1517,6 +1521,24 @@ fn to_d2d(r: RECT) -> D2D_RECT_F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_dots_track_the_icon_and_count_windows_at_each_dpi() {
+        for dpi in [96, 144, 192] {
+            let geo = panel_geometry(3, 48, dpi, 1.5);
+            let slot = D2D_RECT_F { left: 80.0, right: 160.0, top: 0.0, bottom: 80.0 };
+            let radius = super::super::state::scaled(RUNNING_DOT_RADIUS, dpi);
+            for count in 0..=5 {
+                let dots: Vec<_> = desktop_dots(slot, &geo, dpi, count, radius).collect();
+                assert_eq!(dots.len(), count.min(4));
+                if count > 0 {
+                    assert_eq!(dots[0].left + dots.last().unwrap().right, 240);
+                    assert!(dots[0].top >= geo.baseline_bottom && dots[0].bottom <= geo.window_h);
+                    assert!(dots.windows(2).all(|pair| pair[0].right < pair[1].left));
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_shown_dock_with_no_overview_sits_at_its_resting_place() {
