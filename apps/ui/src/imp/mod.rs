@@ -45,6 +45,7 @@ mod quick_access;
 mod quick_settings;
 mod qs_layout;
 mod control_state;
+mod devices;
 mod radios;
 mod search;
 mod session_menu;

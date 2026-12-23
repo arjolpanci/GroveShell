@@ -208,7 +208,8 @@ pub(crate) fn layout(dpi: u32, page: Page, presence: Presence) -> PanelLayout {
                 out.summary = Some(rect(left, y, right, y + s(28)*3));
                 y += s(28)*3;
             }
-            let n = presence.link_count as i32;
+            let limit = if page == Page::Battery { 1 } else { 8 };
+            let n = presence.link_count.min(limit) as i32;
             for i in 0..n {
                 let top = y + i * s(44);
                 targets.push((Target::Link(i as usize), rect(left, top, right, top + s(40))));
@@ -269,7 +270,7 @@ mod tests {
     const TOGGLES: [Toggle; 4] = [Toggle::Wifi, Toggle::Bluetooth, Toggle::Theme, Toggle::Airplane];
 
     fn full() -> Presence {
-        Presence { brightness: true, media: true, message: true, summary: true, link_count: 4, network_count: 12 }
+        Presence { brightness: true, media: true, message: true, summary: true, link_count: 8, network_count: 12 }
     }
 
     fn every_layout() -> Vec<(u32, Page, PanelLayout)> {

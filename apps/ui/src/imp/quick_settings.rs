@@ -35,6 +35,7 @@ use super::calendar::hide_calendar;
 use super::canvas::Canvas;
 use groveshell_ui_kit::hover;
 use super::control_state::{self, Action};
+use super::devices;
 use super::icons::{battery_icon, volume_icon, Icon};
 use super::overview::close_overview;
 pub(crate) use super::qs_layout::{QS_MAX_HEIGHT, QS_WIDTH};
@@ -54,6 +55,7 @@ pub(crate) const QS_TIMER_ID: usize = 71;
 struct Press {
     page: Page,
     target: Target,
+    device: Option<devices::Row>,
     network: Option<(String, String, bool, bool)>,
 }
 
@@ -67,7 +69,11 @@ fn button_at(dpi: u32, x: i32, y: i32) -> Option<Press> {
     } else {
         None
     };
-    Some(Press { page, target, network })
+    let device = match target {
+        Target::Link(index) => devices::rows(page).get(index).cloned(),
+        _ => None,
+    };
+    Some(Press { page, target, network, device })
 }
 
 struct Interaction {
@@ -368,7 +374,7 @@ fn presence(page: Page, s: &control_state::Snapshot) -> Presence {
         // The Wi-Fi page shows messages in its own summary line.
         message: page != Page::Wifi && !s.message.is_empty(),
         summary: page == Page::Wifi && !wifi_summary(s).is_empty(),
-        link_count: if page == Page::Power { POWER_ROWS.len() } else { detail_links(page).len() },
+        link_count: if page == Page::Power { POWER_ROWS.len() } else { detail_links(page).len() + devices::rows(page).len() },
         network_count: s.networks.len(),
     }
 }
@@ -780,7 +786,6 @@ fn detail_links(page: Page) -> Vec<(&'static str, &'static str)> {
         Page::Wifi | Page::Home | Page::Power => vec![],
         Page::Bluetooth => vec![
             ("Connect or pair a device…", "ms-settings:bluetooth"),
-            ("Manage connected devices", "ms-settings:connecteddevices"),
         ],
         Page::Theme => vec![
             ("Colors and light / dark mode", "ms-settings:personalization-colors"),
@@ -795,7 +800,6 @@ fn detail_links(page: Page) -> Vec<(&'static str, &'static str)> {
         Page::Battery => vec![("Power and battery settings", "ms-settings:powersleep")],
         Page::Sound => vec![
             ("Choose an output or input device", "ms-settings:sound"),
-            ("Volume mixer and app routing", "ms-settings:apps-volume"),
         ],
     }
 }
@@ -902,7 +906,16 @@ fn paint_details(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snap
             }
         }
     }
+    let devices = devices::rows(page);
+    for (index, device) in devices.iter().enumerate() {
+        let Some(rect) = rect_of(l, Target::Link(index)) else { continue };
+        row_background(c, dpi, Target::Link(index), rect);
+        c.set_text_color(text);
+        c.text(RECT { left: rect.left + s(12), right: rect.right - s(12), ..rect },
+            &devices::label(page, device), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
     for (index, (label, _)) in detail_links(page).into_iter().enumerate() {
+        let index = index + devices.len();
         let Some(rect) = rect_of(l, Target::Link(index)) else { continue };
         row_background(c, dpi, Target::Link(index), rect);
         c.set_text_color(text);
@@ -1026,7 +1039,11 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
             super::session_menu::execute(action);
         }
         Target::Link(index) => {
-            if let Some((_, uri)) = detail_links(page).get(index) {
+            let rows = devices::rows(page);
+            if let Some(row) = rows.get(index) {
+                devices::activate(page, row.clone());
+                retarget_height(hwnd);
+            } else if let Some((_, uri)) = detail_links(page).get(index - rows.len()) {
                 open_windows(hwnd, uri);
             }
         }
@@ -1067,6 +1084,7 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
 }
 
 fn change_page(hwnd: HWND, page: Page) {
+    devices::enter(page);
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         if i.page != page {
@@ -1076,6 +1094,7 @@ fn change_page(hwnd: HWND, page: Page) {
         i.page = page;
         i.hover = None;
         i.glows.clear();
+        devices::disarm();
         i.armed = None;
         // Not seeded: an accent ring around every detail page's back
         // button, whether or not the keyboard was in use, tells the user
@@ -1123,6 +1142,7 @@ pub(crate) fn on_key(hwnd: HWND, key: u32, flags: isize) -> bool {
             };
             INTERACTION.with(|i| {
                 let mut i = i.borrow_mut();
+                devices::disarm();
                 i.armed = None;
                 i.focus = Some(order[next]);
             });
@@ -1345,7 +1365,15 @@ pub(crate) fn tick(hwnd: HWND) {
         brightness_landed();
     }
     // A track starting or a player closing adds or removes the media card.
-    let changed = super::media::poll() | changed;
+    let devices_changed = devices::poll();
+    if devices_changed {
+        INTERACTION.with(|i| {
+            let mut i = i.borrow_mut();
+            if matches!(i.focus, Some(Target::Link(_))) { i.focus = None; }
+            i.press = None;
+        });
+    }
+    let changed = super::media::poll() | changed | devices_changed;
     let progress = INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         if !i.motion.is_animating() {
@@ -1434,6 +1462,7 @@ pub(crate) fn on_quick_settings_mouse_down(hwnd: HWND, x: i32, y: i32) {
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         if i.focus != Some(target) {
+            devices::disarm();
             i.armed = None;
         }
         i.focus = Some(target);
@@ -1499,6 +1528,7 @@ fn finish_press(released: Option<Press>) -> Option<Press> {
             Some(pressed)
         } else {
             i.focus = None;
+            devices::disarm();
             i.armed = None;
             None
         }
@@ -1568,6 +1598,7 @@ pub(crate) fn wants_hand(hwnd: HWND) -> bool {
 
 /// Mirrors [`hide_calendar`] for the Quick Settings flyout.
 pub(crate) fn hide_quick_settings(restore_focus: bool) {
+    devices::enter(Page::Home);
     let result = STATE.with(|s| {
         let mut state_ref = s.borrow_mut();
         let state = state_ref.as_mut()?;
@@ -1645,6 +1676,7 @@ pub(crate) fn toggle_quick_settings() {
         i.tween = None;
         i.glows.clear();
         i.transition = None;
+        devices::disarm();
         i.armed = None;
         i.reveal_from = from;
         i.motion.open();
