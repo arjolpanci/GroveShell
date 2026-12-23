@@ -10,7 +10,7 @@ pub(crate) enum FilesState {
     /// File search is not set up (no service); offer to turn it on.
     #[default]
     Off,
-    /// Asked, not answered yet. Previous rows stay until the answer comes.
+    /// Asked, not answered yet.
     Pending,
     Ready,
     /// Running from a build folder; the service only answers the installed copy.
@@ -108,6 +108,19 @@ pub(crate) struct SearchState {
 impl SearchState {
     pub(crate) fn is_active(&self) -> bool {
         !self.query.is_empty()
+    }
+
+    /// Never leave an old file selectable while a new query is pending.
+    pub(crate) fn begin_query(&mut self, others: Vec<Hit>, files_state: FilesState) {
+        self.wheel_remainder = 0;
+        self.others = others;
+        self.selected = 0;
+        self.scroll = 0;
+        self.show_all = false;
+        self.files.clear();
+        self.all_files.clear();
+        self.file_query_id = super::files::next_query_id();
+        self.rebuild(0, files_state);
     }
 
     pub(crate) fn replace_apps(&mut self, mut apps: Vec<Hit>) {

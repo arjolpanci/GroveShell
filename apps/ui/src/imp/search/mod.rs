@@ -272,8 +272,6 @@ pub(crate) fn refresh(monitor: &str) {
         return;
     };
     let others = if query.is_empty() { Vec::new() } else { compute(monitor, &query) };
-    // Files keep showing the previous query's rows until this one's answer
-    // arrives (no jump), unless file search is known not to answer at all.
     let files_state = match files::last_status() {
         Some(s) if s.has_status_row() => s,
         _ => sections::FilesState::Pending,
@@ -285,13 +283,8 @@ pub(crate) fn refresh(monitor: &str) {
             return None;
         }
         let search = &mut ov.search;
-        search.wheel_remainder = 0;
-        search.others = others;
-        search.selected = 0;
-        let total = search.sections.files_total;
-        search.rebuild(total, files_state);
-        search.file_query_id += 1;
-        (!query.is_empty()).then(|| (ov.hwnd, search.file_query_id))
+        search.begin_query(others, files_state);
+        (!query.is_empty()).then_some((ov.hwnd, search.file_query_id))
     });
     if let Some((hwnd, id)) = ask {
         files::request(hwnd, monitor, id, query, files::GROUPED_LIMIT);
@@ -312,7 +305,7 @@ fn load_more_if_needed(monitor: &str) {
             return None;
         }
         let limit = files::next_page_limit(loaded, search.sections.files_total)?;
-        search.file_query_id += 1;
+        search.file_query_id = files::next_query_id();
         Some((ov.hwnd, search.file_query_id, search.query.clone(), limit))
     });
     if let Some((hwnd, id, query, limit)) = ask {
@@ -450,7 +443,7 @@ pub(crate) fn activate_row(monitor: &str, row: sections::RowRef, open_folder: bo
                 search.selected = 0;
                 search.scroll = 0;
                 search.all_files = search.files.clone();
-                search.file_query_id += 1;
+                search.file_query_id = files::next_query_id();
                 Some((ov.hwnd, search.file_query_id, search.query.clone()))
             });
             if let Some((hwnd, id, query)) = ask {

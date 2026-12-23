@@ -50,15 +50,18 @@ enum Request {
 
 pub(crate) struct Reply {
     monitor: String,
-    kind: ReplyKind,
+    id: u64,
+    total: usize,
+    rows: Vec<FileRow>,
+    state: FilesState,
 }
 
-enum ReplyKind {
-    /// The answer to query `id`, with the file-search state it was given
-    /// under: a status row must survive an empty answer.
-    Results { id: u64, total: usize, rows: Vec<FileRow>, state: FilesState },
-    /// File search could not be asked at all.
-    Status(FilesState),
+/// Overview state is discarded after activation or close. Never reuse
+/// its request numbers while an earlier reply can still be in flight.
+pub(crate) fn next_query_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 static WORKER: OnceLock<Mutex<Sender<Request>>> = OnceLock::new();
@@ -140,6 +143,11 @@ pub(crate) fn apply_results(state: &mut SearchState, id: u64, total: usize, rows
     let hits = rows_to_hits(rows);
     if state.show_all {
         state.all_files = hits.clone();
+        if files_state.has_status_row() && hits.is_empty() {
+            state.show_all = false;
+            state.selected = 0;
+            state.scroll = 0;
+        }
     }
     state.files = hits.into_iter().take(GROUPED_LIMIT).collect();
     state.rebuild(total, files_state);
@@ -177,13 +185,13 @@ fn worker(rx: Receiver<Request>) {
                             hwnd,
                             Reply {
                                 monitor,
-                                kind: ReplyKind::Results { id, total: results.total, rows: results.rows, state: map_state(status.state) },
+                                id, total: results.total, rows: results.rows, state: map_state(status.state),
                             },
                         ),
                         Err(e) => {
                             tracing::debug!(error = %e, "file search unavailable");
                             conn = None;
-                            post(hwnd, Reply { monitor, kind: ReplyKind::Status(FilesState::Off) });
+                            post(hwnd, Reply { monitor, id, total: 0, rows: Vec::new(), state: FilesState::Off });
                         }
                     }
                 }
@@ -232,7 +240,7 @@ pub(crate) fn on_message(lparam: LPARAM) {
     // SAFETY: `lparam` carries a `Box<Reply>` posted by `post`, received
     // exactly once.
     let reply = unsafe { Box::from_raw(lparam.0 as *mut Reply) };
-    let Reply { monitor, kind } = *reply;
+    let Reply { monitor, id, total, rows, state: status } = *reply;
     let changed = super::super::state::STATE.with(|s| {
         let mut state = s.borrow_mut();
         let ov = state.as_mut()?.overviews.get_mut(&monitor)?;
@@ -240,23 +248,11 @@ pub(crate) fn on_message(lparam: LPARAM) {
         if !search.is_active() {
             return None;
         }
-        match kind {
-            ReplyKind::Results { id, total, rows, state } => {
-                LAST_STATUS.with(|l| l.set(Some(state)));
-                apply_results(search, id, total, rows, state).then_some(())
-            }
-            ReplyKind::Status(status) => {
-                LAST_STATUS.with(|l| l.set(Some(status)));
-                let current = search.sections.files_state;
-                if status.has_status_row() && current != status {
-                    search.files.clear();
-                    search.rebuild(0, status);
-                    Some(())
-                } else {
-                    None
-                }
-            }
+        if !apply_results(search, id, total, rows, status) {
+            return None;
         }
+        LAST_STATUS.with(|l| l.set(Some(status)));
+        Some(())
     });
     if changed.is_some() {
         super::keep_selection_visible(&monitor);
@@ -283,6 +279,24 @@ mod tests {
         assert_eq!(hits[0].kind, Kind::File);
         assert_eq!(hits[1].kind, Kind::Folder);
         assert!(matches!(&hits[0].target, crate::imp::search::Target::File(p) if p.to_string_lossy() == r"D:\Work\Q3 report.docx"));
+    }
+
+    #[test]
+    fn editing_or_reopening_search_cannot_activate_a_previous_file() {
+        let mut state = SearchState { query: "old".into(), ..SearchState::default() };
+        state.begin_query(Vec::new(), FilesState::Pending);
+        let id = state.file_query_id;
+        assert!(apply_results(&mut state, id, 1, vec![row(r"C:\old.txt", false, 40.1)], FilesState::Ready));
+        assert!(state.selected_row().is_some());
+        state.query = "docker".into();
+        state.begin_query(Vec::new(), FilesState::Pending);
+        assert!(state.selected_row().is_none());
+        let mut reopened = SearchState { query: "desktop".into(), ..SearchState::default() };
+        reopened.begin_query(Vec::new(), FilesState::Pending);
+        assert!(!apply_results(&mut reopened, id, 0, vec![], FilesState::Off));
+        assert!(!apply_results(&mut reopened, id, 1, vec![row(r"C:\old.txt", false, 40.1)], FilesState::Ready));
+        assert_eq!(reopened.sections.files_state, FilesState::Pending);
+        assert!(reopened.selected_row().is_none());
     }
 
     #[test]
@@ -314,6 +328,9 @@ mod tests {
         assert!(apply_results(&mut state, 1, 900, rows, FilesState::Ready));
         assert_eq!(state.all_files.len(), 40);
         assert!(state.files.len() <= GROUPED_LIMIT);
+        assert!(apply_results(&mut state, 1, 0, vec![], FilesState::Off));
+        assert!(!state.show_all);
+        assert_eq!(state.rows(), vec![crate::imp::search::sections::RowRef::FilesStatus]);
     }
 
     #[test]
