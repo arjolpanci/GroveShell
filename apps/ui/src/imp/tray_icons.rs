@@ -1063,6 +1063,15 @@ pub(crate) fn overflow_name(index: usize) -> String {
     HOST.with(|h| h.borrow().store.pick(Place::Overflow, index).map(|i| i.tip.clone()).unwrap_or_default())
 }
 
+/// Resolve the callback owner before dispatch, which can deactivate the panel.
+pub(super) fn overflow_owner(index: usize) -> Option<u32> {
+    let target = HOST.with(|h| h.borrow().store.pick(Place::Overflow, index).map(|i| i.hwnd))?;
+    let mut pid = 0;
+    // SAFETY: a stale callback handle fails harmlessly. pid is a live local.
+    unsafe { GetWindowThreadProcessId(hwnd_from(target), Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
 /// [`invoke`] for an icon in the chevron's panel.
 pub(crate) fn overflow_invoke(index: usize, context: bool) {
     invoke_in(Place::Overflow, index, context);

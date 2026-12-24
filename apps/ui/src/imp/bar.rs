@@ -82,8 +82,8 @@ pub(super) const BAR_HOVER_ALPHA: f32 = 0.9;
 /// The tray-overflow chevron, sitting just left of the status pill. The
 /// settings and power buttons that used to sit between them live in the
 /// control center's footer now, as GNOME keeps them.
-pub(super) const TRAY_CHEVRON_GLYPH: &str = "\u{25BE}"; // U+25BE BLACK DOWN-POINTING SMALL TRIANGLE
-const TRAY_CHEVRON_WIDTH: i32 = 18;
+const TRAY_CHEVRON_WIDTH: i32 = 26;
+const TRAY_CHEVRON_SIZE: i32 = 16;
 const TRAY_CHEVRON_GAP: i32 = 4;
 
 /// The tray chevron's rect, just left of the status pill — a pure
@@ -92,6 +92,19 @@ pub(super) fn tray_chevron_rect(pill: RECT, dpi: u32, bar_h: i32) -> RECT {
     let w = scaled(TRAY_CHEVRON_WIDTH, dpi);
     let gap = scaled(TRAY_CHEVRON_GAP, dpi);
     RECT { left: pill.left - gap - w, top: 0, right: pill.left - gap, bottom: bar_h }
+}
+
+pub(super) fn paint_chevron(c: &mut impl super::canvas::Canvas, target: RECT, dpi: u32) {
+    let size = scaled(TRAY_CHEVRON_SIZE, dpi);
+    let top = target.top + (target.bottom - target.top - size) / 2;
+    let rect = RECT { top, bottom: top + size, ..target };
+    c.set_text_color(COLORREF(super::design::color::text()));
+    if super::design::typography::icon_font_available() {
+        c.glyph(rect, super::glyph::CHEVRON_DOWN);
+    } else {
+        c.set_font_size(TRAY_CHEVRON_SIZE);
+        c.text(target, "\u{25BC}", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
 }
 
 /// Sixteen units square: the size applications draw their notification
@@ -565,7 +578,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
                 if hovered_region == Some(BarRegion::TrayChevron) {
                     draw_hover_highlight(hdc, chevron, scaled(6, dpi));
                 }
-                draw_text_in(hdc, chevron, TRAY_CHEVRON_GLYPH, format);
+                paint_chevron(&mut super::canvas::GdiCanvas::new(hdc, dpi), chevron, dpi);
                 for index in 0..super::tray_icons::count() {
                     let rect = tray_icon_rect(chevron, dpi, index);
                     if hovered_region == Some(BarRegion::TrayIcon(index)) { draw_hover_highlight(hdc, rect, scaled(4, dpi)); }
@@ -993,6 +1006,8 @@ mod tests {
             let h = scaled(super::super::state::BAR_HEIGHT, dpi);
             let (pill, _) = qs_pill_layout(1920, dpi, h);
             let chevron = tray_chevron_rect(pill, dpi, h);
+            assert!(chevron.right - chevron.left >= scaled(24, dpi));
+            assert!(scaled(TRAY_CHEVRON_SIZE, dpi) < h);
             assert_eq!(chevron.right, pill.left - scaled(TRAY_CHEVRON_GAP, dpi));
             let centre = (chevron.left + chevron.right) / 2;
             assert!(

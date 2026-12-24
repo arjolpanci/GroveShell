@@ -58,6 +58,7 @@ const REFRESH_MS: u32 = 500;
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
 
 thread_local! {
+    static MENU: Cell<Option<MenuHandoff>> = const { Cell::new(None) };
     static WINDOW: Cell<isize> = const { Cell::new(0) };
     static HOVER: Cell<Option<usize>> = const { Cell::new(None) };
     static SHOWN_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -172,7 +173,52 @@ fn place(hwnd: HWND) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MenuHandoff {
+    owner: u32,
+    requested: Instant,
+    inactive: bool,
+}
+
+impl MenuHandoff {
+    fn retain(self, elapsed: Duration, native_menu: bool, popup_owner: Option<u32>) -> bool {
+        // Activation can precede TrackPopupMenu. Give the app one refresh
+        // interval to enter its menu loop, then follow the actual menu.
+        elapsed < Duration::from_millis(REFRESH_MS.into())
+            || native_menu
+            || popup_owner == Some(self.owner)
+    }
+}
+
+fn menu_open(menu: MenuHandoff) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId, GUITHREADINFO,
+        GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_STYLE, WS_CAPTION,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: query only the foreground queue and its current active
+    // window. A disappearing window yields no style or process ID.
+    unsafe {
+        let _ = GetGUIThreadInfo(0, &mut info);
+        let native = info.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0;
+        // Some applications use a custom borderless popup instead of
+        // a native menu. Only accept one from the invoked application.
+        let mut pid = 0;
+        if !info.hwndActive.0.is_null() && IsWindowVisible(info.hwndActive).as_bool() {
+            let style = GetWindowLongW(info.hwndActive, GWL_STYLE) as u32;
+            if style & (WS_POPUP.0 | WS_CAPTION.0) == WS_POPUP.0 {
+                GetWindowThreadProcessId(info.hwndActive, Some(&mut pid));
+            }
+        }
+        menu.retain(menu.requested.elapsed(), native, (pid != 0).then_some(pid))
+    }
+}
+
 fn hide(hwnd: HWND) {
+    MENU.with(|m| m.set(None));
     // SAFETY: `hwnd` is this module's own window; killing a timer that
     // is not set is a documented no-op.
     unsafe {
@@ -314,7 +360,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // On release, like the bar's own icons: an application
                 // that opens a menu on the press never sees the release
                 // and the menu then cannot be dismissed.
-                super::tray_icons::overflow_invoke(index, msg == WM_RBUTTONUP);
+                let context = msg == WM_RBUTTONUP;
+                let pending = if context {
+                    super::tray_icons::overflow_owner(index).map(|owner| MenuHandoff {
+                        owner, requested: Instant::now(), inactive: false,
+                    })
+                } else {
+                    None
+                };
+                MENU.with(|m| m.set(pending));
+                super::tooltips::update(hwnd, "");
+                super::tray_icons::overflow_invoke(index, context);
             }
             LRESULT(0)
         }
@@ -323,15 +379,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-            // Something else was clicked, or the icon just clicked opened
-            // its own window or menu. Either way the panel is done.
+            // The application needs focus to dismiss its own menu. Leave
+            // the panel behind it without taking activation back.
+            if let Some(mut menu) = MENU.with(Cell::get) {
+                menu.inactive = true;
+                MENU.with(|m| m.set(Some(menu)));
+                return LRESULT(0);
+            }
             if IsWindowVisible(hwnd).as_bool() {
                 CLOSED_AT.with(|c| c.set(Some(Instant::now())));
                 hide(hwnd);
             }
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            MENU.with(|m| m.set(None));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_TIMER if wparam.0 == REFRESH_TIMER => {
+            // A timer already in the queue must never re-show a hidden panel.
+            if !IsWindowVisible(hwnd).as_bool() {
+                return LRESULT(0);
+            }
+            if let Some(menu) = MENU.with(Cell::get) {
+                if menu_open(menu) {
+                    return LRESULT(0);
+                }
+                MENU.with(|m| m.set(None));
+                if menu.inactive {
+                    hide(hwnd);
+                    return LRESULT(0);
+                }
+            }
             // An icon arriving or leaving changes the grid's shape.
             if super::tray_icons::overflow_count() != SHOWN_COUNT.with(Cell::get) {
                 place(hwnd);
@@ -347,6 +426,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_click_keeps_the_panel_behind_the_menu_until_it_closes() {
+        let menu = MenuHandoff { owner: 42, requested: Instant::now(), inactive: true };
+        let later = Duration::from_secs(30);
+        assert!(menu.retain(Duration::ZERO, false, None));
+        assert!(menu.retain(later, true, None));
+        assert!(menu.retain(later, false, Some(42)));
+        assert!(!menu.retain(later, false, Some(99)));
+        assert!(!menu.retain(later, false, None));
+    }
 
     #[test]
     fn a_few_icons_sit_in_one_row() {

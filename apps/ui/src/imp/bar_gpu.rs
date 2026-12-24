@@ -26,7 +26,7 @@ use super::bar::{
     qs_pill_layout, scaled, tray_chevron_rect,
     tray_icon_rect, BarRegion, ACTIVITIES_LABEL_WIDTH, ACTIVITIES_LABEL_X, BAR_HOVER_ALPHA,
     CLOCK_LABEL_WIDTH, QS_PILL_RADIUS,
-    TRAY_CHEVRON_GLYPH,
+    paint_chevron,
 };
 use super::calendar::clock_text;
 use super::icons::{battery_icon, fluent_glyph, volume_icon, Icon};
@@ -215,15 +215,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
         if snapshot.hovered == Some(BarRegion::TrayChevron) {
             hover(ctx, chevron, scaled(6, dpi));
         }
-        super::gpu::draw_text_in_font(
-            ctx,
-            to_d2d(chevron),
-            TRAY_CHEVRON_GLYPH,
-            text,
-            body,
-            true,
-            face,
-        );
+        paint_chevron(&mut super::canvas::D2DCanvas::new(ctx, dpi), chevron, dpi);
         for index in 0..super::tray_icons::count() {
             let rect = tray_icon_rect(chevron, dpi, index);
             super::tray_icons::note_rect(index, rect);
