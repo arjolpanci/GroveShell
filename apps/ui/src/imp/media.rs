@@ -170,40 +170,9 @@ const ART_SIZE: u32 = 96;
 /// its short side fits, then cropped to the centre, so a 16:9 video
 /// thumbnail is not squashed.
 fn album_art(session: &GlobalSystemMediaTransportControlsSession) -> Option<(Vec<u8>, u32, u32)> {
-    use windows::Graphics::Imaging::{
-        BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
-        ColorManagementMode, ExifOrientationMode,
-    };
     let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok()?;
     let stream = props.Thumbnail().ok()?.OpenReadAsync().and_then(|op| op.get()).ok()?;
-    let decoder = BitmapDecoder::CreateAsync(&stream).and_then(|op| op.get()).ok()?;
-    let (w, h) = (decoder.PixelWidth().ok()?, decoder.PixelHeight().ok()?);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let scale = ART_SIZE as f64 / w.min(h) as f64;
-    let (sw, sh) = (((w as f64 * scale).round() as u32).max(ART_SIZE), ((h as f64 * scale).round() as u32).max(ART_SIZE));
-    let transform = BitmapTransform::new().ok()?;
-    transform.SetScaledWidth(sw).ok()?;
-    transform.SetScaledHeight(sh).ok()?;
-    transform.SetInterpolationMode(BitmapInterpolationMode::Fant).ok()?;
-    transform
-        .SetBounds(BitmapBounds { X: (sw - ART_SIZE) / 2, Y: (sh - ART_SIZE) / 2, Width: ART_SIZE, Height: ART_SIZE })
-        .ok()?;
-    let pixels = decoder
-        .GetPixelDataTransformedAsync(
-            BitmapPixelFormat::Bgra8,
-            BitmapAlphaMode::Premultiplied,
-            &transform,
-            ExifOrientationMode::RespectExifOrientation,
-            ColorManagementMode::DoNotColorManage,
-        )
-        .and_then(|op| op.get())
-        .and_then(|provider| provider.DetachPixelData())
-        .map_err(|e| tracing::debug!(error = %e, "album art did not decode"))
-        .ok()?;
-    let pixels = pixels.to_vec();
-    (pixels.len() == (ART_SIZE * ART_SIZE * 4) as usize).then_some((pixels, ART_SIZE, ART_SIZE))
+    super::image::square(&stream, ART_SIZE)
 }
 
 /// The name the Start menu shows for the app with this user model id

@@ -207,18 +207,30 @@ fn cached(key: &str, load: impl FnOnce() -> Option<AppIcon>) -> Option<Rc<AppIco
 }
 
 fn from_shell(parsing_name: &str) -> Option<AppIcon> {
+    let (pixels, width, height) = shell_pixels(parsing_name, ICON_PX)?;
+    from_pixels(pixels, width, height, None)
+}
+
+pub(super) fn sender_pixels(id: &str) -> Option<(Vec<u8>, u32, u32)> {
+    if id.is_empty() || id.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    let (pixels, w, h) = shell_pixels(&format!(r"shell:AppsFolder\{id}"), 48)?;
+    Some((split_alpha(pixels).0, w as u32, h as u32))
+}
+
+fn shell_pixels(parsing_name: &str, size: i32) -> Option<(Vec<u8>, i32, i32)> {
     // SAFETY: `parsing_name` outlives the call. `GetImage` hands back a
     // bitmap this process owns; it is read and then freed below.
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(parsing_name), None).ok()?;
         let color = factory
-            .GetImage(SIZE { cx: ICON_PX, cy: ICON_PX }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
             .ok()?;
         let pixels = read_pixels(color);
         let _ = DeleteObject(color);
-        let (pixels, width, height) = pixels?;
-        from_pixels(pixels, width, height, None)
+        pixels
     }
 }
 

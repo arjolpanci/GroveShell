@@ -28,6 +28,7 @@ mod frame_clock;
 pub(crate) use groveshell_ui_kit::{canvas, gpu};
 mod hotplug;
 mod last_seen;
+mod image;
 mod media;
 pub(crate) use groveshell_ui_kit::glyph;
 pub(crate) use groveshell_ui_kit::icons;

@@ -1,6 +1,7 @@
 //! Clock banners and the calendar share one Windows history.
 pub(super) mod banners;
 mod source;
+mod icons;
 mod scroll;
 
 use std::cell::RefCell;
@@ -165,6 +166,7 @@ enum Pending {
 
 #[derive(Default)]
 struct Feed {
+    icons: icons::Cache,
     pending: Option<Pending>,
     refresh: Option<Instant>,
     items: Vec<Item>,
@@ -306,7 +308,11 @@ impl Feed {
                 }
                 let list = op.GetResults()?;
                 let count = list.Size()?;
-                let items: Vec<_> = list.into_iter().filter_map(|n| item(n).ok()).collect();
+                let items: Vec<_> = list.into_iter().filter_map(|n| {
+                    let row = item(n.clone()).ok()?;
+                    self.icons.request(&row.app_id, || n.AppInfo()?.DisplayInfo());
+                    Some(row)
+                }).collect();
                 Ok(self.replace_items(items, count))
             }
             None if self.refresh.is_some_and(|t| Instant::now() >= t) => {
@@ -356,12 +362,13 @@ fn update(hwnd: HWND, action: impl FnOnce(&mut Feed) -> Result<bool>) {
         };
         true
     });
+    let changed = feed.icons.poll() || changed;
     if !STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.calendar_open)) {
         return;
     }
     // SAFETY: the calendar owns this timer throughout its open lifetime.
     unsafe {
-        if feed.pending.is_some() {
+        if feed.pending.is_some() || feed.icons.busy() {
             SetTimer(hwnd, TIMER, 150, None);
         } else if feed.refresh.is_some() {
             SetTimer(hwnd, TIMER, 2000, None);
@@ -714,8 +721,11 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             };
             c.set_font_size(typography::CAPTION_PX);
             c.set_text_color(COLORREF(color::text_muted()));
+            let icon = icons::bounds(row, l.dpi);
+            f.icons.paint(c, icon, &n.app_id);
             c.text(
                 RECT {
+                    left: icon.right + scaled(6, l.dpi),
                     top,
                     bottom: top + h / 2,
                     ..body
