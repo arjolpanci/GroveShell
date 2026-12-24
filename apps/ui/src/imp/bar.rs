@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SetWindowPos,
 };
 
-use super::icons::{battery_icon, draw_icon, volume_icon, Icon};
+use super::icons::{draw_icon, volume_icon, Icon};
 use super::quick_settings::{battery_status, get_mute, get_volume_percent, toggle_quick_settings};
 use super::overview::OverviewMode;
 use super::state::STATE;
@@ -71,11 +71,11 @@ const QS_PILL_HEIGHT: i32 = 20;
 const QS_PILL_PADDING_X: i32 = 8;
 pub(super) const QS_ICON_SIZE: i32 = 15;
 const QS_ICON_GAP: i32 = 10;
-// Reserve room for the widest reading including a charging bolt. Text
-// follows DPI alone, so shortening the bar must not shrink this space.
-const BATTERY_LABEL_WIDTH: i32 = 62;
+// The reading and charging mark share one stable battery silhouette.
+const BATTERY_WIDTH: i32 = 36;
+const BATTERY_HEIGHT: i32 = 16;
 pub(super) const QS_PILL_RADIUS: i32 = 10;
-const QS_PILL_RIGHT_MARGIN: i32 = 10;
+const QS_PILL_RIGHT_MARGIN: i32 = 2;
 
 /// Opacity of the bar's hover plate on the Direct2D path. The GDI painter
 /// draws it opaque because it has no choice; over the Acrylic backdrop a
@@ -137,7 +137,7 @@ pub(super) fn qs_pill_layout(bar_width: i32, dpi: u32, bar_h: i32) -> (RECT, [RE
     let gap = scaled(QS_ICON_GAP, dpi);
     let pad_x = scaled(QS_PILL_PADDING_X, dpi);
     let pill_h = scaled(QS_PILL_HEIGHT, dpi);
-    let pill_w = pad_x * 2 + icon * 3 + gap * 2 + super::state::scaled(BATTERY_LABEL_WIDTH, dpi);
+    let pill_w = pad_x * 2 + icon * 2 + gap * 2 + scaled(BATTERY_WIDTH, dpi);
     let right_margin = scaled(QS_PILL_RIGHT_MARGIN, dpi);
     let pill = RECT {
         left: bar_width - right_margin - pill_w,
@@ -151,40 +151,64 @@ pub(super) fn qs_pill_layout(bar_width: i32, dpi: u32, bar_h: i32) -> (RECT, [RE
         let left = pill.left + pad_x + i as i32 * (icon + gap);
         *slot = RECT { left, top: icon_top, right: left + icon, bottom: icon_top + icon };
     }
+    let top = (bar_h - scaled(BATTERY_HEIGHT, dpi)) / 2;
+    slots[2] = RECT { top, bottom: top + scaled(BATTERY_HEIGHT, dpi), right: pill.right - pad_x, ..slots[2] };
     (pill, slots)
 }
 
 fn battery_label(status: Option<(u8, bool)>) -> String {
-    match status {
-        Some((percent, true)) => format!("{percent}% \u{26A1}\u{FE0E}"),
-        Some((percent, false)) => format!("{percent}%"),
-        None => "AC power".into(),
-    }
+    status.map(|(pct, _)| pct.min(100).to_string()).unwrap_or_else(|| "AC".into())
 }
 
 pub(super) fn paint_battery(
     c: &mut impl super::canvas::Canvas,
-    pill: RECT,
     slot: RECT,
     status: Option<(u8, bool)>,
     dpi: u32,
 ) {
-    let color = COLORREF(super::design::color::text());
-    let left = if let Some((percent, _)) = status {
-        // Keep the fill level visible while the separate bolt shows charging.
-        c.icon_colored(slot, battery_icon(percent, false), color);
-        slot.right + super::state::scaled(3, dpi)
-    } else {
-        slot.left
+    use super::design::color;
+    let s = |n| scaled(n, dpi);
+    let label = battery_label(status);
+    let text = COLORREF(color::text());
+    c.set_font_size(scaled(12, 96));
+    let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    let Some((pct, charging)) = status else {
+        c.set_text_color(text);
+        c.text(slot, &label, flags);
+        return;
     };
-    let label = RECT {
-        left,
-        top: 0,
-        right: pill.right - scaled(QS_PILL_PADDING_X, dpi),
-        bottom: pill.top + pill.bottom,
-    };
-    c.set_text_color(color);
-    c.text(label, &battery_label(status), DT_VCENTER | DT_SINGLELINE);
+    let body = RECT { right: slot.right - s(3), ..slot };
+    let mid = (body.top + body.bottom) / 2;
+    let terminal = RECT { left: body.right + s(1), top: mid - s(3), right: slot.right, bottom: mid + s(3) };
+    let tint = charging && !groveshell_ui_kit::runtime::high_contrast();
+    let fill = if tint { COLORREF(color::rgb(0x56DB83)) } else { text };
+    let ink = if tint { COLORREF(0) } else { COLORREF(color::surface_base()) };
+    c.fill_round_rect(terminal, s(1), fill);
+    // Keep digits legible across the entire range. The dim portion and
+    // charge fill share the same contrasting foreground.
+    c.fill_round_rect(body, s(4), if tint { COLORREF(color::rgb(0x59AF76)) } else { COLORREF(color::text_muted()) });
+    if pct > 0 {
+        let right = body.left + ((body.right - body.left) * i32::from(pct.min(100)) + 50) / 100;
+        if right > body.left {
+            c.push_clip(RECT { right, ..body });
+            c.fill_round_rect(body, s(4), fill);
+            c.pop_clip();
+        }
+    }
+    c.set_text_color(ink);
+    let mut digits = body;
+    if charging {
+        let size = s(11);
+        digits.right -= size;
+        let bolt = RECT { left: digits.right - s(1), right: body.right - s(1), top: mid - size / 2, bottom: mid - size / 2 + size };
+        if super::design::typography::icon_font_available() {
+            c.glyph(bolt, "\u{E945}");
+        } else {
+            c.text(bolt, "\u{26A1}\u{FE0E}", flags);
+        }
+        if pct >= 100 { c.set_font_size(scaled(11, 96)); }
+    }
+    c.text(digits, &label, flags);
 }
 
 /// Hit-test region for the painted (not native controls — there isn't
@@ -609,7 +633,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
             let vol_icon = volume_icon(get_mute().unwrap_or(false), get_volume_percent().unwrap_or(0));
             draw_icon(hdc, slots[1], vol_icon, glyph_color);
             paint_battery(
-                &mut super::canvas::GdiCanvas::new(hdc, dpi), pill, slots[2], battery_status(), dpi,
+                &mut super::canvas::GdiCanvas::new(hdc, dpi), slots[2], battery_status(), dpi,
             );
 
             if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
@@ -976,6 +1000,57 @@ mod tests {
     }
 
     #[test]
+    fn battery_readings_stay_inside_the_icon_on_the_fallback_renderer() {
+        use windows::Win32::Graphics::Gdi::{CreateDIBSection, GdiFlush, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS};
+
+        for dpi in [96, 120, 144, 192, 240] {
+            let width = scaled(64, dpi);
+            let height = scaled(24, dpi);
+            let battery = qs_pill_layout(width, dpi, height).1[2];
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: this test owns the memory DC and DIB. Copy the pixels
+            // after flushing GDI, then deselect the bitmap before deleting it.
+            let render = |status| unsafe {
+                let dc = CreateCompatibleDC(None);
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let old = SelectObject(dc, bitmap);
+                let len = (width * height) as usize;
+                std::ptr::write_bytes(bits.cast::<u32>(), 0, len);
+                SetBkMode(dc, TRANSPARENT);
+                paint_battery(&mut super::super::canvas::GdiCanvas::new(dc, dpi), battery, status, dpi);
+                let _ = GdiFlush();
+                let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), len).to_vec();
+                SelectObject(dc, old);
+                let _ = DeleteObject(bitmap);
+                let _ = DeleteDC(dc);
+                pixels
+            };
+            let charged = render(Some((100, true)));
+            let ordinary = render(Some((100, false)));
+            assert!(charged != ordinary);
+            for image in [charged, ordinary, render(Some((7, false))), render(Some((54, true)))] {
+                for (i,pixel) in image.into_iter().enumerate() {
+                    if pixel != 0 {
+                        let (x,y) = (i as i32 % width, i as i32 / width);
+                        assert!((battery.left..battery.right).contains(&x) && (battery.top..battery.bottom).contains(&y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hover_only_changes_pixels_in_the_target_workspace() {
         use windows::Win32::Graphics::Gdi::{CreateDIBSection, GdiFlush, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS};
 
@@ -1053,21 +1128,24 @@ mod tests {
     }
 
     #[test]
-    fn battery_label_shows_the_level_and_only_marks_active_charging() {
-        assert_eq!(battery_label(None), "AC power");
-        assert_eq!(battery_label(Some((0, false))), "0%");
-        assert_eq!(battery_label(Some((57, false))), "57%");
-        assert_eq!(battery_label(Some((100, true))), "100% \u{26A1}\u{FE0E}");
+    fn battery_reading_fits_inside_the_icon_even_while_charging() {
+        assert_eq!(battery_label(None), "AC");
+        assert_eq!(battery_label(Some((0, false))), "0");
+        assert_eq!(battery_label(Some((57, false))), "57");
+        assert_eq!(battery_label(Some((100, true))), "100");
     }
 
     #[test]
-    fn battery_label_stays_inside_the_control_center_target() {
+    fn battery_ends_at_the_pill_padding_without_a_spare_label_slot() {
         for dpi in [96, 120, 144, 192, 240] {
-            let h = scaled(32, dpi);
+            let h = scaled(24, dpi);
             let (pill, slots) = qs_pill_layout(3840, dpi, h);
-            let end = pill.right - scaled(QS_PILL_PADDING_X, dpi);
-            assert_eq!(end - slots[2].right, super::super::state::scaled(BATTERY_LABEL_WIDTH, dpi));
-            for x in [slots[2].right, end - 1] {
+            let battery = slots[2];
+            assert_eq!(battery.right, pill.right - scaled(QS_PILL_PADDING_X, dpi));
+            assert_eq!(battery.right - battery.left, scaled(BATTERY_WIDTH, dpi));
+            assert!((3840 - battery.right - scaled(10, dpi)).abs() <= 1);
+            assert!((battery.top + battery.bottom - h).abs() <= 1);
+            for x in [battery.left, battery.right - 1] {
                 assert!(region_at(x, dpi, 3840, h, Controls::new(false, true), 0) == Some(BarRegion::QsPill));
             }
         }

@@ -36,7 +36,7 @@ use super::canvas::Canvas;
 use groveshell_ui_kit::hover;
 use super::control_state::{self, Action};
 use super::devices;
-use super::icons::{battery_icon, volume_icon, Icon};
+use super::icons::{volume_icon, Icon};
 use super::overview::close_overview;
 pub(crate) use super::qs_layout::{QS_MAX_HEIGHT, QS_WIDTH};
 use super::qs_layout::{layout, rect_of, Page, PanelLayout, Presence, Target, Toggle, MAX_NETWORK_ROWS};
@@ -504,6 +504,31 @@ fn paint_page(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snapsho
 }
 
 
+// Draw the battery body around the text row's midpoint. Font icon
+// bearings vary by Windows build and can put the glyph below the label.
+fn battery_footer_rects(row: RECT, dpi: u32) -> (RECT, RECT) {
+    let s = |n| scaled(n, dpi);
+    let height = s(12);
+    let top = row.top + (row.bottom - row.top - height) / 2;
+    let icon = RECT { left: row.left, right: row.left + s(23), top, bottom: top + height };
+    let label = RECT { left: icon.right + s(8), ..row };
+    (icon, label)
+}
+
+fn paint_footer_battery(c: &mut dyn Canvas, icon: RECT, dpi: u32, detail: Option<&BatteryDetail>, color: COLORREF) {
+    let s = |n| scaled(n, dpi);
+    let mid = (icon.top + icon.bottom) / 2;
+    let body = RECT { right: icon.right - s(3), ..icon };
+    c.fill_round_rect(RECT { left: body.right + s(1), top: mid - s(2), right: icon.right, bottom: mid + s(2) }, s(1), color);
+    c.stroke_round_rect(body, s(3), color, s(1) as f32);
+    let left = body.left + s(2);
+    let pct = detail.map_or(100, |d| i32::from(d.percent.min(100)));
+    let width = ((body.right - left - s(2)) * pct + 50) / 100;
+    if width > 0 {
+        c.fill_round_rect(RECT { left, top: body.top + s(2), right: left + width, bottom: body.bottom - s(2) }, s(1), color);
+    }
+}
+
 fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
     let s = |v: i32| scaled(v, dpi);
     let text = COLORREF(super::design::color::text());
@@ -609,14 +634,13 @@ fn paint_home(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_
         let detail = battery_detail();
         let low = detail.as_ref().is_some_and(|d| !d.charging && d.percent <= QS_LOW_BATTERY_PERCENT);
         let color = if low { COLORREF(0x004040FF) } else if detail.is_none() { muted } else { text };
-        let mid = (r.top + r.bottom) / 2;
-        let icon_size = s(QS_ICON_SIZE);
-        let icon_rect = RECT { left: r.left, top: mid - icon_size / 2, right: r.left + icon_size, bottom: mid - icon_size / 2 + icon_size };
-        let (pct, charging) = detail.as_ref().map(|d| (d.percent, d.charging)).unwrap_or((100, false));
-        c.icon_colored(icon_rect, battery_icon(pct, charging), color);
+        let (icon, label) = battery_footer_rects(r, dpi);
+        paint_footer_battery(c, icon, dpi, detail.as_ref(), color);
         c.set_text_color(color);
+        // Media and slider labels change the current canvas font.
+        c.set_font_size(super::design::typography::BODY_PX);
         c.text(
-            RECT { left: icon_rect.right + s(10), ..r },
+            label,
             &battery_line(detail.as_ref()),
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
@@ -1755,6 +1779,19 @@ mod tests {
         assert_ne!(button_at(144, r.left + 1, r.top + 1).unwrap(), press);
         devices::enter(Page::Home);
         INTERACTION.with(|i| i.borrow_mut().page = Page::Home);
+    }
+
+    #[test]
+    fn footer_battery_and_label_share_a_center_at_fractional_scales() {
+        for dpi in [96, 120, 144, 168, 192, 240] {
+            for height in [31, 32, 37] {
+                let row = RECT { left: 10, top: 17, right: 350, bottom: 17 + scaled(height, dpi) };
+                let (icon, text) = battery_footer_rects(row, dpi);
+                assert!((icon.top + icon.bottom - text.top - text.bottom).abs() <= 1);
+                assert_eq!(text.left - icon.right, scaled(8, dpi));
+                assert!(icon.top >= row.top && icon.bottom <= row.bottom);
+            }
+        }
     }
 
     #[test]

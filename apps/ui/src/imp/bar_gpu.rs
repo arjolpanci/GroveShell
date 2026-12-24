@@ -204,7 +204,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             glyph(ctx, slots[1], g);
         }
         super::bar::paint_battery(
-            &mut super::canvas::D2DCanvas::new(ctx, dpi), pill, slots[2], battery, dpi,
+            &mut super::canvas::D2DCanvas::new(ctx, dpi), slots[2], battery, dpi,
         );
 
         if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
