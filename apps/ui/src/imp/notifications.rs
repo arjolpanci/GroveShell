@@ -2,6 +2,8 @@
 mod scroll;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Foundation::{AsyncStatus, Collections::IVectorView, IAsyncOperation};
@@ -223,7 +225,36 @@ fn item(n: UserNotification) -> Result<Item> {
     })
 }
 
+// Some Windows hosts reject ClearNotifications even though the same
+// listener can dismiss individual toasts. Keep going past stale IDs.
+fn dismiss_ids(ids: Vec<u32>, mut remove: impl FnMut(u32) -> bool) -> HashSet<u32> {
+    ids.into_iter().filter(|&id| remove(id)).collect()
+}
+
+fn clear_in_background(ids: Vec<u32>) -> std::io::Result<Receiver<HashSet<u32>>> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("clear-notifications".into())
+        .spawn(move || {
+            // SAFETY: this new thread owns its COM apartment and listener.
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                return;
+            }
+            if let Ok(listener) = Listener::Current() {
+                let removed = dismiss_ids(ids, |id| listener.RemoveNotification(id).is_ok());
+                // Closing the calendar drops this receiver. A reopened feed
+                // will load current Windows state independently.
+                let _ = tx.send(removed);
+            }
+            // SAFETY: the listener has dropped. Balance the successful initialization.
+            unsafe { CoUninitialize() };
+        })?;
+    Ok(rx)
+}
+
 enum Pending {
+    Clear(Receiver<HashSet<u32>>),
     Permission(IAsyncOperation<Access>),
     List(IAsyncOperation<IVectorView<UserNotification>>),
 }
@@ -299,7 +330,7 @@ impl Feed {
             _ => {
                 self.items.clear();
                 self.clamp_view();
-                self.message = "Access denied · Use Win+N";
+                self.message = "Notification access denied";
             }
         }
         Ok(())
@@ -330,7 +361,7 @@ impl Feed {
         let message = if count == 0 {
             "No new notifications"
         } else {
-            "Open Win+N for all notifications"
+            "Unable to display notifications"
         };
         let changed = self.items != items || self.message != message;
         if changed {
@@ -345,6 +376,18 @@ impl Feed {
     // Poll only while open. GetResults never waits on the UI thread.
     fn advance(&mut self) -> Result<bool> {
         match &self.pending {
+            Some(Pending::Clear(rx)) => {
+                let removed = match rx.try_recv() {
+                    Ok(ids) => ids,
+                    Err(TryRecvError::Empty) => return Ok(false),
+                    Err(TryRecvError::Disconnected) => HashSet::new(),
+                };
+                self.removed(|id| removed.contains(&id));
+                if !self.items.is_empty() {
+                    self.error = Some("Couldn't clear all notifications");
+                }
+                Ok(true)
+            }
             Some(Pending::Permission(op)) => {
                 if op.Status()? == AsyncStatus::Started {
                     return Ok(false);
@@ -404,7 +447,7 @@ fn update(hwnd: HWND, action: impl FnOnce(&mut Feed) -> Result<bool>) {
     let mut feed = FEED.with(|f| f.take());
     let changed = action(&mut feed).unwrap_or_else(|_| {
         feed = Feed {
-            message: "Notifications unavailable · Use Win+N",
+            message: "Notifications unavailable",
             ..Default::default()
         };
         true
@@ -493,6 +536,9 @@ fn dismiss_rect(row: RECT, dpi: u32) -> RECT {
 pub(super) fn hit(l: &CalLayout, x: i32, y: i32) -> Option<Target> {
     FEED.with(|f| {
         let f = f.borrow();
+        if f.clearing() {
+            return None;
+        }
         if !f.items.is_empty() && calendar::contains(clear_rect(l), x, y) {
             return Some(Target::Clear);
         }
@@ -523,7 +569,7 @@ pub(super) fn hit(l: &CalLayout, x: i32, y: i32) -> Option<Target> {
 
 pub(super) fn tip(target: Option<Target>) -> String {
     match target {
-        Some(Target::Clear) => "Clear all Windows notifications".into(),
+        Some(Target::Clear) => "Clear all listed notifications".into(),
         Some(Target::Dismiss(_)) => "Dismiss notification".into(),
         Some(Target::Row(id)) => FEED.with(|f| {
             f.borrow()
@@ -538,10 +584,29 @@ pub(super) fn tip(target: Option<Target>) -> String {
 }
 
 impl Feed {
-    fn removed(&mut self, id: Option<u32>) {
+    fn clearing(&self) -> bool {
+        matches!(self.pending, Some(Pending::Clear(_)))
+    }
+
+    fn clear(&mut self, start: impl FnOnce(Vec<u32>) -> std::io::Result<Receiver<HashSet<u32>>>) {
+        if self.clearing() || self.items.is_empty() {
+            return;
+        }
+        // Freeze the whole list at click time, including scrolled-out rows.
+        // Replacing a pending list prevents stale rows from reappearing.
+        match start(self.items.iter().map(|n| n.id).collect()) {
+            Ok(rx) => {
+                self.pending = Some(Pending::Clear(rx));
+                self.error = None;
+            }
+            Err(_) => self.error = Some("Couldn't clear notifications"),
+        }
+    }
+
+    fn removed(&mut self, dismissed: impl Fn(u32) -> bool) {
         // Discard any snapshot requested before Windows accepted the action.
         self.pending = None;
-        self.items.retain(|n| id.is_some_and(|id| id != n.id));
+        self.items.retain(|n| !dismissed(n.id));
         self.clamp_view();
         self.refresh = Some(Instant::now() + Duration::from_secs(2));
         if self.items.is_empty() {
@@ -584,32 +649,31 @@ pub(super) fn click(hwnd: HWND, target: Target) {
             {
                 calendar::hide_calendar(false);
             } else {
-                FEED.with(|f| f.borrow_mut().error = Some("Can't open app - use Win+N"));
+                FEED.with(|f| f.borrow_mut().error = Some("Can't open app"));
                 // SAFETY: hwnd belongs to this calendar message.
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
         }
-        Target::Dismiss(_) | Target::Clear => {
-            let id = if let Target::Dismiss(id) = target {
-                Some(id)
+        Target::Clear => update(hwnd, |feed| {
+            feed.clear(clear_in_background);
+            Ok(true)
+        }),
+        Target::Dismiss(id) => update(hwnd, |feed| {
+            if feed.clearing() || !feed.items.iter().any(|n| n.id == id) {
+                return Ok(false);
+            }
+            if Listener::Current()
+                .and_then(|l| l.RemoveNotification(id))
+                .is_ok()
+            {
+                feed.removed(|n| n == id);
             } else {
-                None
-            };
-            update(hwnd, |feed| {
-                let result = Listener::Current().and_then(|listener| match id {
-                    Some(id) => listener.RemoveNotification(id),
-                    None => listener.ClearNotifications(),
-                });
-                if result.is_ok() {
-                    feed.removed(id);
-                } else {
-                    feed.error = Some("Can't dismiss - use Win+N");
-                }
-                Ok(true)
-            });
-        }
+                feed.error = Some("Couldn't dismiss notification");
+            }
+            Ok(true)
+        }),
         _ => {}
     }
 }
@@ -704,7 +768,9 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
             f.error.unwrap_or(&title),
             flags,
         );
-        if count > 0 {
+        if f.clearing() {
+            c.text(clear, "Clearing…", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else if count > 0 {
             calendar::highlight(c, clear, l.dpi, Target::Clear);
             c.text(clear, "Clear all", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
@@ -833,7 +899,7 @@ mod tests {
         feed.replace_items(vec![], 0);
         assert_eq!(feed.message, "No new notifications");
         feed.replace_items(vec![], 1);
-        assert!(feed.message.contains("Win+N"));
+        assert_eq!(feed.message, "Unable to display notifications");
     }
 
     #[test]
@@ -864,12 +930,77 @@ mod tests {
                 summary: "Hello".into(),
             });
         }
-        feed.removed(Some(17));
+        feed.removed(|id| id == 17);
         assert_eq!(feed.items.len(), 1);
         assert_eq!(feed.items[0].id, 42);
-        feed.removed(None);
+        assert!(feed.error.is_none());
+    }
+
+    #[test]
+    fn clear_all_continues_after_failure_and_retries_only_remaining_rows() {
+        let mut feed = populated(12);
+        feed.scroll.offset = 3.0;
+        feed.expansion.expanded = true;
+        let (tx, rx) = mpsc::channel();
+        let mut calls = Vec::new();
+        feed.clear(|ids| {
+            let removed = dismiss_ids(ids, |id| {
+                calls.push(id);
+                id != 9
+            });
+            tx.send(removed).unwrap();
+            Ok(rx)
+        });
+        feed.clear(|_| panic!("duplicate batch"));
+        assert!(feed.advance().unwrap());
+        assert_eq!(calls, (1..=12).rev().collect::<Vec<_>>());
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].id, 9);
+        assert!(feed.error.is_some());
+        assert_eq!(feed.scroll.offset, 0.0);
+        assert!(!feed.expansion.expanded);
+        assert!(feed.refresh.is_some());
+        feed.clear(|ids| {
+            assert_eq!(ids, [9]);
+            let (tx, rx) = mpsc::channel();
+            tx.send(dismiss_ids(ids, |_| true)).unwrap();
+            Ok(rx)
+        });
+        assert!(feed.advance().unwrap());
+        assert!(feed.error.is_none());
         assert!(feed.items.is_empty());
         assert_eq!(feed.message, "No new notifications");
+    }
+
+    #[test]
+    fn clear_targets_only_the_snapshot_at_click_time() {
+        let mut feed = populated(3);
+        let (tx, rx) = mpsc::channel();
+        let mut windows = HashSet::from([1, 2, 3]);
+        feed.clear(|ids| {
+            windows.remove(&2); // Dismissed elsewhere before the worker runs.
+            windows.insert(4); // A new toast arrived.
+            tx.send(dismiss_ids(ids, |id| windows.remove(&id))).unwrap();
+            Ok(rx)
+        });
+        assert!(feed.advance().unwrap());
+        assert_eq!(windows, HashSet::from([4]));
+        assert!(feed.replace_items(windows.into_iter().map(sample).collect(), 1));
+        assert_eq!(feed.items[0].id, 4);
+        assert!(feed.error.is_none());
+    }
+
+    #[test]
+    fn failed_clear_worker_leaves_rows_available_for_retry() {
+        let mut feed = populated(3);
+        let (tx, rx) = mpsc::channel();
+        feed.clear(|_| Ok(rx));
+        assert!(!feed.advance().unwrap());
+        drop(tx);
+        assert!(feed.advance().unwrap());
+        assert!(!feed.clearing());
+        assert!(feed.error.is_some());
+        assert_eq!(feed.items.len(), 3);
     }
 
     #[test]
