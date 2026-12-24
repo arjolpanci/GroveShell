@@ -65,6 +65,10 @@ Click the gear in Control Center to open **Settings**. Adjust transparency
 and gloss in **Appearance**, turn on reduced motion in **Activities**,
 or check for updates in **About**.
 
+Under **Settings → Appearance → Scaling**, **Auto** follows each monitor's
+Windows scale. Turn it off to adjust the dock, Activities and search from
+80% to 150% of that scale. Turning Auto back on restores Windows scaling.
+
 Choose **Home → Quit** to restore the Windows taskbar, windows and gestures.
 Workspace assignments reset when you quit.
 

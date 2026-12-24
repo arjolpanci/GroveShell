@@ -38,7 +38,19 @@ pub(crate) struct MonitorInfo {
 // display snapshot separate so drawing and hit testing use the same metrics
 // without enumerating displays or re-entering AppState on pointer movement.
 thread_local! {
+    static OVERVIEW_SCALE: std::cell::Cell<u16> = const { std::cell::Cell::new(100) };
     static LAYOUT_DISPLAYS: std::cell::RefCell<Vec<MonitorInfo>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn set_overview_scale(appearance: &groveshell_config::AppearanceConfig) -> bool {
+    let percent = appearance.overview_scale();
+    OVERVIEW_SCALE.with(|scale| scale.replace(percent) != percent)
+}
+
+/// The adjustment is relative to each display. Keep the native DPI in
+/// the snapshot for the top bar and for detecting Windows scale changes.
+pub(super) fn overview_dpi(native: u32) -> u32 {
+    OVERVIEW_SCALE.with(|scale| (native * u32::from(scale.get()) + 50) / 100)
 }
 
 pub(super) fn set_layout_displays(displays: &[MonitorInfo]) {
@@ -53,7 +65,7 @@ pub(super) fn layout_metrics(device: &str) -> Option<(RECT, u32)> {
 }
 
 pub(super) fn monitor_dpi(device: &str) -> u32 {
-    layout_metrics(device).map_or(96, |(_, dpi)| dpi)
+    overview_dpi(layout_metrics(device).map_or(96, |(_, dpi)| dpi))
 }
 
 /// Enumerates real monitors via `EnumDisplayMonitors`, falling back to
@@ -243,6 +255,32 @@ mod tests {
             dpi: 96,
             device_name: device_name.to_string(),
         }
+    }
+
+    #[test]
+    fn manual_scale_preserves_display_differences_and_the_native_bar() {
+        use crate::imp::{dock, overview, search::panel, state};
+        let primary = fake("external", 0);
+        let mut laptop = fake("laptop", -1920);
+        laptop.dpi = 192;
+        set_layout_displays(&[primary, laptop]);
+        let mut prefs = groveshell_config::AppearanceConfig::default();
+        for (manual, expected) in [(Some(125), 240), (Some(80), 154), (None, 192)] {
+            prefs.overview_scale_percent = manual;
+            assert!(set_overview_scale(&prefs));
+            assert!(!set_overview_scale(&prefs));
+            assert_eq!(monitor_dpi("laptop"), expected);
+            assert_eq!(monitor_dpi("external"), expected / 2);
+            let input = overview::layout_input("laptop").unwrap();
+            assert_eq!(input.dpi, expected);
+            assert_eq!(input.work_area.top, state::scaled(state::bar_height_config(), 192) as f64);
+            let (_, slots, _) = dock::dock_layout("laptop", 1, 1);
+            assert_eq!(slots[0].right - slots[0].left, state::scaled(state::dock_config().0, expected));
+            let search = panel::panel_layout("laptop", &Default::default());
+            assert_eq!(search.query.bottom - search.query.top, state::scaled(44, expected));
+            assert!(search.panel.top >= input.work_area.top as i32);
+        }
+        set_layout_displays(&[]);
     }
 
     #[test]

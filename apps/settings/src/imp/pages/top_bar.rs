@@ -11,6 +11,8 @@ const BAR_BLUR: u32 = 2;
 const FLYOUT_BLUR: u32 = 3;
 const ALL_MONITORS: u32 = 4;
 const RESET: u32 = 5;
+const AUTO_SCALE: u32 = 6;
+const SCALE: u32 = 7;
 // Each group reserves its base for the override switch and +1/+2 for sliders.
 const SHARED: u32 = 10;
 const BAR: u32 = 20;
@@ -62,7 +64,29 @@ fn cards_for(a: &AppearanceConfig) -> Vec<Card> {
         "Blur Control Center and calendar",
         !g.disable_flyout_blur,
     ));
-    let mut cards = vec![Card::with_caption("Shared appearance", shared)];
+    let auto = a.overview_scale_percent.is_none();
+    let mut scaling = vec![
+        Row::new(AUTO_SCALE, "Auto")
+            .with_glyph(glyph::RESIZE)
+            .with_description("Use each monitor's Windows scale for the dock, Activities and search.")
+            .with_control(Control::Toggle { on: auto }),
+    ];
+    if !auto {
+        scaling.push(
+            Row::new(SCALE, "Scale relative to Windows")
+                .with_glyph(glyph::RESIZE)
+                .with_control(Control::Slider {
+                    value: a.overview_scale() as f32,
+                    min: AppearanceConfig::MIN_SCALE as f32,
+                    max: AppearanceConfig::MAX_SCALE as f32,
+                    unit: "%",
+                }),
+        );
+    }
+    let mut cards = vec![
+        Card::with_caption("Scaling", scaling),
+        Card::with_caption("Shared appearance", shared),
+    ];
     for (id, name, custom) in [
         (BAR, "Top bar", g.bar),
         (CONTROL, "Control Center", g.control_center),
@@ -121,6 +145,9 @@ fn panel(g: &mut GlassTheme, id: u32) -> Option<&mut Option<Glass>> {
 fn activate(a: &mut AppearanceConfig, id: u32) {
     let g = &mut a.glass;
     match id {
+        AUTO_SCALE => {
+            a.overview_scale_percent = a.overview_scale_percent.is_none().then_some(100);
+        }
         ALL_MONITORS => {
             a.clock_and_controls_on_all_monitors = !a.clock_and_controls_on_all_monitors;
         }
@@ -140,6 +167,13 @@ fn activate(a: &mut AppearanceConfig, id: u32) {
 }
 
 fn set_value(a: &mut AppearanceConfig, id: u32, value: f32) {
+    if id == SCALE {
+        if let Some(percent) = &mut a.overview_scale_percent {
+            *percent = (value.round() as u16)
+                .clamp(AppearanceConfig::MIN_SCALE, AppearanceConfig::MAX_SCALE);
+        }
+        return;
+    }
     if id == HEIGHT {
         a.top_bar_height = value.round() as u32;
         return;
@@ -176,6 +210,23 @@ impl Page for TopBarPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaling_starts_automatic_and_manual_values_stay_in_range() {
+        let mut a = AppearanceConfig::default();
+        assert_eq!(cards_for(&a)[0].rows.len(), 1);
+        assert!(matches!(cards_for(&a)[0].rows[0].control, Control::Toggle { on: true }));
+        activate(&mut a, AUTO_SCALE);
+        assert_eq!(a.overview_scale_percent, Some(100));
+        assert_eq!(cards_for(&a)[0].rows[1].id, SCALE);
+        for (value, expected) in [(25.0, 80), (124.8, 125), (500.0, 150)] {
+            set_value(&mut a, SCALE, value);
+            assert_eq!(a.overview_scale_percent, Some(expected));
+        }
+        activate(&mut a, AUTO_SCALE);
+        set_value(&mut a, SCALE, 110.0);
+        assert_eq!(a.overview_scale_percent, None);
+    }
+
     #[test]
     fn shared_sliders_preserve_custom_panels_and_reset_leaves_layout_alone() {
         let mut a = AppearanceConfig::default();

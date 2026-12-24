@@ -66,7 +66,7 @@ pub(super) fn refresh(hwnd: HWND) {
         match reconcile_monitors(HINSTANCE(module.0), &monitors) {
             Ok(()) => {
                 let rescaled: Vec<_> = monitors.iter().filter(|m| {
-                    super::monitors::monitor_dpi(&m.device_name) != m.dpi
+                    super::monitors::layout_metrics(&m.device_name).is_some_and(|(_, dpi)| dpi != m.dpi)
                 }).collect();
                 super::monitors::set_layout_displays(&monitors);
                 super::refresh_desktop_docks(&monitors);

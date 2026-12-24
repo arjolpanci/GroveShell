@@ -79,6 +79,7 @@ fn load_valid_toml_matches_the_documented_example() {
     let config = load(file.path()).expect("valid example config should load");
 
     assert_eq!(config.schema_version, 1);
+    assert_eq!(config.appearance.overview_scale_percent, None);
     assert!(config.appearance.clock_and_controls_on_all_monitors);
     assert!(!config.general.start_with_windows);
     assert_eq!(config.general.workspace_backend, "managed");
@@ -126,6 +127,7 @@ fn save_then_load_round_trips_exactly() {
     let mut config = Config::default();
     config.general.start_with_windows = true;
     config.appearance.animation_scale = 0.5;
+    config.appearance.overview_scale_percent = Some(125);
     config.appearance.clock_and_controls_on_all_monitors = false;
     config.appearance.glass.shared.gloss = 80;
     config.appearance.glass.bar = Some(groveshell_config::Glass { transparency: 65, gloss: 20 });

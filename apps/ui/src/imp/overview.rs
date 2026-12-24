@@ -787,8 +787,9 @@ pub(crate) fn progress(monitor: &str) -> f64 {
 /// when the monitor has vanished mid-frame (hotplug race) — the caller
 /// skips the frame, the same race `card_layout`'s fallback exists for.
 pub(crate) fn layout_input(monitor: &str) -> Option<super::overview_layout::LayoutInput> {
-    let (rect, dpi) = super::monitors::layout_metrics(monitor)?;
-    let bar = scaled(super::state::bar_height_config(), dpi) as f64;
+    let (rect, native_dpi) = super::monitors::layout_metrics(monitor)?;
+    let dpi = super::monitors::overview_dpi(native_dpi);
+    let bar = scaled(super::state::bar_height_config(), native_dpi) as f64;
     let width = (rect.right - rect.left) as f64;
     let height = (rect.bottom - rect.top) as f64;
     Some(super::overview_layout::LayoutInput {
@@ -835,7 +836,8 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
     let (card_rect, _) = card_layout(monitor);
     // The overview window covers its monitor exactly, so the monitor's
     // top-left is the client origin that screen rects convert against.
-    let (monitor_rect, dpi) = super::monitors::layout_metrics(monitor).unwrap_or((RECT::default(), 96));
+    let (monitor_rect, native_dpi) = super::monitors::layout_metrics(monitor).unwrap_or((RECT::default(), 96));
+    let dpi = super::monitors::overview_dpi(native_dpi);
     let mut cards = Vec::new();
     let mut thumbs = Vec::new();
     for (page, &ws_id) in workspace_ids.iter().enumerate() {

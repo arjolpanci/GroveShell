@@ -303,10 +303,6 @@ pub(crate) fn hover(monitor: &str, x: i32, y: i32) -> bool {
     let hit = STATE.with(|s| {
         let mut state = s.borrow_mut();
         let search = &mut state.as_mut()?.overviews.get_mut(monitor)?.search;
-        let dpi = monitor_dpi(monitor);
-        if !search.is_active() && y < panel::top(dpi) {
-            return None;
-        }
         let layout = panel::panel_layout(monitor, search);
         let q = layout.query;
         if x >= q.left && x < q.right && y >= q.top && y < q.bottom {

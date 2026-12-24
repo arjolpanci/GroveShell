@@ -104,6 +104,9 @@ pub struct AppearanceConfig {
     pub top_bar_height: u32,
     pub dock_mode: String,
     pub animation_scale: f32,
+    /// Optional percentage of each display's Windows scale for Activities,
+    /// search and the dock. An absent value follows Windows automatically.
+    pub overview_scale_percent: Option<u16>,
     pub dock_icon_size: u32,
     pub dock_alignment: String,
     pub glass: GlassTheme,
@@ -119,12 +122,22 @@ pub struct AppearanceConfig {
     pub high_contrast: bool,
 }
 
+impl AppearanceConfig {
+    pub const MIN_SCALE: u16 = 80;
+    pub const MAX_SCALE: u16 = 150;
+
+    pub fn overview_scale(&self) -> u16 {
+        self.overview_scale_percent.unwrap_or(100).clamp(Self::MIN_SCALE, Self::MAX_SCALE)
+    }
+}
+
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             top_bar_height: 32,
             dock_mode: "overview".to_string(),
             animation_scale: 1.0,
+            overview_scale_percent: None,
             dock_icon_size: 44,
             dock_alignment: "center".to_string(),
             glass: GlassTheme::default(),

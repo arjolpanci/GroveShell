@@ -270,6 +270,7 @@ pub fn main() -> Result<()> {
         }
 
         let monitors = enumerate_monitors();
+        monitors::set_overview_scale(&config.appearance);
         monitors::set_layout_displays(&monitors);
         let mut bars = Vec::new();
         for monitor in &monitors {
@@ -652,7 +653,7 @@ pub fn main() -> Result<()> {
                 if let Some(dock) = desktop_dock::DockWindow::create(
                     hinstance,
                     monitor.rect,
-                    monitor.dpi,
+                    monitors::overview_dpi(monitor.dpi),
                     icon_size,
                     &dock_mode,
                 ) {
@@ -817,7 +818,7 @@ fn refresh_desktop_docks(monitors: &[monitors::MonitorInfo]) {
     let mut docks = Vec::new();
     for monitor in monitors {
         if let Some(dock) =
-            desktop_dock::DockWindow::create(hinstance, monitor.rect, monitor.dpi, icon_size, &mode)
+            desktop_dock::DockWindow::create(hinstance, monitor.rect, monitors::overview_dpi(monitor.dpi), icon_size, &mode)
         {
             docks.push(dock);
         }
@@ -1588,6 +1589,7 @@ unsafe extern "system" fn wndproc(
                 state::set_dock_config(new_config.appearance.dock_icon_size as i32, &new_config.appearance.dock_alignment);
                 state::set_dock_features(&new_config.dock);
                 state::set_bar_height_config(new_config.appearance.top_bar_height as i32);
+                let scale_changed = monitors::set_overview_scale(&new_config.appearance);
                 glass::configure(&new_config.appearance);
                 state::set_compat_a11y_config(new_config.appearance.high_contrast, &new_config.compatibility.ignore);
                 state::set_overview_appearance(new_config.appearance.overview_blur, &new_config.appearance.dock_mode);
@@ -1609,7 +1611,7 @@ unsafe extern "system" fn wndproc(
                     let st = state.as_ref();
                     (
                         st.map(|st| st.bars.iter().map(|b| (b.hwnd, b.rect)).collect::<Vec<_>>()).unwrap_or_default(),
-                        st.map(|st| st.overviews.values().map(|o| o.hwnd).collect::<Vec<_>>()).unwrap_or_default(),
+                        st.map(|st| st.overviews.iter().map(|(name, o)| (name.clone(), o.hwnd)).collect::<Vec<_>>()).unwrap_or_default(),
                         st.map(|st| st.config.appearance.top_bar_height).unwrap_or(BAR_HEIGHT as u32),
                     )
                 });
@@ -1656,7 +1658,10 @@ unsafe extern "system" fn wndproc(
                 // gate has to be cleared or the toggle would not show up
                 // until the overview window was recreated.
                 overview::invalidate_cached_overview_paints();
-                for overview_hwnd in &overviews_snapshot {
+                for (monitor, overview_hwnd) in &overviews_snapshot {
+                    if scale_changed {
+                        overview::rebuild_open_overview_pages(monitor);
+                    }
                     let _ = InvalidateRect(*overview_hwnd, None, true);
                 }
 

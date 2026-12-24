@@ -1216,7 +1216,7 @@ fn dash_anchor(monitor: &str, index: usize) -> Option<(RECT, RECT, u32)> {
         Some((ov.hwnd, *geo.icons.get(index)?))
     })?;
     let (origin, work, dpi) = screen_context(overview_hwnd);
-    Some((to_screen(icon_rect, origin), work, dpi))
+    Some((to_screen(icon_rect, origin), work, super::monitors::overview_dpi(dpi)))
 }
 
 /// Opens the window picker above the dash entry at `index`.
