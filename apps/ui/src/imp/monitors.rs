@@ -34,6 +34,28 @@ pub(crate) struct MonitorInfo {
     pub(crate) device_name: String,
 }
 
+// Layout runs inside both mutable and shared AppState borrows. Keep the
+// display snapshot separate so drawing and hit testing use the same metrics
+// without enumerating displays or re-entering AppState on pointer movement.
+thread_local! {
+    static LAYOUT_DISPLAYS: std::cell::RefCell<Vec<MonitorInfo>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn set_layout_displays(displays: &[MonitorInfo]) {
+    LAYOUT_DISPLAYS.with(|cell| cell.replace(displays.to_vec()));
+}
+
+pub(super) fn layout_metrics(device: &str) -> Option<(RECT, u32)> {
+    LAYOUT_DISPLAYS.with(|cell| {
+        let displays = cell.borrow();
+        monitor_by_device_name(&displays, device).map(|m| (m.rect, m.dpi))
+    })
+}
+
+pub(super) fn monitor_dpi(device: &str) -> u32 {
+    layout_metrics(device).map_or(96, |(_, dpi)| dpi)
+}
+
 /// Enumerates real monitors via `EnumDisplayMonitors`, falling back to
 /// a single synthetic monitor covering `GetSystemMetrics(SM_CXSCREEN
 /// /SM_CYSCREEN)` if that call somehow returns nothing (shouldn't
@@ -221,6 +243,36 @@ mod tests {
             dpi: 96,
             device_name: device_name.to_string(),
         }
+    }
+
+    #[test]
+    fn activities_dock_and_search_follow_each_display_scale() {
+        use crate::imp::{dock, overview, search::panel, state};
+
+        let mut external = fake("external", 0);
+        external.rect = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let mut laptop = fake("laptop", -2880);
+        laptop.rect = RECT { left: -2880, top: -360, right: 0, bottom: 1440 };
+        let (icon_size, _) = state::dock_config();
+        for dpi in [192, 168, 144] {
+            laptop.dpi = dpi;
+            set_layout_displays(&[laptop.clone(), external.clone()]);
+            for (device, scale, width) in [("external", 96, 2560), ("laptop", dpi, 2880)] {
+                let input = overview::layout_input(device).unwrap();
+                assert_eq!(input.dpi, scale);
+                assert_eq!(input.monitor.width(), width as f64);
+                let (bar, slots, _) = dock::dock_layout(device, 2, 2);
+                assert_eq!(slots[0].right - slots[0].left, state::scaled(icon_size, scale));
+                assert_eq!(bar.bottom - bar.top, input.dash_height as i32);
+                let search = panel::panel_layout(device, &Default::default());
+                assert_eq!(search.query.bottom - search.query.top, state::scaled(44, scale));
+                assert_eq!(search.query.left + search.query.right, width);
+                assert!(search.panel.bottom <= overview::card_layout(device).0.top);
+            }
+        }
+        set_layout_displays(&[external]);
+        assert!(overview::layout_input("laptop").is_none());
+        set_layout_displays(&[]);
     }
 
     #[test]

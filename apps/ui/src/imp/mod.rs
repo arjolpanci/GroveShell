@@ -270,6 +270,7 @@ pub fn main() -> Result<()> {
         }
 
         let monitors = enumerate_monitors();
+        monitors::set_layout_displays(&monitors);
         let mut bars = Vec::new();
         for monitor in &monitors {
             let width = monitor.rect.right - monitor.rect.left;
@@ -1722,6 +1723,15 @@ unsafe extern "system" fn wndproc(
                 HOTKEY_MOVE_WIN_PREV => move_focused_window_relative(-1),
                 HOTKEY_MOVE_WIN_NEXT => move_focused_window_relative(1),
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED if matches!(role, Role::Bar { .. }) => {
+            // A scale-only change need not broadcast WM_DISPLAYCHANGE.
+            // Coalesce all bars on the same timer as display hotplug.
+            let target = CAPTURE_TARGET.with(std::cell::Cell::get);
+            if !target.0.is_null() {
+                hotplug::schedule(target);
             }
             LRESULT(0)
         }

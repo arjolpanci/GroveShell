@@ -414,7 +414,6 @@ pub(crate) fn on_key(monitor: &str, key: Key) -> bool {
 /// Group headings and the best match have different heights. Recheck
 /// how many rows fit after each shift of the first visible row.
 fn keep_selection_visible(monitor: &str) {
-    let dpi = super::state::reference_dpi();
     super::state::STATE.with(|s| {
         let mut state = s.borrow_mut();
         let Some(ov) = state.as_mut().and_then(|st| st.overviews.get_mut(monitor)) else { return };
@@ -422,7 +421,7 @@ fn keep_selection_visible(monitor: &str) {
         search.move_selection(0); // Clamp after asynchronous file results shrink.
         search.scroll = search.scroll.min(search.selected);
         while search.scroll < search.selected {
-            let visible = panel::panel_layout(monitor, dpi, search).rows.len().max(1);
+            let visible = panel::panel_layout(monitor, search).rows.len().max(1);
             if search.selected < search.scroll + visible {
                 break;
             }

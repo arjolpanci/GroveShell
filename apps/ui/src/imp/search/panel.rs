@@ -140,13 +140,13 @@ pub(crate) fn top(dpi: u32) -> i32 {
 
 /// [`panel_layout_in`] for the overview on `monitor`, whose window covers
 /// the whole monitor.
-pub(crate) fn panel_layout(monitor: &str, dpi: u32, state: &SearchState) -> PanelLayout {
-    let (area, y) = super::super::overview::layout_input(monitor).map(|input| {
+pub(crate) fn panel_layout(monitor: &str, state: &SearchState) -> PanelLayout {
+    let (area, y, dpi) = super::super::overview::layout_input(monitor).map(|input| {
         use super::super::overview_layout::{layout_for_state, ControlsState};
         let picker = layout_for_state(ControlsState::WindowPicker, &input);
         let area = RECT { left: 0, top: 0, right: input.monitor.width() as i32, bottom: input.monitor.height() as i32 };
-        (area, picker.search_entry.top.round() as i32 + scaled(TOP_GAP, dpi))
-    }).unwrap_or_else(|| (RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, top(dpi)));
+        (area, picker.search_entry.top.round() as i32 + scaled(TOP_GAP, input.dpi), input.dpi)
+    }).unwrap_or_else(|| (RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, top(96), 96));
     panel_layout_in(area, y, dpi, state)
 }
 

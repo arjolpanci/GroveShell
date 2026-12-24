@@ -151,7 +151,7 @@ pub(crate) fn dash_height(dpi: u32) -> i32 {
 
 pub(crate) fn dock_layout(monitor: &str, pinned_count: usize, total_count: usize) -> (RECT, Vec<RECT>, Option<RECT>) {
     let (card_rect, _) = super::overview::card_layout(monitor);
-    let dpi = super::state::reference_dpi();
+    let dpi = super::monitors::monitor_dpi(monitor);
     // Reads the re-entrancy-safe mirror, never `STATE` directly — this is
     // called from deep inside code that may already hold `STATE`'s borrow
     // (e.g. `overview::on_overview_hover`), and re-borrowing it here
@@ -422,7 +422,7 @@ pub(crate) fn dash_geometry(monitor: &str, apps: &[DockApp], wave: &DockWave) ->
     let pinned = pinned_count(apps);
     let (bar, resting, divider) = dock_layout(monitor, pinned, apps.len());
     let icons = magnify_row(&resting, wave.cursor(), wave.progress(), dash_max_scale(&super::state::dock_features()));
-    let pad_x = scaled(DOCK_PADDING_X, super::state::reference_dpi()) as f32;
+    let pad_x = scaled(DOCK_PADDING_X, super::monitors::monitor_dpi(monitor)) as f32;
     let mut bar = D2D_RECT_F { left: bar.left as f32, top: bar.top as f32, right: bar.right as f32, bottom: bar.bottom as f32 };
     if let (Some(first), Some(last)) = (icons.first(), icons.last()) {
         bar.left = bar.left.min(first.left - pad_x);
@@ -483,8 +483,8 @@ pub(crate) fn ring_rect(icon: D2D_RECT_F, dpi: u32) -> D2D_RECT_F {
 }
 
 /// Whether a dock entry should show a running-indicator dot beneath it.
-pub(crate) fn dock_running_dot_radius() -> i32 {
-    scaled(DOCK_RUNNING_DOT_RADIUS, super::state::reference_dpi())
+pub(crate) fn dock_running_dot_radius(dpi: u32) -> i32 {
+    scaled(DOCK_RUNNING_DOT_RADIUS, dpi)
 }
 
 /// Rects for up to `DOCK_MAX_RUNNING_DOTS` running-indicator dots

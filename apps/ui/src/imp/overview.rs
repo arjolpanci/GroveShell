@@ -40,7 +40,8 @@ use groveshell_motion::{Adjustment, Easing};
 
 use super::monitors::monitors_sorted_by_x;
 use super::quick_settings::hide_quick_settings;
-use super::state::{reference_dpi, scaled, STATE, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS};
+use super::monitors::monitor_dpi;
+use super::state::{scaled, STATE, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS};
 use super::util::{draw_text_in, ease_out, force_foreground, progress_dur, raise_and_activate};
 use super::workspaces::commit_workspace_switch;
 
@@ -473,8 +474,8 @@ fn card_layout_fallback(monitors: &[super::monitors::MonitorInfo]) -> (RECT, i32
     match reference {
         // Guarded against recursing back into the vanished monitor: this
         // re-enters `card_layout` only for a monitor that is still in the
-        // enumerated list, so its `layout_input` resolves.
-        Some(m) if monitors.iter().any(|o| o.device_name == m.device_name) => {
+        // layout snapshot, so its `layout_input` resolves.
+        Some(m) if super::monitors::layout_metrics(&m.device_name).is_some() => {
             let device_name = m.device_name.clone();
             card_layout(&device_name)
         }
@@ -490,13 +491,13 @@ fn card_layout_fallback(monitors: &[super::monitors::MonitorInfo]) -> (RECT, i32
 /// order as `windows`.
 fn layout_grid(
     card: RECT,
+    dpi: u32,
     windows: Vec<groveshell_window_model::WindowRecord>,
 ) -> Vec<(RECT, RECT, groveshell_window_model::WindowRecord)> {
     if windows.is_empty() {
         return Vec::new();
     }
 
-    let dpi = reference_dpi();
     let padding = scaled(CARD_CONTENT_PADDING, dpi);
     let content = RECT {
         left: card.left + padding,
@@ -786,12 +787,10 @@ pub(crate) fn progress(monitor: &str) -> f64 {
 /// when the monitor has vanished mid-frame (hotplug race) — the caller
 /// skips the frame, the same race `card_layout`'s fallback exists for.
 pub(crate) fn layout_input(monitor: &str) -> Option<super::overview_layout::LayoutInput> {
-    let monitors = monitors_sorted_by_x();
-    let m = super::monitors::monitor_by_device_name(&monitors, monitor)?;
-    let dpi = m.dpi;
+    let (rect, dpi) = super::monitors::layout_metrics(monitor)?;
     let bar = scaled(super::state::bar_height_config(), dpi) as f64;
-    let width = (m.rect.right - m.rect.left) as f64;
-    let height = (m.rect.bottom - m.rect.top) as f64;
+    let width = (rect.right - rect.left) as f64;
+    let height = (rect.bottom - rect.top) as f64;
     Some(super::overview_layout::LayoutInput {
         monitor: groveshell_motion::RectF::new(0.0, 0.0, width, height),
         // Client coordinates: the overview window covers its monitor
@@ -836,11 +835,7 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
     let (card_rect, _) = card_layout(monitor);
     // The overview window covers its monitor exactly, so the monitor's
     // top-left is the client origin that screen rects convert against.
-    let monitor_rect = super::monitors::monitors_sorted_by_x()
-        .iter()
-        .find(|m| m.device_name == monitor)
-        .map(|m| m.rect)
-        .unwrap_or_default();
+    let (monitor_rect, dpi) = super::monitors::layout_metrics(monitor).unwrap_or((RECT::default(), 96));
     let mut cards = Vec::new();
     let mut thumbs = Vec::new();
     for (page, &ws_id) in workspace_ids.iter().enumerate() {
@@ -870,7 +865,7 @@ pub(crate) fn build_carousel_pages(monitor: &str) -> (Vec<CardAnim>, Vec<ThumbAn
             })
             .collect();
 
-        for (slot_rect, icon_rect, window) in layout_grid(card_rect, windows) {
+        for (slot_rect, icon_rect, window) in layout_grid(card_rect, dpi, windows) {
             let source = HWND(window.hwnd as *mut c_void);
             let icon = window_icon(source);
 
@@ -1143,7 +1138,7 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
                     super::overview_gpu::paint_desktop_if_changed(gpu, monitor);
                     super::overview_gpu::rebuild_cards(gpu, &cards);
                     super::overview_gpu::set_card_glow(gpu, monitor, None, 0.0);
-                    super::overview_gpu::rebuild_thumbs(gpu, &thumbs);
+                    super::overview_gpu::rebuild_thumbs(gpu, monitor_dpi(monitor), &thumbs);
                 }
             }
         }
@@ -1328,7 +1323,7 @@ pub(crate) fn rebuild_open_overview_pages(monitor: &str) {
         super::overview_gpu::paint_desktop_if_changed(gpu, monitor);
         super::overview_gpu::rebuild_cards(gpu, &cards);
         super::overview_gpu::set_card_glow(gpu, monitor, None, 0.0);
-        super::overview_gpu::rebuild_thumbs(gpu, &thumbs);
+        super::overview_gpu::rebuild_thumbs(gpu, monitor_dpi(monitor), &thumbs);
         // Newly created/repositioned visuals sit at their default
         // identity transform (top-left of the window) until something
         // calls `update_transforms` — this function can run while the
@@ -1550,7 +1545,7 @@ fn restack_previews(monitor: &str, top: HWND, fallback: Option<RECT>, duration: 
         // Stable, so everything else keeps the order just given.
         thumbs.sort_by_key(|t| t.hwnd == top);
         if let Some(gpu) = ov.gpu.as_mut() {
-            super::overview_gpu::rebuild_thumbs(gpu, thumbs);
+            super::overview_gpu::rebuild_thumbs(gpu, monitor_dpi(monitor), thumbs);
             super::overview_gpu::update_transforms(
                 ov.hwnd, gpu, monitor, ov.carousel.value(), ov.adjustment.value(), thumbs, None,
             );
@@ -1654,7 +1649,7 @@ pub(crate) fn on_overview_right_click(monitor: &str, x: i32, y: i32) {
         if !ov.search.is_active() {
             return None;
         }
-        let layout = super::search::panel::panel_layout(monitor, reference_dpi(), &ov.search);
+        let layout = super::search::panel::panel_layout(monitor, &ov.search);
         Some((ov.hwnd, super::search::panel::row_at(&layout, x, y)))
     });
     if let Some((overview_hwnd, row)) = search_row {
@@ -1701,7 +1696,7 @@ pub(crate) fn on_overview_click(monitor: &str, x: i32, y: i32) {
     let searching = STATE.with(|s| {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(monitor)?;
-        ov.search.is_active().then(|| super::search::panel::panel_layout(monitor, reference_dpi(), &ov.search))
+        ov.search.is_active().then(|| super::search::panel::panel_layout(monitor, &ov.search))
     });
     if let Some(layout) = searching {
         if let Some(page) = strip_hit(monitor, x, y) {
@@ -2250,7 +2245,7 @@ pub(crate) fn on_overview_hover(monitor: &str, x: i32, y: i32) {
         super::overview_gpu::set_hover_ring(
             gpu,
             slot.map(|(hwnd, r)| {
-                (hwnd, groveshell_motion::RectF::new(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64))
+                (monitor_dpi(monitor), hwnd, groveshell_motion::RectF::new(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64))
             }),
             intensity,
         );
@@ -2910,7 +2905,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
             })
             .collect();
         let dock_hover_glow = ov.dock_hover.and_then(|(i, started)| {
-            let rect = super::dock::ring_rect(*geo.icons.get(i)?, reference_dpi());
+            let rect = super::dock::ring_rect(*geo.icons.get(i)?, monitor_dpi(monitor));
             let intensity = ease_out(progress_dur(started, WINDOW_HOVER_GLOW_DURATION));
             Some((slide(super::dock::round_rect(rect)), intensity))
         });
@@ -2956,7 +2951,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         let _ = DeleteObject(backdrop_brush);
 
         if let Some((cards, snapshots, placeholders, icons, ghost, hover_glow, thumb_hover_glow, dock, search, dock_drag_ghost)) = content {
-            let dpi = reference_dpi();
+            let dpi = monitor_dpi(monitor);
             let card_radius = scaled(CARD_CORNER_RADIUS, dpi);
             let thumb_radius = scaled(THUMB_CORNER_RADIUS, dpi);
             let dock_radius = scaled(super::dock::DOCK_CORNER_RADIUS, dpi);
@@ -3132,7 +3127,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 }
 
                 let running_dot_brush = CreateSolidBrush(COLORREF(super::design::color::text()));
-                let running_dot_radius = super::dock::dock_running_dot_radius();
+                let running_dot_radius = super::dock::dock_running_dot_radius(dpi);
                 let running_dot_gap = scaled(super::dock::DOCK_RUNNING_DOT_GAP, dpi);
                 for (draw_rect, base_rect, icon, window_count) in &dock_icons {
                     let size = draw_rect.right - draw_rect.left;
@@ -3185,7 +3180,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 }
                 super::thumbnails::sync_strip(hwnd, &live);
             }
-            let layout = super::search::panel::panel_layout(monitor, dpi, &search);
+            let layout = super::search::panel::panel_layout(monitor, &search);
             draw_shadow(mem, layout.panel, thumb_radius, 4);
             // SAFETY: the back buffer DC remains live throughout painting.
             super::search::panel::paint_results(
@@ -4001,7 +3996,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
             super::overview_gpu::set_hover_ring(
                 gpu,
                 Some((
-                    hwnd,
+                    monitor_dpi(monitor), hwnd,
                     groveshell_motion::RectF::new(
                         slot.left as f64,
                         slot.top as f64,
@@ -4180,7 +4175,7 @@ mod tests {
     #[test]
     fn an_empty_workspace_grids_no_previews_without_dividing_by_zero() {
         let card = RECT { left: 0, top: 0, right: 1000, bottom: 600 };
-        assert!(layout_grid(card, Vec::new()).is_empty());
+        assert!(layout_grid(card, 96, Vec::new()).is_empty());
     }
 
     #[test]

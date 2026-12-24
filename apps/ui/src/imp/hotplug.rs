@@ -65,8 +65,15 @@ pub(super) fn refresh(hwnd: HWND) {
         monitors.sort_by_key(|m| m.rect.left);
         match reconcile_monitors(HINSTANCE(module.0), &monitors) {
             Ok(()) => {
+                let rescaled: Vec<_> = monitors.iter().filter(|m| {
+                    super::monitors::monitor_dpi(&m.device_name) != m.dpi
+                }).collect();
+                super::monitors::set_layout_displays(&monitors);
                 super::refresh_desktop_docks(&monitors);
                 super::overview::invalidate_cached_overview_paints();
+                for display in rescaled {
+                    super::overview::rebuild_open_overview_pages(&display.device_name);
+                }
                 super::invalidate_all_shell_windows();
                 super::desktop_capture::refresh(hwnd, super::WM_APP_DESKTOP_CAPTURED);
                 return;

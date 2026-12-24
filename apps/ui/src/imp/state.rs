@@ -26,20 +26,6 @@ pub(crate) fn scaled(v: i32, dpi: u32) -> i32 {
     groveshell_ui_kit::runtime::scaled(v, dpi)
 }
 
-/// Effective DPI of the primary monitor — used only where a value must
-/// be primary-anchored on purpose.
-/// Per-monitor overview/bar code must use *that monitor's own* DPI
-/// instead (see `monitors::MonitorInfo::dpi`), never this.
-pub(crate) fn reference_dpi() -> u32 {
-    let monitors = super::monitors::monitors_sorted_by_x();
-    monitors
-        .iter()
-        .find(|m| m.is_primary)
-        .or_else(|| monitors.first())
-        .map(|m| m.dpi)
-        .unwrap_or(96)
-}
-
 /// One monitor's top-level bar window plus the rect the AppBar system
 /// actually assigned it and which monitor (by device name) it belongs
 /// to.

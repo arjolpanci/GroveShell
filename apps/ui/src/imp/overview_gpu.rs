@@ -24,7 +24,8 @@ use groveshell_motion::{lerp, RectF};
 use super::gpu::{self, GpuSurface};
 use super::overview::{CardAnim, ThumbAnim, WINDOW_HOVER_GLOW_DURATION};
 use super::overview_layout::{layout_for_progress, live_inset, ride_card, thumb_alpha, thumb_rect};
-use super::state::{reference_dpi, scaled};
+use super::monitors::monitor_dpi;
+use super::state::scaled;
 use super::util::{ease_out, progress_dur};
 
 /// Attaches `child` as the topmost child of `parent`, detaching it first.
@@ -153,6 +154,7 @@ pub(crate) struct ThumbVisual {
     pub(crate) hwnd: isize,
     pub(crate) page: usize,
     pub(crate) natural: RectF,
+    dpi: u32,
     /// Whether the surface was painted for a window with a live
     /// thumbnail. A window that has since been parked or shown needs
     /// repainting, not reusing: the two paint different things.
@@ -230,7 +232,7 @@ pub(crate) struct OverviewGpuState {
     pub(crate) glow: Option<GpuSurface>,
     /// The slot the ring is currently painted for, so it is only
     /// repainted when the hovered preview actually changes.
-    pub(crate) glow_slot: Option<(isize, RectF)>,
+    pub(crate) glow_slot: Option<(u32, isize, RectF)>,
     /// `(page_count, current, outlines hash)` the strip was last painted
     /// for. A `Cell` so the gate works from the shared borrows the paint
     /// paths hold.
@@ -424,7 +426,7 @@ pub(crate) fn set_card_glow(state: &OverviewGpuState, monitor: &str, page: Optio
         }
         *slot = gpu::create_child_surface(w, h);
         let Some(glow) = slot.as_ref() else { return };
-        let dpi = reference_dpi();
+        let dpi = monitor_dpi(monitor);
         let stroke = 2.0f32;
         let full = D2D_RECT_F {
             left: stroke / 2.0,
@@ -464,10 +466,10 @@ pub(crate) const HOVER_RING_DP: i32 = 3;
 /// all.
 pub(crate) fn set_hover_ring(
     state: &mut OverviewGpuState,
-    hovered: Option<(isize, RectF)>,
+    hovered: Option<(u32, isize, RectF)>,
     intensity: f64,
 ) {
-    let Some((hwnd, slot)) = hovered else {
+    let Some((dpi, hwnd, slot)) = hovered else {
         if let Some(glow) = state.glow.as_ref() {
             gpu::set_opacity(glow, 0.0);
         }
@@ -480,7 +482,7 @@ pub(crate) fn set_hover_ring(
         return;
     }
 
-    let changed = state.glow_slot != Some((hwnd, slot));
+    let changed = state.glow_slot != Some((dpi, hwnd, slot));
     if changed {
         let reusable = state
             .glow
@@ -498,7 +500,6 @@ pub(crate) fn set_hover_ring(
         }
 
         let Some(glow) = state.glow.as_ref() else { return };
-        let dpi = reference_dpi();
         let radius = scaled(8, dpi) as f32; // THUMB_CORNER_RADIUS
         let stroke = scaled(HOVER_RING_DP, dpi) as f32;
         let full = D2D_RECT_F {
@@ -512,7 +513,7 @@ pub(crate) fn set_hover_ring(
             // Full strength: the ease is carried by the visual's opacity.
             gpu::stroke_rounded_rect(ctx, full, radius, super::design::color::accent(), 1.0, stroke);
         });
-        state.glow_slot = Some((hwnd, slot));
+        state.glow_slot = Some((dpi, hwnd, slot));
     }
 
     let Some(glow) = state.glow.as_ref() else { return };
@@ -579,7 +580,7 @@ fn restack(state: &OverviewGpuState) {
 /// sits on screen — because that is the larger end of the flight, so the
 /// snapshot is scaled down rather than up. A preview with no `home`
 /// (parked or minimized) has no such rect and takes its slot size.
-pub(crate) fn rebuild_thumbs(state: &mut OverviewGpuState, thumbs: &[ThumbAnim]) {
+pub(crate) fn rebuild_thumbs(state: &mut OverviewGpuState, dpi: u32, thumbs: &[ThumbAnim]) {
     let mut old = std::mem::take(&mut state.thumbs);
     let mut rebuilt = Vec::with_capacity(thumbs.len());
 
@@ -605,15 +606,15 @@ pub(crate) fn rebuild_thumbs(state: &mut OverviewGpuState, thumbs: &[ThumbAnim])
         let reused = take_reusable(
             &mut old,
             |tv| tv.hwnd == hwnd && tv.page == th.page,
-            |tv| tv.surface.width() == w && tv.surface.height() == h && tv.live == live,
+            |tv| tv.surface.width() == w && tv.surface.height() == h && tv.live == live && tv.dpi == dpi,
         );
 
         let visual = match reused {
             Some(tv) => tv,
             None => match gpu::create_child_surface(w, h) {
                 Some(surface) => {
-                    let visual = ThumbVisual { hwnd, page: th.page, natural, live, surface };
-                    paint_thumb(&visual, &th.title);
+                    let visual = ThumbVisual { hwnd, page: th.page, natural, dpi, live, surface };
+                    paint_thumb(&visual, &th.title, dpi);
                     visual
                 }
                 None => continue,
@@ -641,8 +642,7 @@ pub(crate) fn rebuild_thumbs(state: &mut OverviewGpuState, thumbs: &[ThumbAnim])
 /// Paints one preview's surface, once. Mirrors what `paint_card`'s
 /// thumbnail loop used to draw into the card: the window's snapshot
 /// rounded off, or a title chip when no pixels are available.
-pub(crate) fn paint_thumb(thumb: &ThumbVisual, title: &str) {
-    let dpi = reference_dpi();
+fn paint_thumb(thumb: &ThumbVisual, title: &str, dpi: u32) {
     let radius = scaled(8, dpi) as f32; // THUMB_CORNER_RADIUS
     let full = D2D_RECT_F {
         left: 0.0,
@@ -710,7 +710,7 @@ pub(crate) fn paint_thumb(thumb: &ThumbVisual, title: &str) {
 pub(crate) fn paint_dash(gpu: &OverviewGpuState, monitor: &str, ov: &super::overview::OverviewInstance) {
     let Some(surface) = gpu.dash.as_ref() else { return };
 
-    let dpi = reference_dpi();
+    let dpi = monitor_dpi(monitor);
     let dock_radius = scaled(super::dock::DOCK_CORNER_RADIUS, dpi) as f32;
     let thumb_radius = scaled(8, dpi) as f32;
     gpu::redraw(surface, |ctx: &ID2D1DeviceContext| {
@@ -731,7 +731,7 @@ pub(crate) fn paint_dash(gpu: &OverviewGpuState, monitor: &str, ov: &super::over
             gpu::fill_rounded_rect(ctx, divider, 0.0, super::design::color::stroke());
         }
 
-        let running_dot_radius = super::dock::dock_running_dot_radius();
+        let running_dot_radius = super::dock::dock_running_dot_radius(dpi);
         let running_dot_gap = scaled(super::dock::DOCK_RUNNING_DOT_GAP, dpi);
         for (i, app) in ov.dock_apps.iter().enumerate() {
             let (Some(&icon_rect), Some(&resting)) = (geo.icons.get(i), geo.resting.get(i)) else {
@@ -854,7 +854,7 @@ pub(crate) fn paint_strip(
         &input,
     );
     let slots = super::overview_layout::strip_slots(layout.strip, page_count, input.monitor_aspect);
-    let dpi = reference_dpi();
+    let dpi = input.dpi;
     let radius = scaled(4, dpi) as f32;
     let outline_radius = scaled(2, dpi) as f32;
     let mut live = Vec::new();
@@ -1347,11 +1347,11 @@ pub(crate) fn paint_backdrop(gpu: &OverviewGpuState) {
 /// this ran on every hover change. Call `paint_backdrop` when the
 /// overview is built instead.
 pub(crate) fn paint_root(gpu: &OverviewGpuState, monitor: &str, ov: &super::overview::OverviewInstance) {
-    let dpi = reference_dpi();
+    let dpi = monitor_dpi(monitor);
     // Shared corner radius for the search panel and the drag ghost.
     let thumb_radius = scaled(8, dpi) as f32;
 
-    let layout = super::search::panel::panel_layout(monitor, dpi, &ov.search);
+    let layout = super::search::panel::panel_layout(monitor, &ov.search);
     if let Some(layer) = &gpu.scrim {
         let color = super::design::color::surface_base();
         if gpu.scrim_color.replace(Some(color)) != Some(color) {

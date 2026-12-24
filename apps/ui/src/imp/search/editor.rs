@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{HGLOBAL, HWND};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_HAND, IDC_IBEAM};
 
-use super::super::{overview, state::{reference_dpi, STATE}};
+use super::super::{monitors::monitor_dpi, overview, state::STATE};
 use super::panel;
 use super::sections::SearchState;
 
@@ -245,8 +245,8 @@ pub(crate) fn mouse_down(monitor: &str, x: i32, y: i32) -> bool {
         if !matches!(ov.mode, overview::OverviewMode::Live { .. }) {
             return None;
         }
-        let dpi = reference_dpi();
-        let query = panel::panel_layout(monitor, dpi, &ov.search).query;
+        let dpi = monitor_dpi(monitor);
+        let query = panel::panel_layout(monitor, &ov.search).query;
         if x < query.left || x >= query.right || y < query.top || y >= query.bottom {
             return None;
         }
@@ -277,8 +277,8 @@ pub(crate) fn drag(monitor: &str, x: i32, release: bool) -> bool {
             return None;
         }
         search.editor.dragging = !release;
-        let dpi = reference_dpi();
-        let query = panel::panel_layout(monitor, dpi, search).query;
+        let dpi = monitor_dpi(monitor);
+        let query = panel::panel_layout(monitor, search).query;
         let pos = panel::position_at(query, search, dpi, x);
         let changed = pos != search.editor.caret;
         search.editor.place(pos, true);
@@ -303,11 +303,11 @@ pub(crate) fn hover(monitor: &str, x: i32, y: i32) -> bool {
     let hit = STATE.with(|s| {
         let mut state = s.borrow_mut();
         let search = &mut state.as_mut()?.overviews.get_mut(monitor)?.search;
-        let dpi = reference_dpi();
+        let dpi = monitor_dpi(monitor);
         if !search.is_active() && y < panel::top(dpi) {
             return None;
         }
-        let layout = panel::panel_layout(monitor, dpi, search);
+        let layout = panel::panel_layout(monitor, search);
         let q = layout.query;
         if x >= q.left && x < q.right && y >= q.top && y < q.bottom {
             return Some((Some(IDC_IBEAM), false));

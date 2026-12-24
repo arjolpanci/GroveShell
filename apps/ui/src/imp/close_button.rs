@@ -156,12 +156,12 @@ thread_local! {
 /// Shows the button for `target`'s preview at `preview` (screen
 /// coordinates), on the overview window `owner`.
 pub(crate) fn show(owner: HWND, monitor: &str, target: HWND, preview: RECT) {
-    let dpi = super::state::reference_dpi();
-    let hwnd = BUTTON.with(|b| b.borrow().as_ref().map(|b| b.hwnd)).or_else(|| create(owner));
+    let dpi = super::monitors::monitor_dpi(monitor);
+    let hwnd = BUTTON.with(|b| b.borrow().as_ref().map(|b| b.hwnd)).or_else(|| create(owner, dpi));
     let Some(hwnd) = hwnd else { return };
     let changed_target = BUTTON.with(|b| {
         let mut b = b.borrow_mut();
-        let changed = b.as_ref().is_none_or(|b| b.target != target.0 as isize);
+        let changed = b.as_ref().is_none_or(|b| b.target != target.0 as isize || b.dpi != dpi);
         *b = Some(Button { hwnd, target: target.0 as isize, monitor: monitor.to_string(), hover: false, dpi });
         changed
     });
@@ -190,7 +190,7 @@ pub(crate) fn hide() {
     }
 }
 
-fn create(owner: HWND) -> Option<HWND> {
+fn create(owner: HWND, dpi: u32) -> Option<HWND> {
     // SAFETY: registering a class twice fails harmlessly; the window is
     // owned by the overview, so it stays above it and goes with it.
     unsafe {
@@ -203,7 +203,7 @@ fn create(owner: HWND) -> Option<HWND> {
             ..Default::default()
         };
         let _ = RegisterClassW(&class);
-        let size = image_size(super::state::reference_dpi());
+        let size = image_size(dpi);
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("GroveShellCloseButton"),
