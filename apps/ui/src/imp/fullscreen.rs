@@ -69,10 +69,14 @@ impl App {
 }
 
 fn shell_class(name: &str) -> bool {
+    desktop_class(name) || name.starts_with("GroveShell")
+}
+
+pub(super) fn desktop_class(name: &str) -> bool {
     matches!(
         name,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "#32768"
-    ) || name.starts_with("GroveShell")
+    )
 }
 
 fn app(hwnd: HWND, scan: &Scan) -> Option<App> {

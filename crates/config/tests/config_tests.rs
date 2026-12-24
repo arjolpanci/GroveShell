@@ -41,6 +41,14 @@ fn write_temp_toml(contents: &str) -> tempfile::NamedTempFile {
 }
 
 #[test]
+fn old_input_settings_enable_super_q_and_respect_opt_out() {
+    let old = write_temp_toml(EXAMPLE_TOML);
+    assert!(load(old.path()).unwrap().input.close_window_hotkey);
+    let off = write_temp_toml("schema_version = 1\n[input]\nclose_window_hotkey = false\n");
+    assert!(!load(off.path()).unwrap().input.close_window_hotkey);
+}
+
+#[test]
 fn default_config_has_current_schema_version_and_sane_defaults() {
     let config = Config::default();
     assert_eq!(

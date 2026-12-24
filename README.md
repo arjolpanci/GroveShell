@@ -72,9 +72,12 @@ Workspace assignments reset when you quit.
 | --- | --- |
 | Switch workspace | Ctrl + Alt + ← / → |
 | Move a window to another workspace | Ctrl + Alt + Shift + ← / → |
+| Close the focused window | Windows + Q |
 | Move a window | Windows + left-drag |
 | Resize a window | Windows + right-drag |
 | Open a dock app | Windows + 1–9 |
+
+Windows + Q works when the Activities modifier is Super. Turn it off in **Settings → Input**.
 
 On a precision touchpad, swipe up or down with three or four fingers for
 Activities, or sideways to switch workspaces. To keep Windows gestures,

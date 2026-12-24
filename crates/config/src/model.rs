@@ -69,6 +69,8 @@ pub struct InputConfig {
     pub move_button: String,
     pub resize_button: String,
     pub overview_modifier: String,
+    /// Super+Q requests a normal close of the foreground window.
+    pub close_window_hotkey: bool,
     /// Three- and four-finger touchpad swipes drive Activities and
     /// workspaces. While on, Windows' own versions of those gestures
     /// are switched off, since both would otherwise fire together.
@@ -82,6 +84,7 @@ impl Default for InputConfig {
             move_button: "Left".to_string(),
             resize_button: "Right".to_string(),
             overview_modifier: "Super".to_string(),
+            close_window_hotkey: true,
             touchpad_gestures: true,
         }
     }

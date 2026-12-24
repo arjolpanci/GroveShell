@@ -96,8 +96,9 @@ struct MoveSizeDrag {
 thread_local! {
     static KEYBOARD_HOOK: Cell<isize> = const { Cell::new(0) };
     static MOUSE_HOOK: Cell<isize> = const { Cell::new(0) };
+    static Q_PRESS: Cell<QPress> = const { Cell::new(QPress::Up) };
     static WIN_HELD: Cell<bool> = const { Cell::new(false) };
-    /// Set as soon as the held Win key is used for anything (a drag) —
+    /// Set when the held Win key is used for a shortcut or drag —
     /// suppresses the "just a tap" Activities toggle on key-up.
     static WIN_USED: Cell<bool> = const { Cell::new(false) };
     static DRAG: Cell<Option<MoveSizeDrag>> = const { Cell::new(None) };
@@ -156,6 +157,72 @@ fn vk_codes_for_modifier(modifier: &str) -> Vec<u32> {
     }
 }
 
+// Keep ownership until Q is released, even when Super comes up first.
+// The repeat stream must never reach the next window or its save dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QPress { Up, Typing, Closing }
+
+impl QPress {
+    fn transition(self, down: bool, shortcut: bool) -> (Self, bool) {
+        if !down {
+            return (Self::Up, self == Self::Closing);
+        }
+        let next = match self {
+            Self::Up if shortcut => Self::Closing,
+            Self::Up => Self::Typing,
+            held => held,
+        };
+        (next, next == Self::Closing)
+    }
+}
+
+fn handle_q(down: bool, super_held: bool, enabled: bool) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    if down && super_held {
+        WIN_USED.with(|used| used.set(true));
+    }
+    let previous = Q_PRESS.with(Cell::get);
+    let shortcut = down && previous == QPress::Up && super_held && enabled
+        && !DRAG.with(|d| d.get().is_some())
+        // SAFETY: query only the other modifiers, never the key being delivered.
+        && [VK_CONTROL, VK_MENU, VK_SHIFT].iter().all(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) >= 0 });
+    let (next, consume) = previous.transition(down, shortcut);
+    Q_PRESS.with(|state| state.set(next));
+    if previous == QPress::Up && next == QPress::Closing {
+        request_close();
+    }
+    consume
+}
+
+fn request_close() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, SC_CLOSE, WM_SYSCOMMAND,
+    };
+    // SAFETY: local window queries and a nonblocking, value-only post.
+    // Send to the focused dialog itself, never follow it to a disabled owner.
+    unsafe {
+        let target = GetForegroundWindow();
+        let mut pid = 0;
+        if target.is_invalid() || target == GetShellWindow()
+            || GetWindowThreadProcessId(target, Some(&mut pid)) == 0 || pid == std::process::id()
+            || !IsWindowVisible(target).as_bool() || !IsWindowEnabled(target).as_bool() || IsIconic(target).as_bool()
+        {
+            return;
+        }
+        let mut class = [0u16; 128];
+        let len = GetClassNameW(target, &mut class) as usize;
+        if len == 0 || super::fullscreen::desktop_class(&String::from_utf16_lossy(&class[..len])) {
+            return;
+        }
+        let mut current_pid = 0;
+        if GetForegroundWindow() == target && GetWindowThreadProcessId(target, Some(&mut current_pid)) != 0 && current_pid == pid {
+            let _ = PostMessageW(target, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        }
+    }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code < 0 {
         return CallNextHookEx(None, code, wparam, lparam);
@@ -163,9 +230,17 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     // SAFETY: a low-level keyboard hook's `lparam` always points to a
     // live `KBDLLHOOKSTRUCT` for the duration of this call.
     let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    let modifier = super::state::STATE.with(|s| {
-        s.borrow().as_ref().map(|st| st.config.input.overview_modifier.clone())
-    }).unwrap_or_else(|| "Super".to_string());
+    let (modifier, close_enabled) = STATE.with(|s| {
+        let state = s.try_borrow().ok()?;
+        let input = &state.as_ref()?.config.input;
+        Some((input.overview_modifier.clone(), input.close_window_hotkey))
+    }).unwrap_or_else(|| ("Super".to_string(), false));
+    if info.vkCode == u32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_Q.0) {
+        let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if handle_q(down, modifier == "Super" && WIN_HELD.with(Cell::get), close_enabled) {
+            return LRESULT(1);
+        }
+    }
     let codes = vk_codes_for_modifier(&modifier);
     // Super plus a digit is the dock's: with Super as the overview key the
     // Win key never reaches Explorer, so the digit would otherwise land in
@@ -597,6 +672,30 @@ pub(crate) fn check_hot_corners() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_super_q_leaves_q_with_the_application() {
+        assert!(!handle_q(true, true, false));
+        assert!(!handle_q(false, false, false));
+        assert!(WIN_USED.with(|used| used.replace(false)));
+    }
+
+    #[test]
+    fn super_q_consumes_repeats_and_release_even_after_super_is_up() {
+        let (pressed, consumed) = QPress::Up.transition(true, true);
+        assert!(consumed);
+        assert_eq!(pressed, QPress::Closing);
+        assert_eq!(pressed.transition(true, true), (pressed, true));
+        assert_eq!(pressed.transition(true, false), (pressed, true));
+        assert_eq!(pressed.transition(false, false), (QPress::Up, true));
+    }
+
+    #[test]
+    fn holding_plain_q_before_super_never_closes_a_window() {
+        assert_eq!(QPress::Up.transition(true, false), (QPress::Typing, false));
+        assert_eq!(QPress::Typing.transition(true, true), (QPress::Typing, false));
+        assert_eq!(QPress::Typing.transition(false, true), (QPress::Up, false));
+    }
 
     #[test]
     fn super_modifier_maps_to_both_win_keys() {

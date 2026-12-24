@@ -13,6 +13,7 @@ const ROW_MOVE_MODIFIER: u32 = 2;
 const ROW_MOVE_BUTTON: u32 = 3;
 const ROW_RESIZE_BUTTON: u32 = 4;
 const ROW_TOUCHPAD_GESTURES: u32 = 5;
+const ROW_CLOSE_WINDOW: u32 = 6;
 /// Hot-corner rows are `ROW_CORNER_BASE + index into CORNERS`.
 const ROW_CORNER_BASE: u32 = 10;
 
@@ -79,6 +80,10 @@ impl Page for InputPage {
                         options: &MODIFIER_OPTIONS,
                         selected: option_index(&MODIFIER_OPTIONS, &config.input.overview_modifier, 0),
                     }),
+                Row::new(ROW_CLOSE_WINDOW, "Close the focused window with Super + Q")
+                    .with_description("Available when the Activities modifier is Super")
+                    .with_glyph(glyph::INPUT)
+                    .with_control(Control::Toggle { on: config.input.close_window_hotkey }),
                 Row::new(ROW_MOVE_MODIFIER, "Move and resize modifier")
                     .with_description("Held to drag a window from anywhere inside it")
                     .with_glyph(glyph::INPUT)
@@ -115,7 +120,9 @@ impl Page for InputPage {
     }
 
     fn on_activate(&mut self, id: u32) {
-        if id == ROW_TOUCHPAD_GESTURES {
+        if id == ROW_CLOSE_WINDOW {
+            config_store::update(|c| c.input.close_window_hotkey = !c.input.close_window_hotkey);
+        } else if id == ROW_TOUCHPAD_GESTURES {
             let current = config_store::current().input.touchpad_gestures;
             config_store::update(|c| c.input.touchpad_gestures = !current);
         }
