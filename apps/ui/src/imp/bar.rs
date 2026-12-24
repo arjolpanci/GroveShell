@@ -219,7 +219,6 @@ pub(super) fn paint_battery(
 /// enough vertical room in the bar for real button chrome) bar labels.
 pub(crate) const ACTIVITIES_LABEL_X: i32 = 8;
 pub(crate) const ACTIVITIES_LABEL_WIDTH: i32 = 72;
-pub(crate) const CLOCK_LABEL_WIDTH: i32 = 130;
 pub(crate) const QS_LABEL_MARGIN: i32 = 8;
 
 /// Bar-side workspace indicator: a row of small dots to the right of
@@ -231,11 +230,12 @@ const WS_DOT_RADIUS: i32 = 3;
 pub(super) struct Controls {
     pub(super) status: bool,
     tray: bool,
+    show_date: bool,
 }
 
 impl Controls {
     pub(super) fn new(primary: bool, all_monitors: bool) -> Self {
-        Self { status: primary || all_monitors, tray: primary }
+        Self { status: primary || all_monitors, tray: primary, show_date: true }
     }
 }
 
@@ -243,7 +243,9 @@ pub(super) fn controls_for(primary: bool) -> Controls {
     STATE.with(|s| {
         let state = s.borrow();
         let all = state.as_ref().is_some_and(|st| st.config.appearance.clock_and_controls_on_all_monitors);
-        Controls::new(primary, all)
+        let mut controls = Controls::new(primary, all);
+        controls.show_date = state.as_ref().is_none_or(|st| st.config.appearance.show_clock_date);
+        controls
     })
 }
 
@@ -299,6 +301,20 @@ pub(super) fn paint_workspace_dots(
     }
 }
 
+pub(super) fn clock_layout(width: i32, dpi: u32, h: i32, controls: &Controls) -> (RECT, bool) {
+    // The font follows DPI alone. Leave room for tray icons on small displays.
+    let (pill, _) = qs_pill_layout(width, dpi, h);
+    let anchor = if controls.tray { tray_chevron_rect(pill, dpi, h) } else { pill };
+    let mut edge = super::keyboard_layout::bounds(anchor, dpi, h).unwrap_or(anchor).left;
+    if controls.tray {
+        edge -= super::tray_icons::count() as i32 * scaled(24, dpi);
+    }
+    let space = (edge - width / 2 - scaled(4, dpi)).max(0);
+    let date = controls.show_date && space >= super::state::scaled(90, dpi);
+    let half = space.min(super::state::scaled(if date { 101 } else { 65 }, dpi));
+    (RECT { left: width / 2 - half, right: width / 2 + half, top: 0, bottom: h }, date)
+}
+
 /// Which clickable region (if any) `x` falls under, given this bar's
 /// width, DPI, enabled controls and current workspace count — a pure function
 /// of the same inputs `paint_bar` lays out from, so painting, hit-
@@ -316,9 +332,8 @@ fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, controls: Controls, w
     if !controls.status {
         return None;
     }
-    let clock_w = scaled(CLOCK_LABEL_WIDTH, dpi);
-    let clock_x = bar_width / 2 - clock_w / 2;
-    if (clock_x..clock_x + clock_w).contains(&x) {
+    let (clock, _) = clock_layout(bar_width, dpi, bar_h, &controls);
+    if (clock.left..clock.right).contains(&x) {
         return Some(BarRegion::Clock);
     }
     let (pill, _) = qs_pill_layout(bar_width, dpi, bar_h);
@@ -617,14 +632,13 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
             dpi, bar_h, workspace_count, current_index, hovered_region,
         );
 
-        if controls_for(is_primary).status {
-            let clock_w = scaled(CLOCK_LABEL_WIDTH, dpi);
-            let clock_x = bar_width / 2 - clock_w / 2;
-            let clock_rect = RECT { left: clock_x, top: 0, right: clock_x + clock_w, bottom: bar_h };
+        let controls = controls_for(is_primary);
+        if controls.status {
+            let (clock_rect, date) = clock_layout(bar_width, dpi, bar_h, &controls);
             if hovered_region == Some(BarRegion::Clock) {
                 draw_hover_highlight(hdc, clock_rect, scaled(6, dpi));
             }
-            draw_text_in(hdc, clock_rect, &clock_text(), format);
+            draw_text_in(hdc, clock_rect, &clock_text(date), format);
 
             let (pill, slots) = qs_pill_layout(bar_width, dpi, bar_h);
             if hovered_region == Some(BarRegion::QsPill) {
@@ -963,6 +977,25 @@ pub(crate) fn raise_bars_topmost(monitor: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_and_time_share_one_centered_clock_target() {
+        for dpi in [96, 144, 192, 240] {
+            let h = scaled(24, dpi);
+            let mut controls = Controls::new(false, true);
+            let (full, date) = clock_layout(3840, dpi, h, &controls);
+            assert!(date);
+            assert_eq!(full.left + full.right, 3840);
+            assert!(region_at(full.left, dpi, 3840, h, Controls::new(false, true), 0) == Some(BarRegion::Clock));
+            controls.show_date = false;
+            let (short, date) = clock_layout(3840, dpi, h, &controls);
+            assert!(!date && short.left > full.left);
+            let width = scaled(390, dpi);
+            let (compact, date) = clock_layout(width, dpi, h, &Controls::new(true, false));
+            assert!(!date);
+            assert!(compact.right <= tray_chevron_rect(qs_pill_layout(width, dpi, h).0, dpi, h).left);
+        }
+    }
 
     #[test]
     fn status_targets_follow_monitor_choice_while_tray_stays_primary() {

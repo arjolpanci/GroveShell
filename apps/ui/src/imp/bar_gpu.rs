@@ -25,7 +25,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use super::bar::{
     qs_pill_layout, scaled, tray_chevron_rect,
     tray_icon_rect, BarRegion, ACTIVITIES_LABEL_WIDTH, ACTIVITIES_LABEL_X, BAR_HOVER_ALPHA,
-    CLOCK_LABEL_WIDTH, QS_PILL_RADIUS,
+    clock_layout, QS_PILL_RADIUS,
     paint_chevron,
 };
 use super::calendar::clock_text;
@@ -96,8 +96,10 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
 
     // Indicator reads also touch COM/registry and must not happen inside
     // the draw closure either.
-    let status = super::bar::controls_for(is_primary).status;
-    let clock = status.then(clock_text);
+    let controls = super::bar::controls_for(is_primary);
+    let status = controls.status;
+    let (clock_rect, date) = clock_layout(snapshot.width, dpi, bar_h, &controls);
+    let clock = status.then(|| clock_text(date));
     let indicators = status.then(|| {
         let wifi = if super::control_state::snapshot().wifi.unwrap_or(false) {
             Icon::Wifi
@@ -184,9 +186,6 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             return;
         };
 
-        let clock_w = scaled(CLOCK_LABEL_WIDTH, dpi);
-        let clock_x = snapshot.width / 2 - clock_w / 2;
-        let clock_rect = RECT { left: clock_x, top: 0, right: clock_x + clock_w, bottom: bar_h };
         if snapshot.hovered == Some(BarRegion::Clock) {
             hover(ctx, clock_rect, scaled(6, dpi));
         }

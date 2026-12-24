@@ -81,6 +81,7 @@ fn load_valid_toml_matches_the_documented_example() {
     assert_eq!(config.schema_version, 1);
     assert_eq!(config.appearance.overview_scale_percent, None);
     assert!(config.appearance.clock_and_controls_on_all_monitors);
+    assert!(config.appearance.show_clock_date);
     assert!(!config.general.start_with_windows);
     assert_eq!(config.general.workspace_backend, "managed");
     assert_eq!(config.input.move_modifier, "Alt");
@@ -129,6 +130,7 @@ fn save_then_load_round_trips_exactly() {
     config.appearance.animation_scale = 0.5;
     config.appearance.overview_scale_percent = Some(125);
     config.appearance.clock_and_controls_on_all_monitors = false;
+    config.appearance.show_clock_date = false;
     config.appearance.glass.shared.gloss = 80;
     config.appearance.glass.bar = Some(groveshell_config::Glass { transparency: 65, gloss: 20 });
 
@@ -169,6 +171,7 @@ fn default_config_has_sane_defaults_for_new_appearance_and_input_fields() {
     assert_eq!(config.appearance.dock_alignment, "center");
     assert!(!config.appearance.top_bar_blur);
     assert!(config.appearance.clock_and_controls_on_all_monitors);
+    assert!(config.appearance.show_clock_date);
     assert!(!config.appearance.overview_blur);
     assert!(!config.appearance.reduced_motion);
     assert_eq!(config.input.overview_modifier, "Super");

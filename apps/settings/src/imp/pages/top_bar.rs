@@ -13,6 +13,7 @@ const ALL_MONITORS: u32 = 4;
 const RESET: u32 = 5;
 const AUTO_SCALE: u32 = 6;
 const SCALE: u32 = 7;
+const CLOCK_DATE: u32 = 8;
 // Each group reserves its base for the override switch and +1/+2 for sliders.
 const SHARED: u32 = 10;
 const BAR: u32 = 20;
@@ -104,6 +105,10 @@ fn cards_for(a: &AppearanceConfig) -> Vec<Card> {
                 .with_description("Turn off to show both only on your main monitor."),
             );
             rows.push(
+                toggle(CLOCK_DATE, "Show date beside clock", a.show_clock_date)
+                    .with_description("Use the short date format from Windows regional settings."),
+            );
+            rows.push(
                 Row::new(HEIGHT, "Height")
                     .with_glyph(glyph::RESIZE)
                     .with_control(Control::Slider {
@@ -151,6 +156,7 @@ fn activate(a: &mut AppearanceConfig, id: u32) {
         ALL_MONITORS => {
             a.clock_and_controls_on_all_monitors = !a.clock_and_controls_on_all_monitors;
         }
+        CLOCK_DATE => a.show_clock_date = !a.show_clock_date,
         BAR_BLUR => a.top_bar_blur = !a.top_bar_blur,
         FLYOUT_BLUR => g.disable_flyout_blur = !g.disable_flyout_blur,
         RESET => {
@@ -210,6 +216,18 @@ impl Page for TopBarPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clock_date_defaults_on_and_toggles_independently() {
+        let mut a = AppearanceConfig::default();
+        for expected in [true, false] {
+            let cards = cards_for(&a);
+            let row = cards.iter().flat_map(|card| &card.rows).find(|r| r.id == CLOCK_DATE).unwrap();
+            assert!(matches!(row.control, Control::Toggle { on } if on == expected));
+            activate(&mut a, CLOCK_DATE);
+            assert!(a.clock_and_controls_on_all_monitors);
+        }
+    }
+
     #[test]
     fn scaling_starts_automatic_and_manual_values_stay_in_range() {
         let mut a = AppearanceConfig::default();

@@ -157,7 +157,7 @@ pub(crate) fn day_cell(layout: &CalLayout, first_dow: i32, day: i32) -> RECT {
     }
 }
 
-pub(crate) fn clock_text() -> String {
+pub(crate) fn clock_text(show_date: bool) -> String {
     // SAFETY: no preconditions.
     let t = unsafe { GetLocalTime() };
     let hour12 = match t.wHour % 12 {
@@ -165,7 +165,33 @@ pub(crate) fn clock_text() -> String {
         h => h,
     };
     let ampm = if t.wHour < 12 { "AM" } else { "PM" };
-    format!("{hour12:02}:{:02} {ampm}", t.wMinute)
+    let time = format!("{hour12:02}:{:02} {ampm}", t.wMinute);
+    if show_date {
+        if let Some(date) = short_date(&t) {
+            return format!("{date}  ·  {time}");
+        }
+    }
+    time
+}
+
+fn short_date(t: &windows::Win32::Foundation::SYSTEMTIME) -> Option<String> {
+    use windows::Win32::Globalization::{GetDateFormatEx, DATE_SHORTDATE};
+    let mut buffer = [0u16; 128];
+    // SAFETY: null locale and format use the user's regional overrides.
+    // Use the time sample from this same paint, including at midnight.
+    let len = unsafe { GetDateFormatEx(None, DATE_SHORTDATE, Some(t), None, Some(&mut buffer), None) };
+    (len > 1).then(|| String::from_utf16_lossy(&buffer[..len as usize - 1]))
+}
+
+#[test]
+fn regional_clock_date_uses_the_supplied_day() {
+    let mut t = windows::Win32::Foundation::SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 24, ..Default::default() };
+    let today = short_date(&t).unwrap();
+    t.wDay += 1;
+    assert_ne!(today, short_date(&t).unwrap());
+    assert!(!today.contains('\0'));
+    assert!(!clock_text(false).contains('·'));
+    assert!(clock_text(true).contains('·'));
 }
 
 thread_local! {

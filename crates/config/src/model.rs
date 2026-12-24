@@ -112,6 +112,7 @@ pub struct AppearanceConfig {
     pub glass: GlassTheme,
     pub top_bar_blur: bool,
     pub clock_and_controls_on_all_monitors: bool,
+    pub show_clock_date: bool,
     pub overview_blur: bool,
     pub reduced_motion: bool,
     /// When set, the shell surfaces (top bar, dock, overview) render with a
@@ -143,6 +144,7 @@ impl Default for AppearanceConfig {
             glass: GlassTheme::default(),
             top_bar_blur: false,
             clock_and_controls_on_all_monitors: true,
+            show_clock_date: true,
             overview_blur: false,
             reduced_motion: false,
             high_contrast: false,
