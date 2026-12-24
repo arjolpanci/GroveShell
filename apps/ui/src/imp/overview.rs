@@ -371,6 +371,17 @@ pub(crate) enum OverviewMode {
     },
 }
 
+impl OverviewMode {
+    // An empty workspace needs a frame with no previews. A closing
+    // overlay must retain its last frame until ShowWindow hides it.
+    fn frame_thumbs(&self) -> Option<&[ThumbAnim]> {
+        match self {
+            Self::Live { thumbs, .. } => Some(thumbs),
+            Self::Closed => None,
+        }
+    }
+}
+
 /// One window preview being dragged between cards in the overview.
 pub(crate) struct WindowDrag {
     pub(crate) hwnd: isize,
@@ -1212,10 +1223,7 @@ fn open_overview_inner(monitor: &str, park_at: Option<f64>) {
         super::overview_gpu::paint_dash(gpu, monitor, ov);
         let (pages, current) = strip_pages(monitor);
         super::overview_gpu::paint_strip_if_changed(gpu, monitor, pages, current);
-        let thumbs: &[ThumbAnim] = match &ov.mode {
-            OverviewMode::Live { thumbs, .. } => thumbs,
-            OverviewMode::Closed => &[],
-        };
+        let thumbs = ov.mode.frame_thumbs()?;
         super::overview_gpu::update_transforms(
             ov.hwnd,
             gpu,
@@ -1517,7 +1525,19 @@ fn close_overview_inner(monitor: &str, focus_after: Option<HWND>, launching: boo
             None
         };
         raise_and_activate(target);
-        restack_previews(monitor, target, fallback, duration);
+        // A desktop swipe already painted its landing frame. Keep that
+        // image until hide instead of swapping in a newly unparked surface.
+        if duration > 0 {
+            restack_previews(monitor, target, fallback, duration);
+        }
+        // SAFETY: foreground query only. Retry at handoff only if Windows
+        // declined the initial request or focus returns to the overview.
+        let activated = unsafe { GetForegroundWindow() == target };
+        STATE.with(|s| {
+            if let Some(ov) = s.borrow_mut().as_mut().and_then(|st| st.overviews.get_mut(monitor)) {
+                ov.yield_focus = activated;
+            }
+        });
     }
 
     // SAFETY: `overview_hwnd` is a valid, process-lifetime window.
@@ -1557,9 +1577,6 @@ fn restack_previews(monitor: &str, top: HWND, fallback: Option<RECT>, duration: 
         if ov.adjustment.transition_target() == Some(0.0) {
             ov.adjustment.ease_to_at(0.0, duration, Easing::OutQuad, Instant::now());
         }
-        // SAFETY: foreground query only. Retry at handoff only if Windows
-        // declined the initial request or focus returns to the overview.
-        ov.yield_focus = unsafe { GetForegroundWindow() == top };
         Some(())
     });
 }
@@ -2560,6 +2577,14 @@ pub(crate) fn snap_carousel_over(
             .and_then(|st| st.overviews.get(monitor))
             .is_some_and(|ov| ov.close_on_carousel_land)
     });
+    let duration = super::design::motion::effective_ms(duration_ms);
+    if switch_on_land && duration == 0 {
+        // An instant adjustment never transitions, so no tick will
+        // report carousel_done. Finish the handoff here.
+        commit_workspace_switch(monitor, target_index);
+        close_overview(monitor, close_after);
+        return;
+    }
     if !switch_on_land {
         commit_workspace_switch(monitor, target_index);
     }
@@ -2582,7 +2607,7 @@ pub(crate) fn snap_carousel_over(
         }
         ov.carousel.ease_to_at(
             to,
-            super::design::motion::effective_ms(duration_ms),
+            duration,
             Easing::OutCubic,
             Instant::now(),
         );
@@ -3927,10 +3952,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(monitor)?;
         let gpu = ov.gpu.as_ref()?;
-        let thumbs: &[ThumbAnim] = match &ov.mode {
-            OverviewMode::Live { thumbs, .. } => thumbs,
-            OverviewMode::Closed => &[],
-        };
+        let thumbs = ov.mode.frame_thumbs()?;
         if let Some(layer) = &gpu.scrim {
             super::gpu::set_opacity_uncommitted(layer, ov.search_dim.value() as f32 * 0.94);
         }
@@ -3965,7 +3987,7 @@ pub(crate) fn on_animation_tick(monitor: &str) {
         }
         Some(())
     });
-    if gpu_updated.is_none() {
+    if gpu_updated.is_none() && fade_alpha.is_some() {
         repaint_overview(overview_hwnd);
     }
 
@@ -4044,15 +4066,23 @@ pub(crate) fn on_animation_tick(monitor: &str) {
                 // Read before hiding, which hands the foreground on.
                 // SAFETY: a plain query.
                 let foreground = unsafe { GetForegroundWindow() };
-                // Drop the live previews before hiding: a registration
-                // left alive keeps DWM compositing a thumbnail over a
-                // window that is no longer showing one.
-                super::thumbnails::clear(overview_hwnd);
+                // Hide first so DWM cannot present the bare backing
+                // surface between unregistering the previews and hiding.
                 // SAFETY: `overview_hwnd` is a valid, process-lifetime
                 // window.
                 unsafe {
                     let _ = ShowWindow(overview_hwnd, SW_HIDE);
                 }
+                // ShowWindow can dispatch messages. A reopened picker
+                // owns the registrations and foreground again.
+                let still_closed = STATE.with(|s| {
+                    s.borrow().as_ref().and_then(|st| st.overviews.get(monitor))
+                        .is_some_and(|ov| ov.hwnd == overview_hwnd && matches!(ov.mode, OverviewMode::Closed))
+                });
+                if !still_closed {
+                    return;
+                }
+                super::thumbnails::clear(overview_hwnd);
                 // The moment nobody is looking at the card is the moment
                 // to take a fresh picture for it.
                 super::request_desktop_capture();
@@ -4214,6 +4244,14 @@ mod tests {
         super::retarget_search(&mut dim, true, 0, mid);
         assert_eq!(dim.value(), 1.);
         assert!(!dim.is_transitioning());
+    }
+
+    #[test]
+    fn closing_a_swipe_does_not_submit_an_empty_workspace_frame() {
+        let mut mode = OverviewMode::Live { thumbs: vec![], cards: vec![] };
+        assert!(mode.frame_thumbs().unwrap().is_empty());
+        mode = OverviewMode::Closed;
+        assert!(mode.frame_thumbs().is_none());
     }
 
     #[test]
