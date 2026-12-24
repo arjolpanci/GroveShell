@@ -97,6 +97,14 @@ impl Key {
         result == ERROR_SUCCESS && self.read(BANNER) == Ok(value)
     }
 
+    fn give_back(&self, prior: Option<u32>) -> bool {
+        match self.read(BANNER) {
+            Ok(Some(0)) => self.set(prior),
+            Ok(_) => true, // Respect a newer choice in Windows Settings.
+            Err(_) => false,
+        }
+    }
+
     fn eligible(&self) -> bool {
         [w!("Enabled"), w!("ShowInActionCenter")]
             .into_iter()
@@ -136,15 +144,35 @@ fn restore_from(path: &Path, mut apply: impl FnMut(&str, Option<u32>) -> bool) -
     }
 }
 
+// Do not let a second UI process or simultaneous recovery overwrite the
+// original record. The OS releases this lock even on hard termination.
+fn lock(path: &Path) -> Option<fs::File> {
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 pub fn restore() -> bool {
     let Some(path) = path() else { return false };
-    let ok = restore_from(&path, |id, prior| match Key::open(id) {
+    if matches!(path.try_exists(), Ok(false)) {
+        return true;
+    }
+    let Some(_guard) = lock(&path) else {
+        return false;
+    };
+    restore_locked(&path)
+}
+
+fn restore_locked(path: &Path) -> bool {
+    let ok = restore_from(path, |id, prior| match Key::open(id) {
         Ok(None) => true, // Uninstalled. Never recreate the sender.
-        Ok(Some(key)) => match key.read(BANNER) {
-            Ok(Some(0)) => key.set(prior),
-            Ok(_) => true, // Respect a newer choice in Windows Settings.
-            Err(_) => false,
-        },
+        Ok(Some(key)) => key.give_back(prior),
         Err(_) => false,
     });
     if !ok {
@@ -157,15 +185,19 @@ pub fn restore() -> bool {
 pub struct Session {
     path: PathBuf,
     journal: Journal,
+    _guard: fs::File,
 }
 
 impl Session {
     pub fn begin() -> Option<Self> {
-        if !restore() {
+        let path = path()?;
+        let guard = lock(&path)?;
+        if !restore_locked(&path) {
             return None;
         }
         Some(Self {
-            path: path()?,
+            path,
+            _guard: guard,
             journal: Journal::new(),
         })
     }
@@ -174,15 +206,19 @@ impl Session {
         let Ok(Some(key)) = Key::open(id) else {
             return false;
         };
-        if !key.eligible() || self.journal.contains_key(id) {
+        Self::claim_key(&self.path, &mut self.journal, id, &key)
+    }
+
+    fn claim_key(path: &Path, journal: &mut Journal, id: &str, key: &Key) -> bool {
+        if !key.eligible() || journal.contains_key(id) {
             return false;
         }
         let Ok(prior @ (None | Some(1))) = key.read(BANNER) else {
             return false;
         };
-        self.journal.insert(id.to_owned(), prior);
-        if save(&self.path, &self.journal).is_err() {
-            self.journal.remove(id);
+        journal.insert(id.to_owned(), prior);
+        if save(path, journal).is_err() {
+            journal.remove(id);
             return false;
         }
         key.read(BANNER) == Ok(prior) && key.set(Some(0))
@@ -198,7 +234,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.journal.is_empty() {
-            restore();
+            restore_locked(&self.path);
         }
     }
 }
@@ -206,6 +242,82 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_recovery_cannot_take_a_live_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sender.json");
+        let guard = lock(&p).unwrap();
+        assert!(lock(&p).is_none());
+        drop(guard);
+        assert!(lock(&p).is_some());
+    }
+
+    #[test]
+    #[ignore = "creates and removes a private volatile test key under HKCU Software"]
+    fn volatile_registry_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let name = HSTRING::from(format!(
+            r"Software\GroveShellBannerTest-{}",
+            std::process::id()
+        ));
+        let mut handle = HKEY::default();
+        let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
+        // SAFETY: local buffers and a unique volatile test key. No Windows sender is used.
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &name,
+                0,
+                None,
+                REG_OPTION_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut handle,
+                Some(&mut disposition),
+            )
+            .ok()
+            .unwrap();
+        }
+        let key = Key(handle);
+        assert_eq!(disposition, REG_CREATED_NEW_KEY);
+        let mut journal = Journal::new();
+        for prior in [None, Some(1), Some(0)] {
+            if prior.is_some() {
+                assert!(key.set(prior));
+            }
+            assert_eq!(
+                Session::claim_key(&path, &mut journal, "test", &key),
+                prior != Some(0)
+            );
+            assert_eq!(key.read(BANNER), Ok(Some(0)));
+            assert!(restore_from(&path, |_, value| key.give_back(value)));
+            assert_eq!(key.read(BANNER), Ok(prior));
+            journal.clear();
+        }
+        // A failed journal write must leave the sender untouched.
+        assert!(key.set(Some(1)));
+        assert!(!Session::claim_key(
+            &dir.path().join("missing/record.json"),
+            &mut journal,
+            "test",
+            &key
+        ));
+        assert_eq!(key.read(BANNER), Ok(Some(1)));
+        assert!(journal.is_empty());
+        // A later explicit choice wins over our "absent" backup.
+        assert!(key.set(None));
+        assert!(Session::claim_key(&path, &mut journal, "test", &key));
+        assert!(key.set(Some(1)));
+        assert!(restore_from(&path, |_, value| key.give_back(value)));
+        assert_eq!(key.read(BANNER), Ok(Some(1)));
+        drop(key);
+        // SAFETY: delete only the test-owned key created above.
+        unsafe {
+            RegDeleteKeyW(HKEY_CURRENT_USER, &name).ok().unwrap();
+        }
+    }
 
     #[test]
     fn interrupted_handoff_restores_absence_and_explicit_on_and_retries_only_failures() {

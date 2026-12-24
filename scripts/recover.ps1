@@ -18,7 +18,7 @@ Start-Sleep -Milliseconds 500
 $bannerRecord = Join-Path $env:LOCALAPPDATA 'GroveShell\notification-banners.json'
 if (Test-Path -LiteralPath $bannerRecord) {
     try {
-        $saved = Get-Content -Raw -LiteralPath $bannerRecord -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $saved = Get-Content -Raw -Encoding UTF8 -LiteralPath $bannerRecord -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         if ($saved -isnot [pscustomobject]) { throw "Invalid banner record" }
         foreach ($app in $saved.PSObject.Properties) {
             if (!$app.Name -or $app.Name -match '[\\/\x00]' -or ($null -ne $app.Value -and $app.Value -ne 1)) {
