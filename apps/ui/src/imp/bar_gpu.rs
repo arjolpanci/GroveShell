@@ -26,7 +26,7 @@ use super::bar::{
     qs_pill_layout, scaled, tray_chevron_rect,
     tray_icon_rect, BarRegion, ACTIVITIES_LABEL_WIDTH, ACTIVITIES_LABEL_X, BAR_HOVER_ALPHA,
     CLOCK_LABEL_WIDTH, QS_PILL_RADIUS,
-    TRAY_CHEVRON_GLYPH, WS_DOTS_X, WS_DOT_RADIUS, WS_DOT_SLOT_WIDTH,
+    TRAY_CHEVRON_GLYPH,
 };
 use super::calendar::clock_text;
 use super::icons::{battery_icon, fluent_glyph, volume_icon, Icon};
@@ -169,36 +169,14 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             face,
         );
 
-        if snapshot.hovered == Some(BarRegion::Dots) && snapshot.workspace_count > 0 {
-            let dots_rect = RECT {
-                left: scaled(WS_DOTS_X, dpi),
-                top: 0,
-                right: scaled(WS_DOTS_X, dpi)
-                    + snapshot.workspace_count as i32 * scaled(WS_DOT_SLOT_WIDTH, dpi),
-                bottom: bar_h,
-            };
-            hover(ctx, dots_rect, scaled(6, dpi));
-        }
-        let dot_mid_y = bar_h / 2;
-        let dot_slot_w = scaled(WS_DOT_SLOT_WIDTH, dpi);
-        let dot_radius = scaled(WS_DOT_RADIUS, dpi);
-        for i in 0..snapshot.workspace_count {
-            let cx = scaled(WS_DOTS_X, dpi) + i as i32 * dot_slot_w + dot_slot_w / 2;
-            let color = if i == snapshot.current_index {
-                super::design::color::accent()
-            } else {
-                super::design::color::text_muted()
-            };
-            // A circle is a rounded rect whose radius is half its side, so
-            // no separate ellipse primitive is needed.
-            let dot = RECT {
-                left: cx - dot_radius,
-                top: dot_mid_y - dot_radius,
-                right: cx + dot_radius,
-                bottom: dot_mid_y + dot_radius,
-            };
-            super::gpu::fill_rounded_rect(ctx, to_d2d(dot), dot_radius as f32, color);
-        }
+        super::bar::paint_workspace_dots(
+            &mut super::canvas::D2DCanvas::new(ctx, dpi),
+            dpi,
+            bar_h,
+            snapshot.workspace_count,
+            snapshot.current_index,
+            snapshot.hovered,
+        );
 
         let (Some(clock), Some((wifi_icon, vol_icon, battery))) = (clock.as_deref(), indicators)
         else {

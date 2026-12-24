@@ -1339,6 +1339,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            if matches!(role, Role::Bar { .. }) { on_bar_mouse_leave(hwnd); }
             if role == Role::Calendar { calendar::capture_lost(hwnd); }
             if role == Role::QuickSettings { quick_settings::capture_lost(hwnd); }
             // Mouse capture moved to some other window (or none) without

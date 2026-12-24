@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
-    Ellipse, FillRect, RoundRect, SelectObject, SetBkMode, SetTextColor, SRCCOPY,
+    FillRect, RoundRect, SelectObject, SetBkMode, SetTextColor, SRCCOPY,
     BeginPaint, EndPaint, PAINTSTRUCT, TRANSPARENT, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
     GetStockObject, NULL_PEN,
 };
@@ -145,24 +145,60 @@ pub(crate) const CLOCK_LABEL_WIDTH: i32 = 130;
 pub(crate) const QS_LABEL_MARGIN: i32 = 8;
 
 /// Bar-side workspace indicator: a row of small dots to the right of
-/// "Activities," current one filled, the rest outlined.
-pub(crate) const WS_DOTS_X: i32 = ACTIVITIES_LABEL_X + ACTIVITIES_LABEL_WIDTH + 8;
-pub(crate) const WS_DOT_SLOT_WIDTH: i32 = 14;
-pub(crate) const WS_DOT_RADIUS: i32 = 3;
+/// "Activities," with the current workspace in the accent color.
+const WS_DOTS_X: i32 = ACTIVITIES_LABEL_X + ACTIVITIES_LABEL_WIDTH + 8;
+const WS_DOT_SLOT_WIDTH: i32 = 14;
+const WS_DOT_RADIUS: i32 = 3;
 
 /// A bar's clickable regions — shared between `on_bar_click` (dispatch),
 /// `on_bar_hover` (hover highlight + hand cursor), and `paint_bar` (the
 /// highlight itself), so all three agree on where a click target
-/// actually is. `Activities`/`Dots` exist on every monitor's bar; the
+/// actually is. `Activities`/`Workspace` exist on every monitor's bar; the
 /// rest are primary-bar-only (see `region_at`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarRegion {
     Activities,
-    Dots,
+    Workspace(usize),
     Clock,
     QsPill,
     TrayChevron,
     TrayIcon(usize),
+}
+
+/// Keep the entire slot clickable even as its dot grows. The outer ring
+/// distinguishes hover from the current workspace without relying on hue.
+pub(super) fn paint_workspace_dots(
+    canvas: &mut dyn super::canvas::Canvas,
+    dpi: u32,
+    bar_h: i32,
+    count: usize,
+    current: usize,
+    hovered: Option<BarRegion>,
+) {
+    use super::design::color;
+
+    let slot = scaled(WS_DOT_SLOT_WIDTH, dpi);
+    let first = scaled(WS_DOTS_X, dpi) + slot / 2;
+    let cy = bar_h / 2;
+    for index in 0..count {
+        let cx = first + index as i32 * slot;
+        let circle = |r: i32| RECT { left: cx - r, top: cy - r, right: cx + r, bottom: cy + r };
+        let hot = hovered == Some(BarRegion::Workspace(index));
+        if hot {
+            let width = scaled(1, dpi).max(1);
+            let ring = slot / 2 - width;
+            canvas.stroke_round_rect(circle(ring), ring, COLORREF(color::text()), width as f32);
+        }
+        let radius = scaled(WS_DOT_RADIUS + i32::from(hot), dpi);
+        let fill = if index == current {
+            color::accent()
+        } else if hot {
+            color::text()
+        } else {
+            color::text_muted()
+        };
+        canvas.fill_round_rect(circle(radius), radius, COLORREF(fill));
+    }
 }
 
 /// Which clickable region (if any) `x` falls under, given this bar's
@@ -177,7 +213,7 @@ fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, is_primary: bool, wor
     let dot_slot_w = scaled(WS_DOT_SLOT_WIDTH, dpi);
     let dots_width = workspace_count as i32 * dot_slot_w;
     if (dots_x..dots_x + dots_width).contains(&x) {
-        return Some(BarRegion::Dots);
+        return Some(BarRegion::Workspace(((x - dots_x) / dot_slot_w) as usize));
     }
     if !is_primary {
         return None;
@@ -467,29 +503,11 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
                     .map(|t| (t.workspace_ids().len(), t.current_index()))
             })
             .unwrap_or((0, 0));
-        if hovered_region == Some(BarRegion::Dots) && workspace_count > 0 {
-            let dots_rect = RECT {
-                left: scaled(WS_DOTS_X, dpi),
-                top: 0,
-                right: scaled(WS_DOTS_X, dpi) + workspace_count as i32 * scaled(WS_DOT_SLOT_WIDTH, dpi),
-                bottom: bar_h,
-            };
-            draw_hover_highlight(hdc, dots_rect, scaled(6, dpi));
-        }
-        let dot_mid_y = bar_h / 2;
-        let dot_slot_w = scaled(WS_DOT_SLOT_WIDTH, dpi);
-        let dot_radius = scaled(WS_DOT_RADIUS, dpi);
-        let filled_brush = CreateSolidBrush(COLORREF(super::design::color::accent()));
-        let empty_brush = CreateSolidBrush(COLORREF(super::design::color::text_muted()));
-        for i in 0..workspace_count {
-            let cx = scaled(WS_DOTS_X, dpi) + i as i32 * dot_slot_w + dot_slot_w / 2;
-            let brush = if i == current_index { filled_brush } else { empty_brush };
-            let previous = SelectObject(hdc, brush);
-            let _ = Ellipse(hdc, cx - dot_radius, dot_mid_y - dot_radius, cx + dot_radius, dot_mid_y + dot_radius);
-            SelectObject(hdc, previous);
-        }
-        let _ = DeleteObject(filled_brush);
-        let _ = DeleteObject(empty_brush);
+        // SAFETY: the canvas only borrows this paint pass's live DC.
+        paint_workspace_dots(
+            &mut super::canvas::GdiCanvas::new(hdc, dpi),
+            dpi, bar_h, workspace_count, current_index, hovered_region,
+        );
 
         if is_primary {
             let clock_w = scaled(CLOCK_LABEL_WIDTH, dpi);
@@ -583,10 +601,7 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
 
     match region {
         Some(BarRegion::Activities) => super::overview::toggle_overview_for(monitor),
-        Some(BarRegion::Dots) => {
-            let dots_x = scaled(WS_DOTS_X, dpi);
-            let dot_slot_w = scaled(WS_DOT_SLOT_WIDTH, dpi);
-            let index = ((x - dots_x) / dot_slot_w) as usize;
+        Some(BarRegion::Workspace(index)) => {
             let overview_open = STATE
                 .with(|s| {
                     s.borrow().as_ref().and_then(|st| st.overviews.get(monitor))
@@ -679,13 +694,8 @@ pub(crate) fn open_settings_page(page: Option<&str>) {
     }
 }
 
-/// Bar-only mouse tracking: whether the pointer sits over the status
-/// pill, for the hover highlight in `paint_bar`. `TrackMouseEvent`
-/// arms a one-shot `WM_MOUSELEAVE` so the highlight clears the instant
-/// the pointer leaves the bar entirely, not just when it moves to
-/// another spot on the bar. The status pill only exists on the primary
-/// bar (Quick Settings stays primary-only), so non-primary bars early
-/// return.
+/// Track each control on its own monitor. TrackMouseEvent arms a one-shot
+/// WM_MOUSELEAVE so the highlight clears when the pointer leaves the bar.
 pub(crate) fn on_bar_hover(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let bar_width = STATE.with(|s| {
@@ -704,7 +714,7 @@ pub(crate) fn on_bar_hover(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
 
     let tip = match region {
         Some(BarRegion::Activities) => "Activities (Windows key)".into(),
-        Some(BarRegion::Dots) => "Workspaces (Ctrl + Alt + Left / Right)".into(),
+        Some(BarRegion::Workspace(index)) => format!("Workspace {} (Ctrl + Alt + Left / Right)", index + 1),
         Some(BarRegion::Clock) => "Open calendar".into(),
         Some(BarRegion::QsPill) => format!("Control center\nVolume: {}%{}", get_volume_percent().unwrap_or(0), if get_mute() == Some(true) { " (muted)" } else { "" }),
         Some(BarRegion::TrayChevron) => "Show hidden notification icons".into(),
@@ -835,6 +845,79 @@ pub(crate) fn raise_bars_topmost(monitor: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_hover_and_click_share_each_full_slot() {
+        for dpi in [96, 120, 144, 192, 240] {
+            let start = scaled(WS_DOTS_X, dpi);
+            let slot = scaled(WS_DOT_SLOT_WIDTH, dpi);
+            let h = scaled(super::super::state::BAR_HEIGHT, dpi);
+            for primary in [false, true] {
+                let hit = |x, count| region_at(x, dpi, 3840, h, primary, count);
+                assert!(hit(start - 1, 3).is_none());
+                assert!(hit(start, 0).is_none());
+                for index in 0..3 {
+                    let left = start + index * slot;
+                    for x in left..left + slot {
+                        assert!(hit(x, 3) == Some(BarRegion::Workspace(index as usize)));
+                    }
+                }
+                assert!(hit(start + 3 * slot, 3).is_none());
+                assert!(hit(start + slot, 1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hover_only_changes_pixels_in_the_target_workspace() {
+        use windows::Win32::Graphics::Gdi::{CreateDIBSection, GdiFlush, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS};
+
+        for dpi in [96, 144, 192] {
+            let start = scaled(WS_DOTS_X, dpi);
+            let slot = scaled(WS_DOT_SLOT_WIDTH, dpi);
+            let width = start + 3 * slot;
+            let height = scaled(super::super::state::BAR_HEIGHT, dpi);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: this test owns the memory DC and DIB. Copy the pixels
+            // after flushing GDI, then deselect the bitmap before deleting it.
+            let render = |hover| unsafe {
+                let dc = CreateCompatibleDC(None);
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let old = SelectObject(dc, bitmap);
+                let len = (width * height) as usize;
+                std::ptr::write_bytes(bits.cast::<u32>(), 0, len);
+                paint_workspace_dots(&mut super::super::canvas::GdiCanvas::new(dc, dpi), dpi, height, 3, 1, hover);
+                let _ = GdiFlush();
+                let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), len).to_vec();
+                SelectObject(dc, old);
+                let _ = DeleteObject(bitmap);
+                let _ = DeleteDC(dc);
+                pixels
+            };
+            let idle = render(None);
+            for index in 0..3 {
+                let hovered = render(Some(BarRegion::Workspace(index)));
+                assert_ne!(idle, hovered);
+                let left = start + index as i32 * slot;
+                for (i, (a, b)) in idle.iter().zip(&hovered).enumerate() {
+                    if a != b {
+                        assert!((left..left + slot).contains(&(i as i32 % width)));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_click_that_dismissed_a_popup_does_not_reopen_it() {
