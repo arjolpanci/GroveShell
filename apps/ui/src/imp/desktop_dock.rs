@@ -54,10 +54,6 @@ const REVEAL_BAND: i32 = 3;
 /// Routed to the dock in `wndproc`.
 pub(crate) const APPBAR_CALLBACK_MSG: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x1D;
 
-/// Right-click menu command ids.
-const MENU_PIN: u32 = 1;
-const MENU_OPEN_NEW: u32 = 2;
-
 /// 96-DPI layout metrics for the floating desktop dock. Deliberately a
 /// touch roomier than the overview dock (`dock.rs`) so it reads as a
 /// first-class, macOS-style dock rather than a compact dash.
@@ -1182,6 +1178,7 @@ impl DockWindow {
     /// Opens the picker once the pointer has rested on an icon with
     /// several windows, if hovering is set to.
     fn update_hover_picker(&mut self) {
+        if super::jump_list::active(self.hwnd) { return; }
         let features = super::state::dock_features();
         let over = self.cursor_x.and_then(|x| icon_at(&self.icon_rects(), x));
         if over != self.hover_icon.map(|(i, _)| i) {
@@ -1243,11 +1240,7 @@ impl DockWindow {
         self.refresh_bin();
     }
 
-    /// A right-click at window-local `x`: pin/unpin (and "open new window")
-    /// for the icon under it, via the same persisted pinned list the
-    /// overview dash uses — so the two surfaces stay in sync. A running-
-    /// but-unpinned entry (no launch path) gets no menu, matching the
-    /// overview dock.
+    /// The desktop and Activities share app commands and pinned paths.
     pub(crate) fn on_right_click(&mut self, x: i32) {
         let Some(i) = icon_at(&self.icon_rects(), x) else { return };
         if self.extras.get(i.wrapping_sub(self.apps.len())) == Some(&super::dock_extras::Extra::RecycleBin)
@@ -1256,51 +1249,12 @@ impl DockWindow {
             self.bin_menu();
             return;
         }
-        let Some(launch_path) = self.apps.get(i).and_then(|a| a.launch_path.clone()) else {
-            return;
-        };
-
-        // SAFETY: a standard, synchronous popup-menu sequence; `menu` is
-        // destroyed on every path before returning.
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let is_pinned = super::dock::pinned_paths().contains(&launch_path);
-            let pin_label = if is_pinned { w!("Unpin from dock") } else { w!("Pin to dock") };
-            let _ = AppendMenuW(menu, MF_STRING, MENU_PIN as usize, pin_label);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_NEW as usize, w!("Open new window"));
-
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
-            // A top-most `WS_EX_NOACTIVATE` window must be foregrounded for
-            // `TrackPopupMenu` to stay open — same dance the overview dock
-            // does for its menu.
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                point.x,
-                point.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 as u32 {
-                MENU_PIN => {
-                    if is_pinned {
-                        super::dock::unpin_app(&launch_path);
-                    } else {
-                        super::dock::pin_app(launch_path);
-                    }
-                }
-                MENU_OPEN_NEW => super::dock::launch_new_instance(&launch_path),
-                _ => {}
-            }
+        if let Some(app) = self.apps.get(i) {
+            super::jump_list::request(self.hwnd, None, super::jump_list::App::from_dock(app));
         }
+    }
 
-        // Reflect a pin/unpin immediately (the slow refresh would catch it
-        // within ~1s anyway, but this feels instant).
+    pub(super) fn pins_changed(&mut self) {
         let (icon_size, _) = super::state::dock_config();
         if self.refresh(icon_size) {
             self.reposition(true);
@@ -1468,6 +1422,7 @@ impl DockWindow {
         // A panel open above an icon keeps the dock up: the pointer is on
         // its way to (or in) the panel, not leaving the dock.
         let over_footprint = (in_x && pt.y >= self.base_top)
+            || super::jump_list::active(self.hwnd)
             || super::dock_popover::is_open_for(&super::dock_popover::PopoverAnchor::DesktopDock)
             // The fan stands on the dock: while any of it shows, on its
             // way back too, the dock stays up under it.

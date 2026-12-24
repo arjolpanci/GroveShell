@@ -60,7 +60,7 @@ pub(crate) fn packaged_id(id: Option<String>) -> Option<String> {
 }
 
 /// The AppUserModelID a shortcut carries, if any.
-fn shortcut_aumid(path: &Path) -> Option<String> {
+pub(super) fn shortcut_aumid(path: &Path) -> Option<String> {
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_DEFAULT};
     // SAFETY: the path outlives the call; the store and the value are
@@ -76,7 +76,7 @@ fn shortcut_aumid(path: &Path) -> Option<String> {
 
 /// The executable behind a window, for a running app the dock has no
 /// shortcut for.
-fn exe_path_of(hwnd: isize) -> Option<PathBuf> {
+pub(super) fn exe_path_of(hwnd: isize) -> Option<PathBuf> {
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -124,7 +124,7 @@ fn file_paths(items: &IShellItemArray) -> Vec<PathBuf> {
 }
 
 /// Carries out a drop of `items` on `target`.
-fn perform(target: &DropTarget, items: &IShellItemArray) {
+pub(super) fn perform(target: &DropTarget, items: &IShellItemArray) {
     // SAFETY: COM is initialised on the UI thread; every interface is
     // released on drop, and every string passed outlives its call.
     unsafe {

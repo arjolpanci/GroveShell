@@ -28,6 +28,11 @@ Keep the dock on your desktop, let it hide automatically, or show it only
 in Activities. Scroll over an app to cycle through its windows. Middle-click
 to open another one.
 
+Right-click an app on either dock for its Windows Jump List. Depending on
+the app, you may see tasks such as opening a private window, recent files,
+or custom shortcuts. GroveShell also shows dock and window commands when
+available. If Windows cannot provide the list, these commands still work.
+
 When an app has more windows than fit in the preview panel, use
 **Previous** and **Next** or scroll over the previews. After clicking
 the app to open the panel, **Page Up** and **Page Down** also work.
@@ -47,6 +52,9 @@ Click the clock for the calendar and recent notifications. Choose **Show
 more** or scroll over the list to see older items. Click a notification to
 open its app. **×** dismisses one notification, and **Clear all** clears
 Windows Notification Center. Use **Win + N** for actions such as replies.
+
+The clock shows a small app icon beside each notification sender, or a bell
+when Windows has no icon for the app.
 
 With notification access, new banners slide down below the main clock.
 Hover to keep a banner open. Click **×** to hide just the banner, or click

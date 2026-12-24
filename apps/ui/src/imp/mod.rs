@@ -17,6 +17,7 @@ pub(crate) use groveshell_ui_kit::design;
 mod desktop_capture;
 mod desktop_dock;
 mod dock;
+mod jump_list;
 mod dock_pins;
 mod dock_bounce;
 mod dock_drop;
@@ -1069,6 +1070,9 @@ unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let role = role_of(hwnd);
+    if matches!(msg, WM_CANCELMODE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KEYDOWN) {
+        jump_list::cancel(hwnd);
+    }
 
     match msg {
         WM_PAINT => match role {
@@ -1756,6 +1760,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER => {
             match wparam.0 {
+                jump_list::TIMER => jump_list::tick(hwnd),
                 hotplug::REFRESH_TIMER if role == Role::Calendar => hotplug::refresh(hwnd),
                 quick_settings::QS_TIMER_ID if role == Role::QuickSettings => quick_settings::tick(hwnd),
                 calendar::CAL_TIMER_ID if role == Role::Calendar => calendar::tick(hwnd),
@@ -1804,6 +1809,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            jump_list::cancel(hwnd);
             if role == Role::Dock { tooltips::destroy(hwnd); }
             if let Role::Bar { is_primary, .. } = role {
                 tooltips::destroy(hwnd);

@@ -17,8 +17,8 @@
 //!
 //! A click focuses (running — cycling through its windows on repeat
 //! clicks, see `next_window`) or launches (pinned, not running) an
-//! entry. Right-click offers pin/unpin and "open new window" for pinned
-//! entries (see `show_context_menu`). Dragging a **pinned** entry
+//! entry. Right-click shows the same Jump List and dock actions as
+//! the desktop dock. Dragging a **pinned** entry
 //! reorders the dock, or (dropped on a workspace card) launches it
 //! assigned to that workspace (see `DockDrag`/`on_dock_drag_end`).
 
@@ -28,17 +28,12 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, IPersistFile, STGM_READ};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
-    MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-};
-
 use super::state::scaled;
 
 /// 96-DPI dock layout metrics.
@@ -1462,60 +1457,15 @@ pub(crate) fn on_dash_middle_click(monitor: &str, x: i32, y: i32) {
     }
 }
 
-const MENU_ID_UNPIN: u32 = 1;
-const MENU_ID_PIN: u32 = 2;
-const MENU_ID_OPEN_NEW_WINDOW: u32 = 3;
-
-/// Shows the right-click context menu for the dock entry at `index`
-/// (already resolved by the caller via `dock_layout`'s slot hit-test),
-/// then performs whichever action was chosen. A running-but-unpinned
-/// entry (no `launch_path`) gets no menu at all — right-clicking it is
-/// a no-op, matching today's behavior — since there's no shortcut to
-/// pin or relaunch from a bare running-window entry.
 pub(crate) fn show_context_menu(monitor: &str, overview_hwnd: HWND, index: usize) {
-    let Some(app_launch_path) = super::state::STATE.with(|s| {
+    let app = super::state::STATE.with(|s| {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(monitor)?;
-        ov.dock_apps.get(index)?.launch_path.clone()
-    }) else {
-        tracing::info!(index, "show_context_menu: entry has no launch_path (running-unpinned), no menu");
-        return;
-    };
-    tracing::info!(path = ?app_launch_path, "show_context_menu: building menu");
-
-    // SAFETY: every call here is a standard, synchronous Win32 popup-menu
-    // sequence; `menu` is destroyed before returning on every path.
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let is_pinned = pinned_paths().contains(&app_launch_path);
-        let pin_label = if is_pinned { w!("Unpin from dock") } else { w!("Pin to dock") };
-        let pin_id = if is_pinned { MENU_ID_UNPIN } else { MENU_ID_PIN };
-        let _ = AppendMenuW(menu, MF_STRING, pin_id as usize, pin_label);
-        let _ = AppendMenuW(menu, MF_STRING, MENU_ID_OPEN_NEW_WINDOW as usize, w!("Open new window"));
-
-        let mut point = windows::Win32::Foundation::POINT::default();
-        let _ = GetCursorPos(&mut point);
-        let _ = SetForegroundWindow(overview_hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-            point.x,
-            point.y,
-            0,
-            overview_hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        tracing::info!(cmd = cmd.0, "show_context_menu: TrackPopupMenu returned");
-
-        match cmd.0 as u32 {
-            MENU_ID_UNPIN => unpin_app(&app_launch_path),
-            MENU_ID_PIN => pin_app(app_launch_path),
-            MENU_ID_OPEN_NEW_WINDOW => launch_new_instance(&app_launch_path),
-            _ => {}
-        }
+        Some(super::jump_list::App::from_dock(ov.dock_apps.get(index)?))
+    });
+    if let Some(app) = app {
+        super::jump_list::request(overview_hwnd, Some(monitor.to_owned()), app);
     }
-    super::overview::rebuild_open_overview_pages(monitor);
 }
 
 /// An in-progress drag of a **pinned** dock icon — either reordering it
