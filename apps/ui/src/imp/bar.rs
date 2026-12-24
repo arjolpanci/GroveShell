@@ -71,6 +71,9 @@ const QS_PILL_HEIGHT: i32 = 20;
 const QS_PILL_PADDING_X: i32 = 8;
 pub(super) const QS_ICON_SIZE: i32 = 15;
 const QS_ICON_GAP: i32 = 10;
+// Reserve room for the widest reading including a charging bolt. Text
+// follows DPI alone, so shortening the bar must not shrink this space.
+const BATTERY_LABEL_WIDTH: i32 = 62;
 pub(super) const QS_PILL_RADIUS: i32 = 10;
 const QS_PILL_RIGHT_MARGIN: i32 = 10;
 
@@ -133,7 +136,7 @@ pub(super) fn qs_pill_layout(bar_width: i32, dpi: u32, bar_h: i32) -> (RECT, [RE
     let gap = scaled(QS_ICON_GAP, dpi);
     let pad_x = scaled(QS_PILL_PADDING_X, dpi);
     let pill_h = scaled(QS_PILL_HEIGHT, dpi);
-    let pill_w = pad_x * 2 + icon * 3 + gap * 2;
+    let pill_w = pad_x * 2 + icon * 3 + gap * 2 + super::state::scaled(BATTERY_LABEL_WIDTH, dpi);
     let right_margin = scaled(QS_PILL_RIGHT_MARGIN, dpi);
     let pill = RECT {
         left: bar_width - right_margin - pill_w,
@@ -148,6 +151,39 @@ pub(super) fn qs_pill_layout(bar_width: i32, dpi: u32, bar_h: i32) -> (RECT, [RE
         *slot = RECT { left, top: icon_top, right: left + icon, bottom: icon_top + icon };
     }
     (pill, slots)
+}
+
+fn battery_label(status: Option<(u8, bool)>) -> String {
+    match status {
+        Some((percent, true)) => format!("{percent}% \u{26A1}\u{FE0E}"),
+        Some((percent, false)) => format!("{percent}%"),
+        None => "AC power".into(),
+    }
+}
+
+pub(super) fn paint_battery(
+    c: &mut impl super::canvas::Canvas,
+    pill: RECT,
+    slot: RECT,
+    status: Option<(u8, bool)>,
+    dpi: u32,
+) {
+    let color = COLORREF(super::design::color::text());
+    let left = if let Some((percent, _)) = status {
+        // Keep the fill level visible while the separate bolt shows charging.
+        c.icon_colored(slot, battery_icon(percent, false), color);
+        slot.right + super::state::scaled(3, dpi)
+    } else {
+        slot.left
+    };
+    let label = RECT {
+        left,
+        top: 0,
+        right: pill.right - scaled(QS_PILL_PADDING_X, dpi),
+        bottom: pill.top + pill.bottom,
+    };
+    c.set_text_color(color);
+    c.text(label, &battery_label(status), DT_VCENTER | DT_SINGLELINE);
 }
 
 /// Hit-test region for the painted (not native controls — there isn't
@@ -567,11 +603,9 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
             draw_icon(hdc, slots[0], wifi_icon, glyph_color);
             let vol_icon = volume_icon(get_mute().unwrap_or(false), get_volume_percent().unwrap_or(0));
             draw_icon(hdc, slots[1], vol_icon, glyph_color);
-            if let Some((pct, charging)) = battery_status() {
-                draw_icon(hdc, slots[2], battery_icon(pct, charging), glyph_color);
-            } else {
-                draw_text_in(hdc, slots[2], "AC", format);
-            }
+            paint_battery(
+                &mut super::canvas::GdiCanvas::new(hdc, dpi), pill, slots[2], battery_status(), dpi,
+            );
 
             if is_primary {
                 let chevron = tray_chevron_rect(pill, dpi, bar_h);
@@ -998,6 +1032,27 @@ mod tests {
     #[test]
     fn a_plain_click_with_nothing_dismissed_opens_the_popup() {
         assert!(!dismissal_swallows(None, BarRegion::QsPill, Instant::now()));
+    }
+
+    #[test]
+    fn battery_label_shows_the_level_and_only_marks_active_charging() {
+        assert_eq!(battery_label(None), "AC power");
+        assert_eq!(battery_label(Some((0, false))), "0%");
+        assert_eq!(battery_label(Some((57, false))), "57%");
+        assert_eq!(battery_label(Some((100, true))), "100% \u{26A1}\u{FE0E}");
+    }
+
+    #[test]
+    fn battery_label_stays_inside_the_control_center_target() {
+        for dpi in [96, 120, 144, 192, 240] {
+            let h = scaled(32, dpi);
+            let (pill, slots) = qs_pill_layout(3840, dpi, h);
+            let end = pill.right - scaled(QS_PILL_PADDING_X, dpi);
+            assert_eq!(end - slots[2].right, super::super::state::scaled(BATTERY_LABEL_WIDTH, dpi));
+            for x in [slots[2].right, end - 1] {
+                assert!(region_at(x, dpi, 3840, h, Controls::new(false, true), 0) == Some(BarRegion::QsPill));
+            }
+        }
     }
 
     #[test]

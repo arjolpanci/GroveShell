@@ -29,7 +29,7 @@ use super::bar::{
     paint_chevron,
 };
 use super::calendar::clock_text;
-use super::icons::{battery_icon, fluent_glyph, volume_icon, Icon};
+use super::icons::{fluent_glyph, volume_icon, Icon};
 use super::quick_settings::{battery_status, get_mute, get_volume_percent};
 use super::state::STATE;
 use super::util::blend_toward_white;
@@ -105,7 +105,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             Icon::WifiOff
         };
         let volume = volume_icon(get_mute().unwrap_or(false), get_volume_percent().unwrap_or(0));
-        let battery = battery_status().map(|(pct, charging)| battery_icon(pct, charging));
+        let battery = battery_status();
         (wifi, volume, battery)
     });
 
@@ -203,12 +203,9 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
         if let Some(g) = fluent_glyph(vol_icon) {
             glyph(ctx, slots[1], g);
         }
-        match battery.and_then(fluent_glyph) {
-            Some(g) => glyph(ctx, slots[2], g),
-            None => {
-                super::gpu::draw_text_in_font(ctx, to_d2d(slots[2]), "AC", text, body, true, face)
-            }
-        }
+        super::bar::paint_battery(
+            &mut super::canvas::D2DCanvas::new(ctx, dpi), pill, slots[2], battery, dpi,
+        );
 
         if !is_primary { return; }
         let chevron = tray_chevron_rect(pill, dpi, bar_h);
