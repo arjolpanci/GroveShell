@@ -1,4 +1,6 @@
-//! Native toast positioning and a calendar-scoped Windows feed.
+//! Clock banners and the calendar share one Windows history.
+pub(super) mod banners;
+mod source;
 mod scroll;
 
 use std::cell::RefCell;
@@ -29,104 +31,6 @@ use super::{
 fn banner_origin(bar: RECT, width: i32, gap: i32) -> Option<(i32, i32)> {
     let span = bar.right - bar.left;
     (width > 0 && width <= span).then(|| (bar.left + (span - width) / 2, bar.bottom + gap))
-}
-
-/// Only move known shell toast hosts. Other CoreWindows include system
-/// dialogs and the notification center itself. Leave unknown locales alone.
-pub(super) fn position_banner(hwnd: HWND, retry: bool) {
-    // SAFETY: queries on a foreign HWND may fail if the banner has expired.
-    // The asynchronous move preserves focus, size and stacking order.
-    unsafe {
-        let mut buf = [0u16; 128];
-        let n = GetClassNameW(hwnd, &mut buf) as usize;
-        if !buf[..n]
-            .iter()
-            .copied()
-            .eq("Windows.UI.Core.CoreWindow".encode_utf16())
-        {
-            return;
-        }
-        let n = GetWindowTextW(hwnd, &mut buf) as usize;
-        let title = String::from_utf16_lossy(&buf[..n]).to_lowercase();
-        if !matches!(
-            title.as_str(),
-            "new notification"
-                | "neue benachrichtigung"
-                | "nouvelle notification"
-                | "nueva notificación"
-                | "nuova notifica"
-                | "新通知"
-                | "新しい通知"
-        ) {
-            return;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let Some(path) = super::app_icons::process_path(pid) else {
-            return;
-        };
-        if !matches!(
-            path.rsplit('\\')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "shellexperiencehost.exe" | "shellhost.exe"
-        ) {
-            return;
-        }
-        let Some(bar) = STATE.with(|s| {
-            let state = s.try_borrow().ok()?;
-            let st = state.as_ref()?;
-            (!st.calendar_open).then_some(st.primary_bar_hwnd)
-        }) else {
-            return;
-        };
-        // The shell can set its final bounds after EVENT_OBJECT_SHOW.
-        // Recheck once after the entrance animation, never fight it in a loop.
-        if !retry {
-            BANNER.with(|b| b.set(hwnd));
-            SetTimer(bar, BANNER_TIMER, 300, None);
-        } else if !IsWindowVisible(hwnd).as_bool() {
-            return;
-        }
-        let mut bounds = RECT::default();
-        let mut toast = RECT::default();
-        if GetWindowRect(bar, &mut bounds).is_err() || GetWindowRect(hwnd, &mut toast).is_err() {
-            return;
-        }
-        let gap = scaled(6, GetDpiForWindow(bar).max(96));
-        if let Some((x, y)) = banner_origin(bounds, toast.right - toast.left, gap) {
-            if (toast.left, toast.top) == (x, y) {
-                return;
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                x,
-                y,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
-            );
-        }
-    }
-}
-
-pub(super) const BANNER_TIMER: usize = 0x4e53;
-thread_local! {
-    static BANNER: std::cell::Cell<HWND> = std::cell::Cell::new(HWND::default());
-}
-
-pub(super) fn retry_banner(bar: HWND) {
-    // SAFETY: this is the bar that received the timer message.
-    unsafe {
-        let _ = KillTimer(bar, BANNER_TIMER);
-    }
-    let hwnd = BANNER.with(|b| b.take());
-    if !hwnd.0.is_null() {
-        position_banner(hwnd, true);
-    }
 }
 
 pub(super) const TIMER: usize = 0x4e54;
@@ -183,7 +87,7 @@ fn capacity(hwnd: HWND) -> usize {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Item {
     id: u32,
     app_id: String,
@@ -273,7 +177,6 @@ struct Feed {
 }
 
 thread_local! {
-    static GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FEED: RefCell<Feed> = RefCell::new(Feed::default());
 }
 
@@ -295,7 +198,7 @@ impl Feed {
         let access = match listener.GetAccessStatus() {
             Ok(status) => status,
             Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
-                if GRANTED.get() {
+                if source::GRANTED.load(std::sync::atomic::Ordering::Acquire) {
                     Access::Allowed
                 } else {
                     Access::Unspecified
@@ -308,7 +211,7 @@ impl Feed {
 
     fn apply_access(&mut self, access: Access, request: bool) -> Result<()> {
         self.can_request = false;
-        GRANTED.set(access == Access::Allowed);
+        source::GRANTED.store(access == Access::Allowed, std::sync::atomic::Ordering::Release);
         match access {
             Access::Allowed => {
                 self.pending = Some(Pending::List(
@@ -416,6 +319,7 @@ impl Feed {
 }
 
 pub(super) fn open(hwnd: HWND, request: bool) {
+    banners::clear();
     let capacity = capacity(hwnd);
     FEED.with(|f| {
         f.replace(Feed {
@@ -616,6 +520,13 @@ impl Feed {
     }
 }
 
+fn open_sender(app: &str) -> bool {
+    let path = format!(r"shell:AppsFolder\{app}");
+    !app.is_empty() && super::pending_launch::open(
+        std::path::Path::new(&path), None, false, super::pending_launch::cursor_target(),
+    )
+}
+
 pub(super) fn click(hwnd: HWND, target: Target) {
     match target {
         Target::Access => open(hwnd, true),
@@ -638,15 +549,7 @@ pub(super) fn click(hwnd: HWND, target: Target) {
                     .map(|n| n.app_id.clone())
             });
             let Some(app) = app else { return };
-            let path = format!(r"shell:AppsFolder\{app}");
-            if !app.is_empty()
-                && super::pending_launch::open(
-                    std::path::Path::new(&path),
-                    None,
-                    false,
-                    super::pending_launch::cursor_target(),
-                )
-            {
+            if open_sender(&app) {
                 calendar::hide_calendar(false);
             } else {
                 FEED.with(|f| f.borrow_mut().error = Some("Can't open app"));
@@ -1038,6 +941,23 @@ mod tests {
         };
         f.replace_items((1..=count).map(sample).collect(), count);
         f
+    }
+
+    #[test]
+    fn banner_queue_keeps_the_visible_item_and_skips_removed_notifications() {
+        use std::collections::VecDeque;
+        let mut queue = VecDeque::new();
+        let initial = source::Update { live: (1..=6).collect(), fresh: (1..=6).map(sample).collect() };
+        assert!(banners::reconcile(&mut queue, initial));
+        assert_eq!(queue.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 4, 5, 6]);
+        let changed = source::Update { live: [1, 5].into_iter().collect(), fresh: Vec::new() };
+        assert!(!banners::reconcile(&mut queue, changed));
+        assert_eq!(queue.len(), 2);
+        let removed = source::Update { live: [5].into_iter().collect(), fresh: Vec::new() };
+        assert!(banners::reconcile(&mut queue, removed));
+        assert_eq!(queue.front().unwrap().id, 5);
+        assert!(banners::reconcile(&mut queue, source::Update::default()));
+        assert!(queue.is_empty());
     }
 
     #[test]

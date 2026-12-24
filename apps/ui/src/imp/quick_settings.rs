@@ -1652,6 +1652,7 @@ pub(crate) fn toggle_quick_settings(bar: HWND, monitor: &str) {
 
     hide_calendar(false);
     close_overview(monitor, None);
+    super::notifications::banners::clear();
     if !super::flyout::Panel::ControlCenter.anchor(hwnd, bar) {
         return;
     }

@@ -695,6 +695,9 @@ pub fn main() -> Result<()> {
         CAPTURE_TARGET.with(|t| t.set(calendar_hwnd));
         request_desktop_capture();
 
+        // The worker returns borrowed banner preferences after the loop,
+        // outside WM_DESTROY and any re-entrant shell window callbacks.
+        let _banners = notifications::banners::start(hinstance);
         tracing::info!(ms = startup.elapsed().as_millis() as u64, "startup: message loop ready");
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1756,7 +1759,6 @@ unsafe extern "system" fn wndproc(
                 quick_settings::QS_TIMER_ID if role == Role::QuickSettings => quick_settings::tick(hwnd),
                 calendar::CAL_TIMER_ID if role == Role::Calendar => calendar::tick(hwnd),
                 notifications::TIMER if role == Role::Calendar => notifications::tick(hwnd),
-                notifications::BANNER_TIMER => notifications::retry_banner(hwnd),
                 ANIM_TIMER_ID => {
                     if let Role::Overview { monitor } = role {
                         on_animation_tick(&monitor);

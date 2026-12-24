@@ -48,6 +48,17 @@ more** or scroll over the list to see older items. Click a notification to
 open its app. **×** dismisses one notification, and **Clear all** clears
 Windows Notification Center. Use **Win + N** for actions such as replies.
 
+With notification access, new banners slide down below the main clock.
+Hover to keep a banner open. Click **×** to hide just the banner, or click
+the message to open its app. The notification stays in Windows history.
+
+GroveShell learns senders from Windows notification history. Windows may
+show an app's first banner. GroveShell skips that alert and only takes over
+later banners if it can save and verify the app's Windows banner preference.
+Apps with banners turned off stay off. Windows handles alerts during Do Not
+Disturb and when access is unavailable. Quitting restores the saved settings.
+After an interrupted shutdown, **Settings → Recovery** can restore them too.
+
 Click the status icons to open Control Center for Wi-Fi, Bluetooth,
 brightness and volume. The chevron opens the rest of the system tray.
 

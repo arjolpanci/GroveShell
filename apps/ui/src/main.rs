@@ -8,11 +8,8 @@
 //!   GNOME-style carousel of those cards (see `imp::overview`).
 //! - **Calendar + notifications**: clicking the clock opens a Windows-11-style
 //!   flyout centered below it — a real month calendar (today highlighted)
-//!   stacked over a notifications section. The notifications section is a
-//!   static "No new notifications" placeholder: reading the real
-//!   notification feed requires `UserNotificationListener`, which needs a
-//!   packaged app identity and explicit user consent that this unpackaged
-//!   process doesn't have. Not faked beyond that empty-state text.
+//!   stacked over Windows notification history. With listener access,
+//!   verified senders can show a banner under the primary clock.
 //! - **Quick Settings**: clicking the right side opens a flyout below it
 //!   with real, working volume control (`IAudioEndpointVolume` — up/down/
 //!   mute) and battery status.
