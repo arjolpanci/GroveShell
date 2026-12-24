@@ -96,6 +96,7 @@ struct MoveSizeDrag {
 thread_local! {
     static KEYBOARD_HOOK: Cell<isize> = const { Cell::new(0) };
     static MOUSE_HOOK: Cell<isize> = const { Cell::new(0) };
+    static SPACE_PRESS: Cell<KeyPress> = const { Cell::new(KeyPress::Up) };
     static S_PRESS: Cell<KeyPress> = const { Cell::new(KeyPress::Up) };
     static Q_PRESS: Cell<KeyPress> = const { Cell::new(KeyPress::Up) };
     static WIN_HELD: Cell<bool> = const { Cell::new(false) };
@@ -178,13 +179,14 @@ impl KeyPress {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SystemShortcut { Snip }
+enum SystemShortcut { Snip, NextLayout, PreviousLayout }
 
 fn system_shortcut(vk: u32, shift: bool, ctrl: bool, alt: bool) -> Option<SystemShortcut> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_S;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_S, VK_SPACE};
     if ctrl || alt { return None; }
     match vk as u16 {
         key if key == VK_S.0 && shift => Some(SystemShortcut::Snip),
+        key if key == VK_SPACE.0 => Some(if shift { SystemShortcut::PreviousLayout } else { SystemShortcut::NextLayout }),
         _ => None,
     }
 }
@@ -215,7 +217,9 @@ fn handle_system_key(key: &Cell<KeyPress>, vk: u32, down: bool, super_held: bool
 }
 
 pub(super) fn run_system_shortcut(action: usize) {
-    if action == SystemShortcut::Snip as usize {
+    if action == SystemShortcut::NextLayout as usize || action == SystemShortcut::PreviousLayout as usize {
+        super::keyboard_layout::cycle(action == SystemShortcut::PreviousLayout as usize);
+    } else if action == SystemShortcut::Snip as usize {
         // Use the system capture overlay. Windows owns selection, clipboard
         // and cancellation. GroveShell never receives the captured image.
         let _ = std::thread::Builder::new().name("screen-snip".into()).spawn(|| {
@@ -293,9 +297,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         let input = &state.as_ref()?.config.input;
         Some((input.overview_modifier.clone(), input.close_window_hotkey))
     }).unwrap_or_else(|| ("Super".to_string(), false));
-    if info.vkCode == u32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_S.0) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_S, VK_SPACE};
+    let system_key = match info.vkCode as u16 {
+        key if key == VK_S.0 => Some(&S_PRESS),
+        key if key == VK_SPACE.0 => Some(&SPACE_PRESS),
+        _ => None,
+    };
+    if let Some(press) = system_key {
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if S_PRESS.with(|key| handle_system_key(key, info.vkCode, down, modifier == "Super" && WIN_HELD.with(Cell::get))) {
+        if press.with(|key| handle_system_key(key, info.vkCode, down, modifier == "Super" && WIN_HELD.with(Cell::get))) {
             return LRESULT(1);
         }
     }
@@ -736,6 +746,14 @@ pub(crate) fn check_hot_corners() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_cycles_layouts_and_shift_reverses() {
+        let space = u32::from(b' ');
+        assert_eq!(system_shortcut(space, false, false, false), Some(SystemShortcut::NextLayout));
+        assert_eq!(system_shortcut(space, true, false, false), Some(SystemShortcut::PreviousLayout));
+        assert_eq!(system_shortcut(space, false, true, false), None);
+    }
 
     #[test]
     fn only_shift_s_snips_and_held_s_never_retriggers() {

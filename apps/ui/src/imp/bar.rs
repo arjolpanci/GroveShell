@@ -92,6 +92,7 @@ const TRAY_CHEVRON_GAP: i32 = 4;
 /// The tray chevron's rect, just left of the status pill — a pure
 /// function of the pill's rect so paint and hit-test agree.
 pub(super) fn tray_chevron_rect(pill: RECT, dpi: u32, bar_h: i32) -> RECT {
+    let pill = super::keyboard_layout::bounds(pill, dpi, bar_h).unwrap_or(pill);
     let w = scaled(TRAY_CHEVRON_WIDTH, dpi);
     let gap = scaled(TRAY_CHEVRON_GAP, dpi);
     RECT { left: pill.left - gap - w, top: 0, right: pill.left - gap, bottom: bar_h }
@@ -229,6 +230,7 @@ pub(crate) enum BarRegion {
     Workspace(usize),
     Clock,
     QsPill,
+    KeyboardLayout,
     TrayChevron,
     TrayIcon(usize),
 }
@@ -294,6 +296,9 @@ fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, controls: Controls, w
     let (pill, _) = qs_pill_layout(bar_width, dpi, bar_h);
     if (pill.left..pill.right).contains(&x) {
         return Some(BarRegion::QsPill);
+    }
+    if super::keyboard_layout::bounds(pill, dpi, bar_h).is_some_and(|r| (r.left..r.right).contains(&x)) {
+        return Some(BarRegion::KeyboardLayout);
     }
     if controls.tray {
         let chevron = tray_chevron_rect(pill, dpi, bar_h);
@@ -607,6 +612,12 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
                 &mut super::canvas::GdiCanvas::new(hdc, dpi), pill, slots[2], battery_status(), dpi,
             );
 
+            if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
+                if hovered_region == Some(BarRegion::KeyboardLayout) {
+                    draw_hover_highlight(hdc, rect, scaled(6, dpi));
+                }
+                super::keyboard_layout::paint(&mut super::canvas::GdiCanvas::new(hdc, dpi), rect);
+            }
             if is_primary {
                 let chevron = tray_chevron_rect(pill, dpi, bar_h);
                 if hovered_region == Some(BarRegion::TrayChevron) {
@@ -688,6 +699,12 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
         }
         Some(BarRegion::Clock) => toggle_calendar(hwnd, monitor),
         Some(BarRegion::QsPill) => toggle_quick_settings(hwnd, monitor),
+        Some(BarRegion::KeyboardLayout) => {
+            let (pill, _) = qs_pill_layout(bar_width, dpi, bar_h);
+            if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
+                super::keyboard_layout::menu(hwnd, rect);
+            }
+        }
         Some(BarRegion::TrayIcon(index)) => super::tray_icons::invoke(index, false),
         Some(BarRegion::TrayChevron) => {
             // The hidden-icons panel hangs from the chevron. It needs the
@@ -789,6 +806,7 @@ pub(crate) fn on_bar_hover(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
         Some(BarRegion::Workspace(index)) => format!("Workspace {} (Ctrl + Alt + Left / Right)", index + 1),
         Some(BarRegion::Clock) => "Open calendar".into(),
         Some(BarRegion::QsPill) => format!("Control center\nVolume: {}%{}", get_volume_percent().unwrap_or(0), if get_mute() == Some(true) { " (muted)" } else { "" }),
+        Some(BarRegion::KeyboardLayout) => super::keyboard_layout::tip(),
         Some(BarRegion::TrayChevron) => "Show hidden notification icons".into(),
         Some(BarRegion::TrayIcon(index)) => super::tray_icons::name(index),
         None => String::new(),

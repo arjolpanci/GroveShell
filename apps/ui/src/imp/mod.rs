@@ -18,6 +18,7 @@ mod desktop_capture;
 mod desktop_dock;
 mod dock;
 mod jump_list;
+mod keyboard_layout;
 mod dock_pins;
 mod dock_bounce;
 mod dock_drop;
@@ -1031,6 +1032,7 @@ fn release_primary_bar_extras(hwnd: HWND) {
     // SAFETY: the former primary bar is still live on this UI thread.
     unsafe {
         let _ = KillTimer(hwnd, CLOCK_TIMER_ID);
+        let _ = KillTimer(hwnd, keyboard_layout::REFRESH);
         let _ = KillTimer(hwnd, HOTCORNER_TIMER_ID);
         for id in [HOTKEY_WS_PREV, HOTKEY_WS_NEXT, HOTKEY_MOVE_WIN_PREV, HOTKEY_MOVE_WIN_NEXT] {
             let _ = UnregisterHotKey(hwnd, id);
@@ -1040,6 +1042,7 @@ fn release_primary_bar_extras(hwnd: HWND) {
 
 /// Installed at startup and after transferring ownership to another bar.
 pub(crate) fn install_primary_bar_extras(hwnd: HWND) {
+    keyboard_layout::refresh();
     // SAFETY: all Win32 calls here are best-effort registrations against
     // a single valid window handle the caller owns; failure (e.g.
     // another app already holds one of these hotkey combinations)
@@ -1788,7 +1791,13 @@ unsafe extern "system" fn wndproc(
                     // which synchronously re-enters `wndproc`.
                     with_dock_detached(hwnd, |dock| dock.tick());
                 }
+                keyboard_layout::REFRESH => {
+                    let _ = KillTimer(hwnd, keyboard_layout::REFRESH);
+                    keyboard_layout::refresh();
+                    bar::refresh_bar_indicator();
+                }
                 CLOCK_TIMER_ID => {
+                    keyboard_layout::refresh();
                     tray_icons::refresh();
                     control_state::poll();
                     control_state::request(control_state::Action::Refresh);

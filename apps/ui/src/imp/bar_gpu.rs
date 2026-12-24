@@ -207,6 +207,12 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             &mut super::canvas::D2DCanvas::new(ctx, dpi), pill, slots[2], battery, dpi,
         );
 
+        if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
+            if snapshot.hovered == Some(BarRegion::KeyboardLayout) {
+                hover(ctx, rect, scaled(6, dpi));
+            }
+            super::keyboard_layout::paint(&mut super::canvas::D2DCanvas::new(ctx, dpi), rect);
+        }
         if !is_primary { return; }
         let chevron = tray_chevron_rect(pill, dpi, bar_h);
         if snapshot.hovered == Some(BarRegion::TrayChevron) {

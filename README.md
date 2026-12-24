@@ -67,6 +67,9 @@ Apps with banners turned off stay off. Windows handles alerts during Do Not
 Disturb and when access is unavailable. Quitting restores the saved settings.
 After an interrupted shutdown, **Settings → Recovery** can restore them too.
 
+With multiple keyboard layouts installed, click the language code next to
+the status icons to choose a layout for the focused app.
+
 Click the status icons to open Control Center for Wi-Fi, Bluetooth,
 brightness and volume. The chevron opens the rest of the system tray.
 
@@ -99,6 +102,7 @@ Workspace assignments reset when you quit.
 | --- | --- |
 | Switch workspace | Ctrl + Alt + ← / → |
 | Move a window to another workspace | Ctrl + Alt + Shift + ← / → |
+| Next or previous keyboard layout | Windows + Space or Windows + Shift + Space |
 | Start a screen snip | Windows + Shift + S |
 | Close the focused window | Windows + Q |
 | Move a window | Windows + left-drag |
