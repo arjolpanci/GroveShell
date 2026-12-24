@@ -1130,7 +1130,7 @@ fn paint_content(p: &Popover, c: &mut dyn Canvas, pictures: Pictures<'_>) {
                 c.set_font_size(super::design::typography::CAPTION_PX);
                 c.set_text_color(COLORREF(super::design::color::text_muted()));
                 c.text(footer, &format!("{} / {}", p.page + 1, p.pages()), flags);
-                c.set_text_color(COLORREF(super::design::color::accent()));
+                c.set_text_color(COLORREF(super::design::color::action_text()));
                 for (direction, label) in [(-1, "‹ Previous"), (1, "Next ›")] {
                     if let Some(r) = p.page_button(direction) {
                         let glow = groveshell_ui_kit::hover::ease(&p.glows, Hit::Page(direction));

@@ -716,7 +716,7 @@ pub(super) fn paint(c: &mut dyn Canvas, l: &CalLayout) {
                 calendar::highlight(c, access_rect(l), l.dpi, Target::Access);
             }
             c.set_text_color(COLORREF(if f.can_request {
-                color::accent()
+                color::action_text()
             } else {
                 color::text_muted()
             }));

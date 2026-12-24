@@ -161,18 +161,19 @@ fn paint_row(
     }
 
     let text = shift(rects.text, scroll);
+    let title_color = if row.enabled && matches!(row.control, Control::Link) {
+        color::action_text()
+    } else {
+        text_color
+    };
+    canvas.set_text_color(COLORREF(title_color));
+    canvas.set_font_size(typography::BODY_PX);
     match &row.description {
         Some(description) => {
             let half = (text.bottom - text.top) / 2;
             let title_rect = RECT { bottom: text.top + half, ..text };
             let description_rect = RECT { top: text.top + half, ..text };
 
-            canvas.set_text_color(COLORREF(if matches!(row.control, Control::Link) {
-                color::accent()
-            } else {
-                text_color
-            }));
-            canvas.set_font_size(typography::BODY_PX);
             canvas.text(title_rect, &row.title, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
             canvas.set_text_color(COLORREF(color::text_muted()));
@@ -184,12 +185,6 @@ fn paint_row(
             );
         }
         None => {
-            canvas.set_text_color(COLORREF(if matches!(row.control, Control::Link) {
-                color::accent()
-            } else {
-                text_color
-            }));
-            canvas.set_font_size(typography::BODY_PX);
             canvas.text(text, &row.title, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
     }
@@ -346,7 +341,7 @@ fn paint_control(canvas: &mut dyn Canvas, row: &Row, rect: RECT, row_rect: RECT,
             let size = scaled(20, dpi);
             let middle = (rect.top + rect.bottom) / 2;
             canvas.set_text_color(COLORREF(match severity {
-                Severity::Ok => color::accent(),
+                Severity::Ok => color::action_text(),
                 Severity::Warning | Severity::Error => color::text(),
             }));
             canvas.glyph(

@@ -109,6 +109,17 @@ theme_token!(
     "Primary foreground."
 );
 
+// The Windows accent is a fill, and can be any color including the
+// surface itself. Keep action labels readable even on tinted flyouts.
+theme_token!(
+    action_text,
+    action_text_for,
+    0x00FF_FF00,
+    0x0000_335E,
+    0x00D1_EDFF,
+    "Enabled links and actions on neutral surfaces."
+);
+
 theme_token!(
     text_muted,
     text_muted_for,
@@ -138,15 +149,18 @@ pub fn accent_text() -> u32 {
     contrasting_text(accent())
 }
 
-fn contrasting_text(background: u32) -> u32 {
+fn luminance(background: u32) -> f64 {
     let linear = |channel: u32| {
         let c = channel as f64 / 255.0;
         if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
     };
-    let luminance = 0.2126 * linear(background & 255)
+    0.2126 * linear(background & 255)
         + 0.7152 * linear((background >> 8) & 255)
-        + 0.0722 * linear((background >> 16) & 255);
-    if luminance > 0.179 { rgb(0x0000_0000) } else { rgb(0x00FF_FFFF) }
+        + 0.0722 * linear((background >> 16) & 255)
+}
+
+fn contrasting_text(background: u32) -> u32 {
+    if luminance(background) > 0.179 { rgb(0x0000_0000) } else { rgb(0x00FF_FFFF) }
 }
 
 /// Re-reads the Windows accent color from the DWM registry key and updates
@@ -218,6 +232,34 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn actions_stay_readable_on_cards_and_hovered_wifi_rows() {
+        for (hc, light) in [(false, false), (false, true), (true, false), (true, true)] {
+            let fg = luminance(action_text_for(hc, light));
+            let check = |background, minimum| {
+                let bg = luminance(background);
+                let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(ratio >= minimum, "background {background:#08x}, contrast {ratio:.2}");
+            };
+            let card = surface_raised_for(hc, light);
+            check(card, 7.0);
+            check(surface_overlay_for(hc, light), 7.0);
+            if hc {
+                assert_eq!(action_text_for(hc, light), rgb(0xFFFF00));
+                continue;
+            }
+
+            // Grayscale surfaces. GDI lightens the card by 12% on hover.
+            // Direct2D adds a hover tint over the default 22% transparent
+            // flyout. Use the least favorable desktop behind each theme.
+            let gray = |v: f64| v.round() as u32 * 0x010101;
+            let base = (card & 255) as f64;
+            check(gray(base * 0.88 + 255.0 * 0.12), 7.0);
+            let glass = base * 0.78 + if light { 0.0 } else { 255.0 * 0.22 };
+            check(gray(if light { glass * 0.94 } else { glass * 0.90 + 25.5 }), 4.5);
+        }
+    }
 
     #[test]
     fn accent_foreground_stays_legible_on_light_and_dark_accents() {

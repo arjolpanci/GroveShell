@@ -1276,11 +1276,7 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
         } else {
             "Set up"
         };
-        c.set_text_color(COLORREF(if network.connected {
-            super::design::color::accent()
-        } else {
-            super::design::color::text_muted()
-        }));
+        c.set_text_color(COLORREF(super::design::color::action_text()));
         c.text(
             RECT { left: rect.right - s(110), right: rect.right - s(10), ..rect },
             detail,
@@ -1290,7 +1286,7 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
     for (target, label) in [(Target::WifiRefresh, "Refresh"), (Target::WifiAll, "All networks"), (Target::WifiSaved, "Saved networks")] {
         if let Some(r) = rect_of(l, target) {
             row_background(c, dpi, target, r);
-            c.set_text_color(COLORREF(super::design::color::accent()));
+            c.set_text_color(COLORREF(super::design::color::action_text()));
             c.text(r, label, DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
         }
     }

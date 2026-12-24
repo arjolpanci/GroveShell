@@ -297,7 +297,7 @@ pub(crate) fn paint_results(
         let pinned = super::super::dock::pinned_paths().contains(path);
         let pin = if pinned { "Unpin from dock" } else { "Pin to dock" };
         c.set_font_size(12);
-        c.set_text_color(COLORREF(color::accent()));
+        c.set_text_color(COLORREF(color::action_text()));
         for (r, label) in layout.actions.iter().zip(["Open", pin, "Open file location"]) {
             c.text(inset(*r), label, flags | windows::Win32::Graphics::Gdi::DT_CENTER);
         }
@@ -312,7 +312,7 @@ pub(crate) fn paint_results(
         let muted = COLORREF(if active { color::accent_text() } else { color::text_muted() });
         let mut text = inset(*r);
         if matches!(row, RowRef::ShowAll | RowRef::FilesStatus) {
-            c.set_text_color(if active { fg } else { COLORREF(color::accent()) });
+            c.set_text_color(if active { fg } else { COLORREF(color::action_text()) });
             c.set_font_size(13);
             if *row == RowRef::ShowAll {
                 c.text(text, &format!("Show all {} files ›", group_thousands(state.sections.files_total)), flags);
