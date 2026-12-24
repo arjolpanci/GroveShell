@@ -263,15 +263,12 @@ const PLAY_GLYPH: &str = "\u{E768}";
 const PAUSE_GLYPH: &str = "\u{E769}";
 const NEXT_GLYPH: &str = "\u{E893}";
 
-/// `None` when there's no battery to report (desktop on AC). `bool` is
-/// "charging," from `SYSTEM_POWER_STATUS::BatteryFlag`'s charging bit.
-pub(crate) fn battery_status() -> Option<(u8, bool)> {
-    battery_detail().map(|d| (d.percent, d.charging))
-}
-
+#[derive(Clone, Copy)]
 pub(crate) struct BatteryDetail {
     pub percent: u8,
     pub charging: bool,
+    // At full charge Windows clears the charging flag even on AC.
+    pub plugged_in: bool,
     /// Windows' own estimate; `None` while it is still working one out,
     /// and always while charging.
     pub seconds_left: Option<u32>,
@@ -285,7 +282,8 @@ pub(crate) fn battery_detail() -> Option<BatteryDetail> {
         GetSystemPowerStatus(&mut status).ok()?;
         (status.BatteryLifePercent != 255).then_some(BatteryDetail {
             percent: status.BatteryLifePercent,
-            charging: status.BatteryFlag & 0x08 != 0,
+            charging: status.BatteryFlag != 255 && status.BatteryFlag & 0x08 != 0,
+            plugged_in: status.ACLineStatus == 1,
             seconds_left: (status.BatteryLifeTime != u32::MAX).then_some(status.BatteryLifeTime),
         })
     }
@@ -1760,7 +1758,7 @@ mod tests {
     }
 
     fn detail(percent: u8, charging: bool, seconds_left: Option<u32>) -> BatteryDetail {
-        BatteryDetail { percent, charging, seconds_left }
+        BatteryDetail { percent, charging, plugged_in: charging, seconds_left }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::icons::{draw_icon, volume_icon, Icon};
-use super::quick_settings::{battery_status, get_mute, get_volume_percent, toggle_quick_settings};
+use super::quick_settings::{battery_detail, BatteryDetail, get_mute, get_volume_percent, toggle_quick_settings};
 use super::overview::OverviewMode;
 use super::state::STATE;
 use super::util::{bar_font, draw_text_in, blend_toward_white};
@@ -72,8 +72,8 @@ const QS_PILL_PADDING_X: i32 = 8;
 pub(super) const QS_ICON_SIZE: i32 = 15;
 const QS_ICON_GAP: i32 = 10;
 // The reading and charging mark share one stable battery silhouette.
-const BATTERY_WIDTH: i32 = 36;
-const BATTERY_HEIGHT: i32 = 16;
+const BATTERY_WIDTH: i32 = 31;
+const BATTERY_HEIGHT: i32 = 12;
 pub(super) const QS_PILL_RADIUS: i32 = 10;
 const QS_PILL_RIGHT_MARGIN: i32 = 2;
 
@@ -161,49 +161,49 @@ pub(super) fn qs_pill_layout(bar_width: i32, dpi: u32, bar_h: i32) -> (RECT, [RE
     (pill, slots)
 }
 
-fn battery_label(status: Option<(u8, bool)>) -> String {
-    status.map(|(pct, _)| pct.min(100).to_string()).unwrap_or_else(|| "AC".into())
+fn battery_label(status: Option<BatteryDetail>) -> String {
+    status.map(|d| d.percent.min(100).to_string()).unwrap_or_else(|| "AC".into())
 }
 
 pub(super) fn paint_battery(
     c: &mut impl super::canvas::Canvas,
     slot: RECT,
-    status: Option<(u8, bool)>,
+    status: Option<BatteryDetail>,
     dpi: u32,
 ) {
     use super::design::color;
     let s = |n| scaled(n, dpi);
     let label = battery_label(status);
     let text = COLORREF(color::text());
-    c.set_font_size(scaled(12, 96));
+    c.set_font_size(scaled(10, 96));
     let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
-    let Some((pct, charging)) = status else {
+    let Some(BatteryDetail { percent: pct, charging, plugged_in, .. }) = status else {
         c.set_text_color(text);
         c.text(slot, &label, flags);
         return;
     };
     let body = RECT { right: slot.right - s(3), ..slot };
     let mid = (body.top + body.bottom) / 2;
-    let terminal = RECT { left: body.right + s(1), top: mid - s(3), right: slot.right, bottom: mid + s(3) };
+    let terminal = RECT { left: body.right + s(1), top: mid - s(2), right: slot.right, bottom: mid + s(2) };
     let tint = charging && !groveshell_ui_kit::runtime::high_contrast();
     let fill = if tint { COLORREF(color::rgb(0x56DB83)) } else { text };
     let ink = if tint { COLORREF(0) } else { COLORREF(color::surface_base()) };
     c.fill_round_rect(terminal, s(1), fill);
     // Keep digits legible across the entire range. The dim portion and
     // charge fill share the same contrasting foreground.
-    c.fill_round_rect(body, s(4), if tint { COLORREF(color::rgb(0x59AF76)) } else { COLORREF(color::text_muted()) });
+    c.fill_round_rect(body, s(3), if tint { COLORREF(color::rgb(0x59AF76)) } else { COLORREF(color::text_muted()) });
     if pct > 0 {
         let right = body.left + ((body.right - body.left) * i32::from(pct.min(100)) + 50) / 100;
         if right > body.left {
             c.push_clip(RECT { right, ..body });
-            c.fill_round_rect(body, s(4), fill);
+            c.fill_round_rect(body, s(3), fill);
             c.pop_clip();
         }
     }
     c.set_text_color(ink);
     let mut digits = body;
-    if charging {
-        let size = s(11);
+    if charging || plugged_in {
+        let size = s(9);
         digits.right -= size;
         let bolt = RECT { left: digits.right - s(1), right: body.right - s(1), top: mid - size / 2, bottom: mid - size / 2 + size };
         if super::design::typography::icon_font_available() {
@@ -211,7 +211,6 @@ pub(super) fn paint_battery(
         } else {
             c.text(bolt, "\u{26A1}\u{FE0E}", flags);
         }
-        if pct >= 100 { c.set_font_size(scaled(11, 96)); }
     }
     c.text(digits, &label, flags);
 }
@@ -638,7 +637,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
             let vol_icon = volume_icon(get_mute().unwrap_or(false), get_volume_percent().unwrap_or(0));
             draw_icon(hdc, slots[1], vol_icon, glyph_color);
             paint_battery(
-                &mut super::canvas::GdiCanvas::new(hdc, dpi), slots[2], battery_status(), dpi,
+                &mut super::canvas::GdiCanvas::new(hdc, dpi), slots[2], battery_detail(), dpi,
             );
 
             if let Some(rect) = language_rect(pill, dpi, bar_h, is_primary) {
@@ -1004,11 +1003,17 @@ mod tests {
         }
     }
 
+    fn reading(percent: u8, charging: bool, plugged_in: bool) -> Option<BatteryDetail> {
+        Some(BatteryDetail { percent, charging, plugged_in, seconds_left: None })
+    }
+
     #[test]
     fn battery_readings_stay_inside_the_icon_on_the_fallback_renderer() {
         use windows::Win32::Graphics::Gdi::{CreateDIBSection, GdiFlush, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS};
 
-        for dpi in [96, 120, 144, 192, 240] {
+        let original_height = super::super::state::bar_height_config();
+        for (height_dip, dpi) in [24, 32].into_iter().flat_map(|h| [96, 120, 144, 192, 240].map(|dpi| (h, dpi))) {
+            super::super::state::set_bar_height_config(height_dip);
             let width = scaled(64, dpi);
             let height = scaled(24, dpi);
             let battery = qs_pill_layout(width, dpi, height).1[2];
@@ -1041,10 +1046,24 @@ mod tests {
                 let _ = DeleteDC(dc);
                 pixels
             };
-            let charged = render(Some((100, true)));
-            let ordinary = render(Some((100, false)));
+            let charged = render(reading(100, true, true));
+            let ordinary = render(reading(100, false, false));
+            let full = render(reading(100, false, true));
+            // No green tint at full charge, so check the bolt itself.
+            let bolt_right = battery.right - scaled(3, dpi) - scaled(1, dpi);
+            let bolt_left = bolt_right - scaled(9, dpi);
+            let has_ink = |left, right| full.iter().enumerate().any(|(i, pixel)| {
+                let (x, y) = (i as i32 % width, i as i32 / width);
+                (left..right).contains(&x) && (battery.top + scaled(3, dpi)..battery.bottom - scaled(3, dpi)).contains(&y)
+                    && (*pixel & 255) < 128
+            });
+            assert!(has_ink(battery.left + scaled(2, dpi), bolt_left), "missing digits at {dpi} dpi");
+            assert!(has_ink(bolt_left, bolt_right), "missing bolt at {dpi} dpi");
+            assert!(full.iter().zip(&ordinary).enumerate().any(|(i, (a, b))| {
+                (bolt_left..bolt_right).contains(&(i as i32 % width)) && a != b
+            }), "missing bolt at {dpi} dpi");
             assert!(charged != ordinary);
-            for image in [charged, ordinary, render(Some((7, false))), render(Some((54, true)))] {
+            for image in [charged, full, ordinary, render(reading(7, false, false)), render(reading(54, true, true))] {
                 for (i,pixel) in image.into_iter().enumerate() {
                     if pixel != 0 {
                         let (x,y) = (i as i32 % width, i as i32 / width);
@@ -1053,6 +1072,7 @@ mod tests {
                 }
             }
         }
+        super::super::state::set_bar_height_config(original_height);
     }
 
     #[test]
@@ -1135,9 +1155,9 @@ mod tests {
     #[test]
     fn battery_reading_fits_inside_the_icon_even_while_charging() {
         assert_eq!(battery_label(None), "AC");
-        assert_eq!(battery_label(Some((0, false))), "0");
-        assert_eq!(battery_label(Some((57, false))), "57");
-        assert_eq!(battery_label(Some((100, true))), "100");
+        assert_eq!(battery_label(reading(0, false, false)), "0");
+        assert_eq!(battery_label(reading(57, false, false)), "57");
+        assert_eq!(battery_label(reading(100, true, true)), "100");
     }
 
     #[test]
@@ -1148,6 +1168,7 @@ mod tests {
             let battery = slots[2];
             assert_eq!(battery.right, pill.right - scaled(QS_PILL_PADDING_X, dpi));
             assert_eq!(battery.right - battery.left, scaled(BATTERY_WIDTH, dpi));
+            assert!((2 * (battery.bottom - battery.top) - h).abs() <= 1);
             assert!((3840 - battery.right - scaled(10, dpi)).abs() <= 1);
             assert!((battery.top + battery.bottom - h).abs() <= 1);
             for x in [battery.left, battery.right - 1] {

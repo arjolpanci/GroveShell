@@ -30,7 +30,7 @@ use super::bar::{
 };
 use super::calendar::clock_text;
 use super::icons::{fluent_glyph, volume_icon, Icon};
-use super::quick_settings::{battery_status, get_mute, get_volume_percent};
+use super::quick_settings::{battery_detail, get_mute, get_volume_percent};
 use super::state::STATE;
 use super::util::blend_toward_white;
 
@@ -105,7 +105,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             Icon::WifiOff
         };
         let volume = volume_icon(get_mute().unwrap_or(false), get_volume_percent().unwrap_or(0));
-        let battery = battery_status();
+        let battery = battery_detail();
         (wifi, volume, battery)
     });
 
