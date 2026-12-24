@@ -96,7 +96,8 @@ struct MoveSizeDrag {
 thread_local! {
     static KEYBOARD_HOOK: Cell<isize> = const { Cell::new(0) };
     static MOUSE_HOOK: Cell<isize> = const { Cell::new(0) };
-    static Q_PRESS: Cell<QPress> = const { Cell::new(QPress::Up) };
+    static S_PRESS: Cell<KeyPress> = const { Cell::new(KeyPress::Up) };
+    static Q_PRESS: Cell<KeyPress> = const { Cell::new(KeyPress::Up) };
     static WIN_HELD: Cell<bool> = const { Cell::new(false) };
     /// Set when the held Win key is used for a shortcut or drag —
     /// suppresses the "just a tap" Activities toggle on key-up.
@@ -157,22 +158,79 @@ fn vk_codes_for_modifier(modifier: &str) -> Vec<u32> {
     }
 }
 
-// Keep ownership until Q is released, even when Super comes up first.
-// The repeat stream must never reach the next window or its save dialog.
+// Decide ownership on first key-down. Suppress repeats and the matching
+// key-up even when the user releases the Windows key first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QPress { Up, Typing, Closing }
+enum KeyPress { Up, Typing, Shortcut }
 
-impl QPress {
+impl KeyPress {
     fn transition(self, down: bool, shortcut: bool) -> (Self, bool) {
         if !down {
-            return (Self::Up, self == Self::Closing);
+            return (Self::Up, self == Self::Shortcut);
         }
         let next = match self {
-            Self::Up if shortcut => Self::Closing,
+            Self::Up if shortcut => Self::Shortcut,
             Self::Up => Self::Typing,
             held => held,
         };
-        (next, next == Self::Closing)
+        (next, next == Self::Shortcut)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SystemShortcut { Snip }
+
+fn system_shortcut(vk: u32, shift: bool, ctrl: bool, alt: bool) -> Option<SystemShortcut> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_S;
+    if ctrl || alt { return None; }
+    match vk as u16 {
+        key if key == VK_S.0 && shift => Some(SystemShortcut::Snip),
+        _ => None,
+    }
+}
+
+fn handle_system_key(key: &Cell<KeyPress>, vk: u32, down: bool, super_held: bool) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    let previous = key.get();
+    let mut claimed = false;
+    if down && super_held {
+        WIN_USED.with(|used| used.set(true));
+        if previous == KeyPress::Up && !DRAG.with(|d| d.get().is_some()) {
+            // SAFETY: query only the other modifiers during the hook.
+            let held = |code: u16| unsafe { GetAsyncKeyState(code as i32) < 0 };
+            if let (Some(action), Some(bar)) = (
+                system_shortcut(vk, held(VK_SHIFT.0), held(VK_CONTROL.0), held(VK_MENU.0)),
+                super::state::primary_bar_hwnd(),
+            ) {
+                // SAFETY: value-only message. Launching from the hook would block input.
+                claimed = unsafe {
+                    PostMessageW(bar, super::WM_APP_SYSTEM_SHORTCUT, WPARAM(action as usize), LPARAM(0))
+                }.is_ok();
+            }
+        }
+    }
+    let (next, consume) = previous.transition(down, claimed);
+    key.set(next);
+    consume
+}
+
+pub(super) fn run_system_shortcut(action: usize) {
+    if action == SystemShortcut::Snip as usize {
+        // Use the system capture overlay. Windows owns selection, clipboard
+        // and cancellation. GroveShell never receives the captured image.
+        let _ = std::thread::Builder::new().name("screen-snip".into()).spawn(|| {
+            use windows::core::w;
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+            use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+            // SAFETY: fixed protocol and verb, no borrowed window or user input.
+            unsafe {
+                if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
+                    let result = ShellExecuteW(None, w!("open"), w!("ms-screenclip:"), None, None, SW_SHOWNORMAL);
+                    if result.0 as isize <= 32 { tracing::warn!("Unable to open Windows screen snipping"); }
+                    CoUninitialize();
+                }
+            }
+        });
     }
 }
 
@@ -182,13 +240,13 @@ fn handle_q(down: bool, super_held: bool, enabled: bool) -> bool {
         WIN_USED.with(|used| used.set(true));
     }
     let previous = Q_PRESS.with(Cell::get);
-    let shortcut = down && previous == QPress::Up && super_held && enabled
+    let shortcut = down && previous == KeyPress::Up && super_held && enabled
         && !DRAG.with(|d| d.get().is_some())
         // SAFETY: query only the other modifiers, never the key being delivered.
         && [VK_CONTROL, VK_MENU, VK_SHIFT].iter().all(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) >= 0 });
     let (next, consume) = previous.transition(down, shortcut);
     Q_PRESS.with(|state| state.set(next));
-    if previous == QPress::Up && next == QPress::Closing {
+    if previous == KeyPress::Up && next == KeyPress::Shortcut {
         request_close();
     }
     consume
@@ -235,6 +293,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         let input = &state.as_ref()?.config.input;
         Some((input.overview_modifier.clone(), input.close_window_hotkey))
     }).unwrap_or_else(|| ("Super".to_string(), false));
+    if info.vkCode == u32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_S.0) {
+        let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if S_PRESS.with(|key| handle_system_key(key, info.vkCode, down, modifier == "Super" && WIN_HELD.with(Cell::get))) {
+            return LRESULT(1);
+        }
+    }
     if info.vkCode == u32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_Q.0) {
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if handle_q(down, modifier == "Super" && WIN_HELD.with(Cell::get), close_enabled) {
@@ -674,6 +738,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_shift_s_snips_and_held_s_never_retriggers() {
+        let s = u32::from(b'S');
+        assert_eq!(system_shortcut(s, true, false, false), Some(SystemShortcut::Snip));
+        for (shift, ctrl, alt) in [(false,false,false),(true,true,false),(true,false,true)] {
+            assert_eq!(system_shortcut(s, shift, ctrl, alt), None);
+        }
+        let (held, consumed) = KeyPress::Up.transition(true, true);
+        assert!(consumed);
+        assert_eq!(held.transition(true, false), (KeyPress::Shortcut, true));
+        assert_eq!(held.transition(false, false), (KeyPress::Up, true));
+        assert_eq!(KeyPress::Typing.transition(true, true), (KeyPress::Typing, false));
+    }
+
+    #[test]
     fn disabled_super_q_leaves_q_with_the_application() {
         assert!(!handle_q(true, true, false));
         assert!(!handle_q(false, false, false));
@@ -682,19 +760,19 @@ mod tests {
 
     #[test]
     fn super_q_consumes_repeats_and_release_even_after_super_is_up() {
-        let (pressed, consumed) = QPress::Up.transition(true, true);
+        let (pressed, consumed) = KeyPress::Up.transition(true, true);
         assert!(consumed);
-        assert_eq!(pressed, QPress::Closing);
+        assert_eq!(pressed, KeyPress::Shortcut);
         assert_eq!(pressed.transition(true, true), (pressed, true));
         assert_eq!(pressed.transition(true, false), (pressed, true));
-        assert_eq!(pressed.transition(false, false), (QPress::Up, true));
+        assert_eq!(pressed.transition(false, false), (KeyPress::Up, true));
     }
 
     #[test]
     fn holding_plain_q_before_super_never_closes_a_window() {
-        assert_eq!(QPress::Up.transition(true, false), (QPress::Typing, false));
-        assert_eq!(QPress::Typing.transition(true, true), (QPress::Typing, false));
-        assert_eq!(QPress::Typing.transition(false, true), (QPress::Up, false));
+        assert_eq!(KeyPress::Up.transition(true, false), (KeyPress::Typing, false));
+        assert_eq!(KeyPress::Typing.transition(true, true), (KeyPress::Typing, false));
+        assert_eq!(KeyPress::Typing.transition(false, true), (KeyPress::Up, false));
     }
 
     #[test]

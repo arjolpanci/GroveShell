@@ -99,6 +99,7 @@ Workspace assignments reset when you quit.
 | --- | --- |
 | Switch workspace | Ctrl + Alt + ← / → |
 | Move a window to another workspace | Ctrl + Alt + Shift + ← / → |
+| Start a screen snip | Windows + Shift + S |
 | Close the focused window | Windows + Q |
 | Move a window | Windows + left-drag |
 | Resize a window | Windows + right-drag |

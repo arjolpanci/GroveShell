@@ -847,6 +847,7 @@ pub(crate) const WM_APP_GESTURE_SCROLL: u32 = WM_APP + 2;
 /// Super plus a digit, posted from the low-level keyboard hook with the
 /// dock position in `wparam`.
 pub(crate) const WM_APP_DOCK_HOTKEY: u32 = WM_APP + 7;
+const WM_APP_SYSTEM_SHORTCUT: u32 = WM_APP + 45;
 /// A left mouse press anywhere, posted from the low-level mouse hook with
 /// the screen point packed in `lparam` (see `genie::on_press`).
 pub(crate) const WM_APP_PRESS: u32 = WM_APP + 8;
@@ -1564,6 +1565,10 @@ unsafe extern "system" fn wndproc(
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
             genie::on_press(point);
+            LRESULT(0)
+        }
+        WM_APP_SYSTEM_SHORTCUT if matches!(role, Role::Bar { is_primary: true, .. }) => {
+            movesize::run_system_shortcut(wparam.0);
             LRESULT(0)
         }
         WM_APP_DOCK_HOTKEY => {
