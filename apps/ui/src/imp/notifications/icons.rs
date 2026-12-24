@@ -133,6 +133,43 @@ pub(super) fn bounds(row: RECT, dpi: u32) -> RECT {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "read-only check of installed Windows icons without accessing notifications"]
+    fn installed_sender_icons() {
+        use windows::{core::HSTRING, ApplicationModel::AppInfo};
+        // SAFETY: this test owns its COM apartment, and only looks up
+        // fixed application IDs. No Windows notification access needed.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        }
+        let mut loaded = 0;
+        for id in [
+            "Microsoft.Windows.Explorer",
+            "Chrome",
+            "MSEdge",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        ] {
+            let info = AppInfo::GetFromAppUserModelId(&HSTRING::from(id))
+                .and_then(|a| a.DisplayInfo())
+                .ok();
+            let worker = start().unwrap();
+            worker.requests.send((id.to_owned(), info)).unwrap();
+            let (_, image) = worker
+                .replies
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            eprintln!("{id}: icon available = {}", image.is_some());
+            if let Some((bytes, w, h)) = image {
+                assert_eq!(bytes.len(), (w * h * 4) as usize);
+                loaded += 1;
+            }
+        }
+        unsafe {
+            CoUninitialize();
+        }
+        assert!(loaded > 0);
+    }
+
+    #[test]
     fn icon_stays_in_sender_line_at_each_scale() {
         for dpi in [96, 120, 144, 192, 240] {
             let row = RECT {
