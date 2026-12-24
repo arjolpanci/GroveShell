@@ -646,13 +646,13 @@ pub(crate) fn hide_calendar(restore_focus: bool) {
     }
 }
 
-pub(crate) fn toggle_calendar() {
+pub(crate) fn toggle_calendar(bar: HWND, monitor: &str) {
     let info = STATE.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|st| (st.calendar_hwnd, st.calendar_open, st.primary_monitor.clone()))
+            .map(|st| (st.calendar_hwnd, st.calendar_open))
     });
-    let Some((hwnd, is_open, primary_monitor)) = info else {
+    let Some((hwnd, is_open)) = info else {
         return;
     };
 
@@ -662,7 +662,10 @@ pub(crate) fn toggle_calendar() {
     }
 
     hide_quick_settings(false);
-    close_overview(&primary_monitor, None);
+    close_overview(monitor, None);
+    if !super::flyout::Panel::Calendar.anchor(hwnd, bar) {
+        return;
+    }
     // Always open on today, never on wherever the user last browsed to.
     MONTH_OFFSET.with(|m| m.set(0));
 

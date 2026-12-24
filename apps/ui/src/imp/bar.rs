@@ -1,5 +1,5 @@
 //! The per-monitor top bar: painting, the AppBar work-area reservation,
-//! and dispatching clicks on the primary bar's Activities/workspace-dots/
+//! and dispatching clicks on each bar's Activities/workspace-dots/
 //! clock/Quick-Settings regions.
 
 use std::cell::Cell;
@@ -108,7 +108,7 @@ pub(crate) fn on_tray_context(hwnd: HWND, x: i32) {
     let mut client = RECT::default();
     unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client); }
     let h = bar_height(hwnd, dpi);
-    if let Some(BarRegion::TrayIcon(index)) = region_at(x, dpi, client.right, h, true, 0) { super::tray_icons::invoke(index, true); }
+    if let Some(BarRegion::TrayIcon(index)) = region_at(x, dpi, client.right, h, Controls::new(true, false), 0) { super::tray_icons::invoke(index, true); }
 }
 
 /// The status pill's own rect and its three icon slots, in physical
@@ -150,11 +150,30 @@ const WS_DOTS_X: i32 = ACTIVITIES_LABEL_X + ACTIVITIES_LABEL_WIDTH + 8;
 const WS_DOT_SLOT_WIDTH: i32 = 14;
 const WS_DOT_RADIUS: i32 = 3;
 
+pub(super) struct Controls {
+    pub(super) status: bool,
+    tray: bool,
+}
+
+impl Controls {
+    pub(super) fn new(primary: bool, all_monitors: bool) -> Self {
+        Self { status: primary || all_monitors, tray: primary }
+    }
+}
+
+pub(super) fn controls_for(primary: bool) -> Controls {
+    STATE.with(|s| {
+        let state = s.borrow();
+        let all = state.as_ref().is_some_and(|st| st.config.appearance.clock_and_controls_on_all_monitors);
+        Controls::new(primary, all)
+    })
+}
+
 /// A bar's clickable regions — shared between `on_bar_click` (dispatch),
 /// `on_bar_hover` (hover highlight + hand cursor), and `paint_bar` (the
 /// highlight itself), so all three agree on where a click target
 /// actually is. `Activities`/`Workspace` exist on every monitor's bar; the
-/// rest are primary-bar-only (see `region_at`).
+/// tray is primary-bar-only (see `region_at`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarRegion {
     Activities,
@@ -202,10 +221,10 @@ pub(super) fn paint_workspace_dots(
 }
 
 /// Which clickable region (if any) `x` falls under, given this bar's
-/// width/dpi/primary-ness and current workspace count — a pure function
+/// width, DPI, enabled controls and current workspace count — a pure function
 /// of the same inputs `paint_bar` lays out from, so painting, hit-
 /// testing, and hover can never disagree.
-fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, is_primary: bool, workspace_count: usize) -> Option<BarRegion> {
+fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, controls: Controls, workspace_count: usize) -> Option<BarRegion> {
     if (scaled(ACTIVITIES_LABEL_X, dpi)..scaled(ACTIVITIES_LABEL_X + ACTIVITIES_LABEL_WIDTH, dpi)).contains(&x) {
         return Some(BarRegion::Activities);
     }
@@ -215,7 +234,7 @@ fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, is_primary: bool, wor
     if (dots_x..dots_x + dots_width).contains(&x) {
         return Some(BarRegion::Workspace(((x - dots_x) / dot_slot_w) as usize));
     }
-    if !is_primary {
+    if !controls.status {
         return None;
     }
     let clock_w = scaled(CLOCK_LABEL_WIDTH, dpi);
@@ -227,7 +246,7 @@ fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, is_primary: bool, wor
     if (pill.left..pill.right).contains(&x) {
         return Some(BarRegion::QsPill);
     }
-    {
+    if controls.tray {
         let chevron = tray_chevron_rect(pill, dpi, bar_h);
         if (chevron.left..chevron.right).contains(&x) {
             return Some(BarRegion::TrayChevron);
@@ -271,8 +290,8 @@ const DISMISS_GRACE: Duration = Duration::from_secs(1);
 /// itself. Both conditions matter — a keyboard dismiss (Escape) or a
 /// click that landed anywhere else must leave the next click free to open
 /// the pop-up again.
-pub(crate) fn note_popup_click_dismissed(anchor: BarRegion) {
-    if !left_button_down() || region_under_cursor() != Some(anchor) {
+pub(crate) fn note_popup_click_dismissed(popup: HWND, anchor: BarRegion) {
+    if !left_button_down() || region_under_cursor(popup) != Some(anchor) {
         return;
     }
     CLICK_DISMISSED.with(|cell| cell.set(Some((anchor, Instant::now()))));
@@ -308,10 +327,18 @@ fn left_button_down() -> bool {
 /// is over. `region_at` wants a bar-local x, and a dismissal is noticed
 /// from a pop-up's own `wndproc` — which has no click coordinates of its
 /// own — so the point comes from the cursor instead.
-fn region_under_cursor() -> Option<BarRegion> {
+fn region_under_cursor(popup: HWND) -> Option<BarRegion> {
     let mut pt = POINT::default();
     // SAFETY: `GetCursorPos` only writes through `pt` for this call.
     unsafe { GetCursorPos(&mut pt) }.ok()?;
+    // Clicking the same control on another monitor should open it there.
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    // SAFETY: the popup is handling deactivation and pt is in screen coordinates.
+    unsafe {
+        if MonitorFromWindow(popup, MONITOR_DEFAULTTONEAREST) != MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) {
+            return None;
+        }
+    }
     let (hwnd, bar_left, bar_width, is_primary, monitor) = STATE.with(|s| {
         s.borrow().as_ref().and_then(|st| {
             st.bars
@@ -336,7 +363,7 @@ fn region_under_cursor() -> Option<BarRegion> {
                 .map(|t| t.workspace_ids().len())
         })
         .unwrap_or(0);
-    region_at(pt.x - bar_left, dpi, bar_width, bar_h, is_primary, workspace_count)
+    region_at(pt.x - bar_left, dpi, bar_width, bar_h, controls_for(is_primary), workspace_count)
 }
 
 /// Registers `bar_hwnd` as a top-edge AppBar and reserves a
@@ -401,8 +428,7 @@ pub(crate) unsafe fn unregister_appbar(bar_hwnd: HWND) {
 
 /// Paints a bar. Activities + workspace dots now paint on every
 /// monitor's bar, each reading its own monitor's `WorkspaceTracker` via
-/// `st.workspaces.get(monitor)`; the clock and Quick Settings status
-/// pill remain primary-bar-only.
+/// `st.workspaces.get(monitor)`.
 /// There are no native `BUTTON` controls for any of these — at this bar
 /// height a real push button's chrome leaves no room for legible text,
 /// so this is flat painted text hit-tested in `WM_LBUTTONUP` instead
@@ -509,7 +535,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
             dpi, bar_h, workspace_count, current_index, hovered_region,
         );
 
-        if is_primary {
+        if controls_for(is_primary).status {
             let clock_w = scaled(CLOCK_LABEL_WIDTH, dpi);
             let clock_x = bar_width / 2 - clock_w / 2;
             let clock_rect = RECT { left: clock_x, top: 0, right: clock_x + clock_w, bottom: bar_h };
@@ -534,7 +560,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
                 draw_text_in(hdc, slots[2], "AC", format);
             }
 
-            {
+            if is_primary {
                 let chevron = tray_chevron_rect(pill, dpi, bar_h);
                 if hovered_region == Some(BarRegion::TrayChevron) {
                     draw_hover_highlight(hdc, chevron, scaled(6, dpi));
@@ -574,8 +600,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
 /// Dispatches a click on a bar to whichever painted region it landed
 /// in (see `paint_bar` for the same layout, including the DPI scaling
 /// both must agree on). Activities + workspace dots are handled on
-/// every monitor's bar; the clock and Quick Settings pill remain
-/// primary-bar-only.
+/// every monitor's bar.
 pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let bar_width = STATE.with(|s| {
@@ -591,7 +616,7 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
         .with(|s| s.borrow().as_ref().and_then(|st| st.workspaces.get(monitor)).map(|t| t.workspace_ids().len()))
         .unwrap_or(0);
 
-    let region = region_at(x, dpi, bar_width, bar_h, is_primary, workspace_count);
+    let region = region_at(x, dpi, bar_width, bar_h, controls_for(is_primary), workspace_count);
     // Every bar click consumes a pending dismissal, so at most the one
     // click that closed a pop-up is ever swallowed.
     let dismissed = CLICK_DISMISSED.with(|cell| cell.take());
@@ -614,8 +639,8 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
                 super::workspaces::commit_workspace_switch(monitor, index);
             }
         }
-        Some(BarRegion::Clock) => toggle_calendar(),
-        Some(BarRegion::QsPill) => toggle_quick_settings(),
+        Some(BarRegion::Clock) => toggle_calendar(hwnd, monitor),
+        Some(BarRegion::QsPill) => toggle_quick_settings(hwnd, monitor),
         Some(BarRegion::TrayIcon(index)) => super::tray_icons::invoke(index, false),
         Some(BarRegion::TrayChevron) => {
             // The hidden-icons panel hangs from the chevron. It needs the
@@ -710,7 +735,7 @@ pub(crate) fn on_bar_hover(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
     let workspace_count = STATE
         .with(|s| s.borrow().as_ref().and_then(|st| st.workspaces.get(monitor)).map(|t| t.workspace_ids().len()))
         .unwrap_or(0);
-    let region = region_at(x, dpi, bar_width, bar_h, is_primary, workspace_count);
+    let region = region_at(x, dpi, bar_width, bar_h, controls_for(is_primary), workspace_count);
 
     let tip = match region {
         Some(BarRegion::Activities) => "Activities (Windows key)".into(),
@@ -847,13 +872,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_targets_follow_monitor_choice_while_tray_stays_primary() {
+        for dpi in [96, 144, 192, 240] {
+            let h = scaled(32, dpi);
+            let (pill, _) = qs_pill_layout(3840, dpi, h);
+            let tray = tray_chevron_rect(pill, dpi, h);
+            for primary in [false, true] {
+                for all in [false, true] {
+                    let hit = |x| region_at(x, dpi, 3840, h, Controls::new(primary, all), 0);
+                    assert!(hit(1920) == (primary || all).then_some(BarRegion::Clock));
+                    assert!(hit(pill.left) == (primary || all).then_some(BarRegion::QsPill));
+                    assert!(hit(tray.left) == primary.then_some(BarRegion::TrayChevron));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn workspace_hover_and_click_share_each_full_slot() {
         for dpi in [96, 120, 144, 192, 240] {
             let start = scaled(WS_DOTS_X, dpi);
             let slot = scaled(WS_DOT_SLOT_WIDTH, dpi);
             let h = scaled(super::super::state::BAR_HEIGHT, dpi);
             for primary in [false, true] {
-                let hit = |x, count| region_at(x, dpi, 3840, h, primary, count);
+                let hit = |x, count| region_at(x, dpi, 3840, h, Controls::new(primary, false), count);
                 assert!(hit(start - 1, 3).is_none());
                 assert!(hit(start, 0).is_none());
                 for index in 0..3 {
@@ -954,11 +996,11 @@ mod tests {
             assert_eq!(chevron.right, pill.left - scaled(TRAY_CHEVRON_GAP, dpi));
             let centre = (chevron.left + chevron.right) / 2;
             assert!(
-                region_at(centre, dpi, 1920, h, true, 0) == Some(BarRegion::TrayChevron),
+                region_at(centre, dpi, 1920, h, Controls::new(true, false), 0) == Some(BarRegion::TrayChevron),
                 "the chevron's spot is taken by something else at {dpi} dpi"
             );
             let between = (chevron.right + pill.left) / 2;
-            assert!(region_at(between, dpi, 1920, h, true, 0).is_none(), "the gap hits something at {dpi} dpi");
+            assert!(region_at(between, dpi, 1920, h, Controls::new(true, false), 0).is_none(), "the gap hits something at {dpi} dpi");
         }
     }
 }

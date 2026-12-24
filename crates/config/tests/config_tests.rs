@@ -79,6 +79,7 @@ fn load_valid_toml_matches_the_documented_example() {
     let config = load(file.path()).expect("valid example config should load");
 
     assert_eq!(config.schema_version, 1);
+    assert!(config.appearance.clock_and_controls_on_all_monitors);
     assert!(!config.general.start_with_windows);
     assert_eq!(config.general.workspace_backend, "managed");
     assert_eq!(config.input.move_modifier, "Alt");
@@ -125,6 +126,7 @@ fn save_then_load_round_trips_exactly() {
     let mut config = Config::default();
     config.general.start_with_windows = true;
     config.appearance.animation_scale = 0.5;
+    config.appearance.clock_and_controls_on_all_monitors = false;
     config.appearance.glass.shared.gloss = 80;
     config.appearance.glass.bar = Some(groveshell_config::Glass { transparency: 65, gloss: 20 });
 
@@ -164,6 +166,7 @@ fn default_config_has_sane_defaults_for_new_appearance_and_input_fields() {
     assert_eq!(config.appearance.dock_icon_size, 44);
     assert_eq!(config.appearance.dock_alignment, "center");
     assert!(!config.appearance.top_bar_blur);
+    assert!(config.appearance.clock_and_controls_on_all_monitors);
     assert!(!config.appearance.overview_blur);
     assert!(!config.appearance.reduced_motion);
     assert_eq!(config.input.overview_modifier, "Super");

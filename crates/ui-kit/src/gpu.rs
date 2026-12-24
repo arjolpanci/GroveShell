@@ -107,6 +107,24 @@ pub struct GpuSurface {
 }
 
 impl GpuSurface {
+    /// Grow the backing store without replacing the HWND's unique composition
+    /// target. The caller must redraw before showing the window.
+    pub fn ensure_capacity(&mut self, width: i32, height: i32) -> bool {
+        if width <= self.width && height <= self.height {
+            return true;
+        }
+        let (width, height) = (width.max(self.width), height.max(self.height));
+        let Some(next) = create_child_surface(width, height) else { return false };
+        // SAFETY: both objects belong to the same live composition device.
+        if unsafe { self.visual.SetContent(&next.surface) }.is_err() {
+            return false;
+        }
+        self.surface = next.surface;
+        self.width = width;
+        self.height = height;
+        true
+    }
+
     pub fn width(&self) -> i32 {
         self.width
     }

@@ -1637,11 +1637,11 @@ pub(crate) fn hide_quick_settings(restore_focus: bool) {
     }
 }
 
-pub(crate) fn toggle_quick_settings() {
+pub(crate) fn toggle_quick_settings(bar: HWND, monitor: &str) {
     let info = STATE.with(|s| {
-        s.borrow().as_ref().map(|st| (st.quick_settings_hwnd, st.quick_settings_open, st.primary_monitor.clone()))
+        s.borrow().as_ref().map(|st| (st.quick_settings_hwnd, st.quick_settings_open))
     });
-    let Some((hwnd, is_open, primary_monitor)) = info else {
+    let Some((hwnd, is_open)) = info else {
         return;
     };
 
@@ -1651,7 +1651,10 @@ pub(crate) fn toggle_quick_settings() {
     }
 
     hide_calendar(false);
-    close_overview(&primary_monitor, None);
+    close_overview(monitor, None);
+    if !super::flyout::Panel::ControlCenter.anchor(hwnd, bar) {
+        return;
+    }
 
     // SAFETY: no preconditions.
     let previous_foreground = unsafe { GetForegroundWindow() };

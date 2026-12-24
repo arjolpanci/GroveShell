@@ -17,6 +17,76 @@
 use std::time::{Duration, Instant};
 
 use super::design::motion::{self, BASE_MS};
+use super::{scaled, AppState, STATE, CAL_HEIGHT, CAL_WIDTH, QS_LABEL_MARGIN, QS_MAX_HEIGHT, QS_WIDTH};
+use windows::Win32::Foundation::{HWND, RECT};
+
+#[derive(Clone, Copy)]
+pub(super) enum Panel {
+    Calendar,
+    ControlCenter,
+}
+
+impl Panel {
+    pub(super) fn bounds(self, bar: RECT, dpi: u32) -> RECT {
+        let (width, height, x) = match self {
+            Self::Calendar => {
+                let w = scaled(CAL_WIDTH, dpi);
+                (w, scaled(CAL_HEIGHT, dpi), bar.left + (bar.right - bar.left - w) / 2)
+            }
+            Self::ControlCenter => {
+                let w = scaled(QS_WIDTH, dpi);
+                (w, scaled(QS_MAX_HEIGHT, dpi), bar.right - scaled(QS_LABEL_MARGIN, dpi) - w)
+            }
+        };
+        let left = x.clamp(bar.left, (bar.right - width).max(bar.left));
+        RECT { left, top: bar.bottom, right: left + width, bottom: bar.bottom + height }
+    }
+
+    fn surface(self, st: &mut AppState) -> &mut Option<super::gpu::GpuSurface> {
+        match self {
+            Self::Calendar => &mut st.calendar_gpu,
+            Self::ControlCenter => &mut st.quick_settings_gpu,
+        }
+    }
+
+    /// Move the shared flyout before measuring its first frame. Preserve
+    /// the current reveal height when reversing a dismissal.
+    pub(super) fn anchor(self, hwnd: HWND, bar: HWND) -> bool {
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+        let mut rect = RECT::default();
+        let mut current = RECT::default();
+        // SAFETY: the bar is dispatching this click and hwnd is shell-owned.
+        let dpi = unsafe {
+            if GetWindowRect(bar, &mut rect).is_err() || GetWindowRect(hwnd, &mut current).is_err() {
+                return false;
+            }
+            GetDpiForWindow(bar).max(96)
+        };
+        let target = self.bounds(rect, dpi);
+        let width = target.right - target.left;
+        let height = target.bottom - target.top;
+        let surface = STATE.with(|s| self.surface(s.borrow_mut().as_mut()?).take());
+        if let Some(mut surface) = surface {
+            let ready = surface.ensure_capacity(width, height);
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    *self.surface(st) = Some(surface);
+                }
+            });
+            if !ready {
+                return false;
+            }
+        }
+        // SAFETY: no state borrow spans the synchronous DPI and size messages.
+        unsafe {
+            SetWindowPos(hwnd, None, target.left, target.top, width,
+                (current.bottom - current.top).clamp(1, height), SWP_NOACTIVATE | SWP_NOZORDER).is_ok()
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FlyoutPhase {
@@ -151,6 +221,20 @@ impl Flyout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flyouts_follow_the_clicked_bar_at_its_own_scale() {
+        let bar = RECT { left: -3840, top: 120, right: 0, bottom: 184 };
+        for dpi in [96, 144, 192, 240] {
+            let cal = Panel::Calendar.bounds(bar, dpi);
+            let qs = Panel::ControlCenter.bounds(bar, dpi);
+            assert!((cal.left + cal.right - bar.left - bar.right).abs() <= 1);
+            assert_eq!(qs.right, bar.right - scaled(QS_LABEL_MARGIN, dpi));
+            assert_eq!((cal.top, qs.top), (bar.bottom, bar.bottom));
+            assert_eq!(cal.right - cal.left, scaled(CAL_WIDTH, dpi));
+            assert_eq!(qs.bottom - qs.top, scaled(QS_MAX_HEIGHT, dpi));
+        }
+    }
 
     #[test]
     fn open_moves_hidden_to_opening_or_open() {

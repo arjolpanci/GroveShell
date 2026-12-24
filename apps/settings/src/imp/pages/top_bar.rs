@@ -9,6 +9,7 @@ use crate::imp::config_store;
 const HEIGHT: u32 = 1;
 const BAR_BLUR: u32 = 2;
 const FLYOUT_BLUR: u32 = 3;
+const ALL_MONITORS: u32 = 4;
 const RESET: u32 = 5;
 // Each group reserves its base for the override switch and +1/+2 for sliders.
 const SHARED: u32 = 10;
@@ -71,6 +72,14 @@ fn cards_for(a: &AppearanceConfig) -> Vec<Card> {
         let mut rows = Vec::new();
         if id == BAR {
             rows.push(
+                toggle(
+                    ALL_MONITORS,
+                    "Clock and Control Center on all monitors",
+                    a.clock_and_controls_on_all_monitors,
+                )
+                .with_description("Turn off to show both only on your main monitor."),
+            );
+            rows.push(
                 Row::new(HEIGHT, "Height")
                     .with_glyph(glyph::RESIZE)
                     .with_control(Control::Slider {
@@ -112,6 +121,9 @@ fn panel(g: &mut GlassTheme, id: u32) -> Option<&mut Option<Glass>> {
 fn activate(a: &mut AppearanceConfig, id: u32) {
     let g = &mut a.glass;
     match id {
+        ALL_MONITORS => {
+            a.clock_and_controls_on_all_monitors = !a.clock_and_controls_on_all_monitors;
+        }
         BAR_BLUR => a.top_bar_blur = !a.top_bar_blur,
         FLYOUT_BLUR => g.disable_flyout_blur = !g.disable_flyout_blur,
         RESET => {
@@ -167,6 +179,7 @@ mod tests {
     #[test]
     fn shared_sliders_preserve_custom_panels_and_reset_leaves_layout_alone() {
         let mut a = AppearanceConfig::default();
+        activate(&mut a, ALL_MONITORS);
         set_value(&mut a, HEIGHT, 40.0);
         activate(&mut a, CONTROL);
         set_value(&mut a, CONTROL + 1, 12.0);
@@ -182,5 +195,6 @@ mod tests {
         activate(&mut a, RESET);
         assert_eq!(a.glass, GlassTheme::default());
         assert_eq!(a.top_bar_height, 40);
+        assert!(!a.clock_and_controls_on_all_monitors);
     }
 }

@@ -39,6 +39,10 @@ choose **genie** under **Settings → Dock → Minimize effect**.
 
 ## Top bar
 
+By default, the clock and Control Center appear on every monitor. To keep
+them on your main monitor only, open **Settings → Appearance → Top bar**
+and turn off **Clock and Control Center on all monitors**.
+
 Click the clock for the calendar and recent notifications. Choose **Show
 more** or scroll over the list to see older items. Click a notification to
 open its app. **×** dismisses one notification, and **Clear all** clears

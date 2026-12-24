@@ -108,6 +108,7 @@ pub struct AppearanceConfig {
     pub dock_alignment: String,
     pub glass: GlassTheme,
     pub top_bar_blur: bool,
+    pub clock_and_controls_on_all_monitors: bool,
     pub overview_blur: bool,
     pub reduced_motion: bool,
     /// When set, the shell surfaces (top bar, dock, overview) render with a
@@ -128,6 +129,7 @@ impl Default for AppearanceConfig {
             dock_alignment: "center".to_string(),
             glass: GlassTheme::default(),
             top_bar_blur: false,
+            clock_and_controls_on_all_monitors: true,
             overview_blur: false,
             reduced_motion: false,
             high_contrast: false,

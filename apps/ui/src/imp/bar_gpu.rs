@@ -96,8 +96,9 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
 
     // Indicator reads also touch COM/registry and must not happen inside
     // the draw closure either.
-    let clock = is_primary.then(clock_text);
-    let indicators = is_primary.then(|| {
+    let status = super::bar::controls_for(is_primary).status;
+    let clock = status.then(clock_text);
+    let indicators = status.then(|| {
         let wifi = if super::control_state::snapshot().wifi.unwrap_or(false) {
             Icon::Wifi
         } else {
@@ -209,6 +210,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             }
         }
 
+        if !is_primary { return; }
         let chevron = tray_chevron_rect(pill, dpi, bar_h);
         if snapshot.hovered == Some(BarRegion::TrayChevron) {
             hover(ctx, chevron, scaled(6, dpi));

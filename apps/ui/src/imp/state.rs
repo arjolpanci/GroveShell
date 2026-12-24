@@ -27,7 +27,7 @@ pub(crate) fn scaled(v: i32, dpi: u32) -> i32 {
 }
 
 /// Effective DPI of the primary monitor — used only where a value must
-/// be primary-anchored on purpose (the clock/Quick-Settings pill).
+/// be primary-anchored on purpose.
 /// Per-monitor overview/bar code must use *that monitor's own* DPI
 /// instead (see `monitors::MonitorInfo::dpi`), never this.
 pub(crate) fn reference_dpi() -> u32 {

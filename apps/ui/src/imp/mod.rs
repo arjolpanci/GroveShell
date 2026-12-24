@@ -418,7 +418,6 @@ pub fn main() -> Result<()> {
         // Calendar + notifications flyout, centered under the primary
         // bar's clock label, clamped so it never runs off that
         // monitor's edges.
-        let primary_bar_width = primary_bar_rect.right - primary_bar_rect.left;
         // Both flyouts size their windows in physical pixels, so every
         // logical measurement is scaled for the primary monitor. The
         // calendar used to skip this and drew at half size on a 200%
@@ -433,10 +432,8 @@ pub fn main() -> Result<()> {
             .map(|m| m.dpi)
             .unwrap_or(96)
             .max(96);
-        let cal_width = scaled(CAL_WIDTH, primary_dpi);
-        let cal_height = scaled(CAL_HEIGHT, primary_dpi);
-        let calendar_x = (primary_bar_rect.left + primary_bar_width / 2 - cal_width / 2)
-            .clamp(primary_bar_rect.left, (primary_bar_rect.right - cal_width).max(primary_bar_rect.left));
+        let cal = flyout::Panel::Calendar.bounds(primary_bar_rect, primary_dpi);
+        let (calendar_x, cal_width, cal_height) = (cal.left, cal.right - cal.left, cal.bottom - cal.top);
         // `WS_EX_NOREDIRECTIONBITMAP` drops the window's opaque GDI
         // redirection surface, which is what lets DirectComposition content
         // composite to the desktop with its alpha intact and the DWM
@@ -499,11 +496,8 @@ pub fn main() -> Result<()> {
         // same scaled size. It is created at the tallest any page can be,
         // and so is its surface; `quick_settings` then sizes the window
         // to the current page, and the window bounds clip the rest.
-        let qs_width = scaled(QS_WIDTH, primary_dpi);
-        let qs_height = scaled(QS_MAX_HEIGHT, primary_dpi);
-        let qs_card_target_right = primary_bar_rect.right - scaled(QS_LABEL_MARGIN, primary_dpi);
-        let qs_x = (qs_card_target_right - qs_width)
-            .clamp(primary_bar_rect.left, (primary_bar_rect.right - qs_width).max(primary_bar_rect.left));
+        let qs = flyout::Panel::ControlCenter.bounds(primary_bar_rect, primary_dpi);
+        let (qs_x, qs_width, qs_height) = (qs.left, qs.right - qs.left, qs.bottom - qs.top);
         // Deliberately NOT layered: `WS_EX_LAYERED` blocks the Windows 11
         // backdrop material. The color-key shaping and alpha fade it used
         // to carry are replaced by DWM-drawn round corners and the
@@ -1510,11 +1504,11 @@ unsafe extern "system" fn wndproc(
                 // toggle; see `bar::note_popup_click_dismissed`).
                 match role {
                     Role::Calendar => {
-                        note_popup_click_dismissed(BarRegion::Clock);
+                        note_popup_click_dismissed(hwnd, BarRegion::Clock);
                         hide_calendar(false);
                     }
                     Role::QuickSettings => {
-                        note_popup_click_dismissed(BarRegion::QsPill);
+                        note_popup_click_dismissed(hwnd, BarRegion::QsPill);
                         hide_quick_settings(false);
                     }
                     _ => {}
@@ -1770,16 +1764,18 @@ unsafe extern "system" fn wndproc(
                     tray_icons::refresh();
                     control_state::poll();
                     control_state::request(control_state::Action::Refresh);
-                    let primary =
-                        STATE.with(|s| s.borrow().as_ref().map(|st| st.primary_bar_hwnd));
-                    if let Some(primary) = primary {
-                        // `bErase: false` — only the clock/tray-icon
-                        // content changes every tick, never the bar's
-                        // static background, so erasing here bought
-                        // nothing but a visible flash every second
-                        // (worst on the icons, which get fully cleared
-                        // then redrawn on top of the flash).
-                        let _ = InvalidateRect(primary, None, false);
+                    let bars = STATE.with(|s| {
+                        let state = s.borrow();
+                        let Some(st) = state.as_ref() else { return Vec::new() };
+                        let all = st.config.appearance.clock_and_controls_on_all_monitors;
+                        st.bars.iter()
+                            .filter(|b| bar::Controls::new(b.is_primary, all).status)
+                            .map(|b| b.hwnd)
+                            .collect::<Vec<_>>()
+                    });
+                    for bar in bars {
+                        // Erasing the background makes the indicators flash.
+                        let _ = InvalidateRect(bar, None, false);
                     }
                     // Backstop missed show events, including a secondary
                     // taskbar revealed while the primary stays hidden.
