@@ -207,7 +207,7 @@ pub(crate) fn paint(hwnd: HWND, is_primary: bool, monitor: &str) {
             &mut super::canvas::D2DCanvas::new(ctx, dpi), slots[2], battery, dpi,
         );
 
-        if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
+        if let Some(rect) = super::bar::language_rect(pill, dpi, bar_h, is_primary) {
             if snapshot.hovered == Some(BarRegion::KeyboardLayout) {
                 hover(ctx, rect, scaled(6, dpi));
             }

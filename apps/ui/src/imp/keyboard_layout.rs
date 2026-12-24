@@ -208,7 +208,7 @@ pub(super) fn cycle(backward: bool) {
     }
 }
 
-pub(super) fn bounds(pill: RECT, dpi: u32, bar_h: i32) -> Option<RECT> {
+pub(super) fn bounds(anchor: RECT, dpi: u32, bar_h: i32) -> Option<RECT> {
     INDICATOR.with(|s| {
         let s = s.borrow();
         if s.layouts.len() < 2 {
@@ -219,7 +219,7 @@ pub(super) fn bounds(pill: RECT, dpi: u32, bar_h: i32) -> Option<RECT> {
         } else {
             36
         };
-        let right = pill.left - scaled(3, dpi);
+        let right = anchor.left - scaled(3, dpi);
         Some(RECT {
             left: right - scaled(width, dpi),
             right,
@@ -313,8 +313,8 @@ mod tests {
         assert_eq!(next(3, 3, false), None);
     }
     #[test]
-    fn layout_slot_is_between_tray_and_status_on_each_display() {
-        use crate::imp::bar::{qs_pill_layout, tray_chevron_rect};
+    fn layout_precedes_the_arrow_and_leaves_space_for_promoted_icons() {
+        use crate::imp::bar::{language_rect, qs_pill_layout, tray_chevron_rect, tray_icon_rect};
         let list = [0x0409, 0x0407, 0x0c07].map(|n| HKL(n as _)).to_vec();
         INDICATOR.with(|s| {
             s.replace(Indicator {
@@ -326,9 +326,12 @@ mod tests {
         for dpi in [96, 120, 144, 192, 240] {
             let h = scaled(24, dpi);
             let (pill, _) = qs_pill_layout(1920, dpi, h);
-            let slot = bounds(pill, dpi, h).unwrap();
+            let slot = language_rect(pill, dpi, h, true).unwrap();
             let tray = tray_chevron_rect(pill, dpi, h);
-            assert!(tray.right < slot.left && slot.right < pill.left);
+            let icon = tray_icon_rect(tray, dpi, 0);
+            assert!(icon.right < slot.left && slot.right < tray.left && tray.right < pill.left);
+            let secondary = language_rect(pill, dpi, h, false).unwrap();
+            assert_eq!(secondary.right, pill.left - scaled(3, dpi));
             assert!(slot.right - slot.left >= scaled(50, dpi));
         }
         INDICATOR.with(|s| s.take());

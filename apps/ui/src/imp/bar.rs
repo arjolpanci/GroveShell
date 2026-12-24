@@ -92,10 +92,14 @@ const TRAY_CHEVRON_GAP: i32 = 4;
 /// The tray chevron's rect, just left of the status pill — a pure
 /// function of the pill's rect so paint and hit-test agree.
 pub(super) fn tray_chevron_rect(pill: RECT, dpi: u32, bar_h: i32) -> RECT {
-    let pill = super::keyboard_layout::bounds(pill, dpi, bar_h).unwrap_or(pill);
     let w = scaled(TRAY_CHEVRON_WIDTH, dpi);
     let gap = scaled(TRAY_CHEVRON_GAP, dpi);
     RECT { left: pill.left - gap - w, top: 0, right: pill.left - gap, bottom: bar_h }
+}
+
+pub(super) fn language_rect(pill: RECT, dpi: u32, bar_h: i32, has_tray: bool) -> Option<RECT> {
+    let anchor = if has_tray { tray_chevron_rect(pill, dpi, bar_h) } else { pill };
+    super::keyboard_layout::bounds(anchor, dpi, bar_h)
 }
 
 pub(super) fn paint_chevron(c: &mut impl super::canvas::Canvas, target: RECT, dpi: u32) {
@@ -115,7 +119,8 @@ pub(super) fn paint_chevron(c: &mut impl super::canvas::Canvas, target: RECT, dp
 /// icons at, so the picture they send is shown pixel for pixel.
 pub(super) fn tray_icon_rect(chevron: RECT, dpi: u32, index: usize) -> RECT {
     let size = scaled(16, dpi);
-    let right = chevron.left - scaled(6, dpi) - index as i32 * scaled(24, dpi);
+    let anchor = super::keyboard_layout::bounds(chevron, dpi, chevron.bottom).unwrap_or(chevron);
+    let right = anchor.left - scaled(6, dpi) - index as i32 * scaled(24, dpi);
     let top = (chevron.bottom - size) / 2;
     RECT { left: right - size, top, right, bottom: top + size }
 }
@@ -321,7 +326,7 @@ fn region_at(x: i32, dpi: u32, bar_width: i32, bar_h: i32, controls: Controls, w
     if (pill.left..pill.right).contains(&x) {
         return Some(BarRegion::QsPill);
     }
-    if super::keyboard_layout::bounds(pill, dpi, bar_h).is_some_and(|r| (r.left..r.right).contains(&x)) {
+    if language_rect(pill, dpi, bar_h, controls.tray).is_some_and(|r| (r.left..r.right).contains(&x)) {
         return Some(BarRegion::KeyboardLayout);
     }
     if controls.tray {
@@ -636,7 +641,7 @@ pub(crate) fn paint_bar(hwnd: HWND, is_primary: bool, monitor: &str) {
                 &mut super::canvas::GdiCanvas::new(hdc, dpi), slots[2], battery_status(), dpi,
             );
 
-            if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
+            if let Some(rect) = language_rect(pill, dpi, bar_h, is_primary) {
                 if hovered_region == Some(BarRegion::KeyboardLayout) {
                     draw_hover_highlight(hdc, rect, scaled(6, dpi));
                 }
@@ -725,7 +730,7 @@ pub(crate) fn on_bar_click(hwnd: HWND, x: i32, is_primary: bool, monitor: &str) 
         Some(BarRegion::QsPill) => toggle_quick_settings(hwnd, monitor),
         Some(BarRegion::KeyboardLayout) => {
             let (pill, _) = qs_pill_layout(bar_width, dpi, bar_h);
-            if let Some(rect) = super::keyboard_layout::bounds(pill, dpi, bar_h) {
+            if let Some(rect) = language_rect(pill, dpi, bar_h, is_primary) {
                 super::keyboard_layout::menu(hwnd, rect);
             }
         }
