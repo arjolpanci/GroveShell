@@ -385,9 +385,19 @@ pub fn redraw<F>(surface: &GpuSurface, draw: F)
 where
     F: FnOnce(&ID2D1DeviceContext),
 {
+    redraw_uncommitted(surface, draw);
+    commit();
+}
+
+/// Paint a child surface as part of a larger frame. The caller commits
+/// once all children have their final contents and transforms.
+pub fn redraw_uncommitted<F>(surface: &GpuSurface, draw: F)
+where
+    F: FnOnce(&ID2D1DeviceContext),
+{
     GPU.with(|g| {
         let g = g.borrow();
-        let Some(ctx) = g.as_ref() else { return };
+        if g.is_none() { return; }
         // SAFETY: `surface.surface` was created by this module's own
         // `try_create_surface` and is still owned (alive) by the
         // caller's `GpuSurface`; `BeginDraw`/`EndDraw` bracket every
@@ -411,7 +421,6 @@ where
             d2d_ctx.SetTransform(&translate);
             draw(&d2d_ctx);
             let _ = surface.surface.EndDraw();
-            let _ = ctx.dcomp_device.Commit();
         }
     });
 }

@@ -2793,6 +2793,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         // fallback when no capture succeeded. Alongside the displayed
         // rect, each entry carries its *base* (untransformed) slot
         // size — the size the pre-scaled bitmap cache is keyed on.
+        let mut previews = Vec::new();
         let mut snapshots: Vec<(RECT, i32, i32, isize)> = Vec::new();
         let mut placeholders: Vec<(RECT, String)> = Vec::new();
         for th in thumbs.iter() {
@@ -2801,6 +2802,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 continue;
             }
             let rect = fly(th);
+            previews.push((th.hwnd, rect, th.source));
             if window_snapshot(hwnd).is_some() {
                 snapshots.push((rect, th.rect.right - th.rect.left, th.rect.bottom - th.rect.top, hwnd));
             } else {
@@ -2921,7 +2923,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         let dock_drag_ghost = ov.dock_drag.as_ref().and_then(|drag| {
             drag.icon.as_ref().map(|icon| (drag.cur_x, drag.cur_y, icon.hicon()))
         });
-        Some((cards, snapshots, placeholders, icons, ghost, hover_glow, thumb_hover_glow, dock, search, dock_drag_ghost))
+        Some((cards, previews, snapshots, placeholders, icons, ghost, hover_glow, thumb_hover_glow, dock, search, dock_drag_ghost))
     });
 
     // Double-buffered: everything is composed into a memory bitmap and
@@ -2952,7 +2954,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         FillRect(mem, &client, backdrop_brush);
         let _ = DeleteObject(backdrop_brush);
 
-        if let Some((cards, snapshots, placeholders, icons, ghost, hover_glow, thumb_hover_glow, dock, search, dock_drag_ghost)) = content {
+        if let Some((cards, previews, snapshots, placeholders, icons, ghost, hover_glow, thumb_hover_glow, dock, search, dock_drag_ghost)) = content {
             let dpi = monitor_dpi(monitor);
             let card_radius = scaled(CARD_CORNER_RADIUS, dpi);
             let thumb_radius = scaled(THUMB_CORNER_RADIUS, dpi);
@@ -3034,22 +3036,9 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
                 let _ = DeleteDC(src);
             }
 
-            // Live previews on top of the stills just drawn. DWM
-            // composites thumbnails above this window's own content, so
-            // the snapshot underneath is the base layer: it is what shows
-            // for a window that is hidden (parked on another workspace,
-            // so it has no live contents) or that DWM refuses to
-            // register. Rects are the same animated ones the snapshots
-            // were drawn into, so a preview tracks the explode/implode
-            // zoom frame for frame.
-            super::thumbnails::sync(
-                hwnd,
-                &snapshots
-                    .iter()
-                    .map(|(rect, _, _, h)| (HWND(*h as *mut c_void), *rect, None))
-                    .filter(|(h, _, _)| super::thumbnails::can_preview(*h))
-                    .collect::<Vec<_>>(),
-            );
+            // Live sources normally have no snapshot. Submit the whole
+            // grid so parking, clipping and failures match the GPU path.
+            super::thumbnails::sync(hwnd, &previews);
 
             // Placeholder chips: fallback for windows with no snapshot
             // (capture failed, window died, or it was minimized when
@@ -3735,7 +3724,8 @@ pub(crate) fn capture_window_snapshot(hwnd: HWND) {
             return;
         }
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || groveshell_common::recovery::is_parked(rect) {
+            // An off-screen browser may already have discarded its surface.
             return;
         }
         let screen = GetDC(None);

@@ -155,10 +155,9 @@ pub(crate) struct ThumbVisual {
     pub(crate) page: usize,
     pub(crate) natural: RectF,
     dpi: u32,
-    /// Whether the surface was painted for a window with a live
-    /// thumbnail. A window that has since been parked or shown needs
-    /// repainting, not reusing: the two paint different things.
-    pub(crate) live: bool,
+    // A window can be parked or restored while the carousel defers its
+    // rebuild. Track what was painted separately from the slot geometry.
+    painted: std::cell::Cell<Option<PreviewSource>>,
     pub(crate) surface: GpuSurface,
 }
 
@@ -602,24 +601,26 @@ pub(crate) fn rebuild_thumbs(state: &mut OverviewGpuState, dpi: u32, thumbs: &[T
             continue;
         }
 
-        let live = super::thumbnails::can_preview(th.hwnd);
         let reused = take_reusable(
             &mut old,
             |tv| tv.hwnd == hwnd && tv.page == th.page,
-            |tv| tv.surface.width() == w && tv.surface.height() == h && tv.live == live && tv.dpi == dpi,
+            |tv| tv.surface.width() == w && tv.surface.height() == h && tv.dpi == dpi,
         );
 
         let visual = match reused {
             Some(tv) => tv,
             None => match gpu::create_child_surface(w, h) {
                 Some(surface) => {
-                    let visual = ThumbVisual { hwnd, page: th.page, natural, dpi, live, surface };
-                    paint_thumb(&visual, &th.title, dpi);
-                    visual
+                    ThumbVisual { hwnd, page: th.page, natural, dpi, painted: std::cell::Cell::new(None), surface }
                 }
                 None => continue,
             },
         };
+        // Re-evaluate captures on a rebuild. A window parked a second
+        // time may have a different image at exactly the same dimensions.
+        if visual.painted.get() != Some(PreviewSource::Backing) {
+            visual.painted.set(None);
+        }
         rebuilt.push(visual);
     }
 
@@ -642,7 +643,8 @@ pub(crate) fn rebuild_thumbs(state: &mut OverviewGpuState, dpi: u32, thumbs: &[T
 /// Paints one preview's surface, once. Mirrors what `paint_card`'s
 /// thumbnail loop used to draw into the card: the window's snapshot
 /// rounded off, or a title chip when no pixels are available.
-fn paint_thumb(thumb: &ThumbVisual, title: &str, dpi: u32) {
+fn paint_thumb(thumb: &ThumbVisual, window: &ThumbAnim, source: PreviewSource) {
+    let dpi = thumb.dpi;
     let radius = scaled(8, dpi) as f32; // THUMB_CORNER_RADIUS
     let full = D2D_RECT_F {
         left: 0.0,
@@ -650,10 +652,8 @@ fn paint_thumb(thumb: &ThumbVisual, title: &str, dpi: u32) {
         right: thumb.natural.width() as f32,
         bottom: thumb.natural.height() as f32,
     };
-    let has_snapshot = super::overview::window_snapshot(thumb.hwnd).is_some();
-    let source = preview_source(thumb.live, has_snapshot);
-
-    gpu::redraw(&thumb.surface, |ctx: &ID2D1DeviceContext| {
+    gpu::redraw_uncommitted(&thumb.surface, |ctx: &ID2D1DeviceContext| {
+        thumb.painted.set(Some(source));
         // The surface is rounded off, so its corners must start empty.
         gpu::clear_transparent(ctx);
         let snapshot = match source {
@@ -685,16 +685,17 @@ fn paint_thumb(thumb: &ThumbVisual, title: &str, dpi: u32) {
                     right: (w + icon_size) / 2.0,
                     bottom: top + icon_size,
                 };
-                let mut pid = 0u32;
-                // SAFETY: a stale handle yields pid 0, which `for_window` copes with.
-                unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(thumb.hwnd as *mut c_void), Some(&mut pid));
-                }
-                if let Some(icon) = super::app_icons::for_window(thumb.hwnd, pid) {
-                    icon.draw(ctx, icon_rect);
+                // Reuse the icon collected for the badge. A live preview
+                // can fail mid-swipe, when shell lookups would block input.
+                if let Some(hbm) = window.icon.and_then(|icon| icon_to_hbitmap(icon, icon_size as i32)) {
+                    if let Some(bitmap) = gpu::bitmap_from_hbitmap(ctx, hbm) {
+                        gpu::draw_bitmap_stretched(ctx, icon_rect, &bitmap);
+                    }
+                    // SAFETY: the upload copied the pixels from our owned bitmap.
+                    unsafe { let _ = DeleteObject(hbm); }
                 }
                 let label = D2D_RECT_F { left: scaled(8, dpi) as f32, top: icon_rect.bottom + scaled(6, dpi) as f32, right: w - scaled(8, dpi) as f32, bottom: icon_rect.bottom + scaled(6, dpi) as f32 + text_h };
-                gpu::draw_text_aligned(ctx, label, title, super::design::color::text(), scaled(13, dpi) as f32, gpu::TextAlign::Center, true, "Segoe UI");
+                gpu::draw_text_aligned(ctx, label, &window.title, super::design::color::text(), scaled(13, dpi) as f32, gpu::TextAlign::Center, true, "Segoe UI");
             }
         }
     });
@@ -792,6 +793,7 @@ pub(crate) fn paint_strip_if_changed(
         page.len().hash(&mut hasher);
         for (hwnd, r) in page {
             hwnd.hash(&mut hasher);
+            super::thumbnails::can_preview(HWND(*hwnd as _)).hash(&mut hasher);
             (r.left, r.top, r.right, r.bottom).hash(&mut hasher);
         }
     }
@@ -970,6 +972,7 @@ pub(crate) fn update_transforms(
     // into, so a preview tracks the flight frame for frame. Collected
     // here and handed to DWM once at the end.
     let mut live: Vec<(HWND, RECT, Option<RECT>)> = Vec::new();
+    let mut visible = Vec::with_capacity(thumbs.len());
 
     for card_visual in &gpu_state.cards {
         let dx = (card_visual.page as f64 - carousel_offset) * layout.pitch;
@@ -1072,7 +1075,10 @@ pub(crate) fn update_transforms(
             }
             gpu::set_opacity_uncommitted(&visual.surface, thumb_alpha(home, progress) as f32);
 
-            if super::thumbnails::can_preview(th.hwnd) {
+            if tgt.right > 0.0 && tgt.bottom > 0.0 && tgt.left < input.monitor.right
+                && tgt.top < input.monitor.bottom && tgt.width() > 0.0 && tgt.height() > 0.0
+            {
+                visible.push((visual, th));
                 // Inset by the hover ring's width. DWM composites a live
                 // thumbnail above *all* of this window's own content, so
                 // anything we draw inside the preview's bounds is hidden
@@ -1148,7 +1154,16 @@ pub(crate) fn update_transforms(
     // Enabling the DirectComposition renderer took that function out of
     // the frame path, which silently turned every preview into a frozen
     // still — the renderer fix and this call belong together.
-    super::thumbnails::sync(overview_hwnd, &live);
+    let registered = super::thumbnails::sync(overview_hwnd, &live);
+    // A live plate is safe only when DWM accepted this frame's rectangle.
+    // Swap to the saved frame even if the workspace rebuild is deferred.
+    for (visual, th) in visible {
+        let source = preview_source(registered.contains(&visual.hwnd),
+            super::overview::window_snapshot(visual.hwnd).is_some());
+        if visual.painted.get() != Some(source) {
+            paint_thumb(visual, th, source);
+        }
+    }
     // Keep the moving strip on its backing image until it lands. Native
     // thumbnails are above the visual tree and cannot inherit its opacity.
     if progress >= 1.0 {

@@ -15,11 +15,8 @@
 //!   as the base layer, and a live thumbnail is laid over it where one is
 //!   possible. Nothing flashes empty if a thumbnail cannot be registered.
 //!
-//! - **A hidden source renders nothing.** Windows parked on another
-//!   workspace are hidden with `ShowWindow`, so they have no live contents
-//!   to show and keep their park-time capture. Only windows that are
-//!   actually on screen get a live preview, which is exactly the set the
-//!   user is looking at when Activities opens.
+//! - Parked windows can retain WS_VISIBLE far below the monitor, even
+//!   after a browser stops presenting video. Use their park-time image.
 //!
 //! Registrations are keyed by destination window, because each monitor has
 //! its own overview and the same source window must never be registered
@@ -35,7 +32,7 @@ use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, IsWindowVisible};
 
 thread_local! {
     /// destination window -> `(source window, live registration)`, in
@@ -55,27 +52,42 @@ struct Registrations {
     retiring: Vec<(isize, isize, Instant)>,
 }
 
-/// Whether `source` can show a live preview right now.
-///
-/// A hidden window (parked on another workspace, or minimized) has no
-/// live contents for DWM to composite, so the caller keeps its captured
-/// snapshot instead of showing an empty slot.
+/// A source can be visible to Win32 yet no longer produce compositor frames.
 pub(crate) fn can_preview(source: HWND) -> bool {
-    // SAFETY: plain queries; a stale handle reports false rather than
-    // misbehaving.
-    unsafe { previewable(IsWindowVisible(source).as_bool(), IsIconic(source).as_bool()) }
+    let mut bounds = RECT::default();
+    // SAFETY: local output storage. A vanished source fails closed.
+    unsafe {
+        previewable(IsWindowVisible(source).as_bool(), IsIconic(source).as_bool())
+            && GetWindowRect(source, &mut bounds).is_ok() && usable_source(bounds)
+    }
 }
 
-/// Whether DWM has anything live to composite for a source window.
-///
-/// Minimized is the case that bit: a minimized window still reports
-/// `IsWindowVisible == true`, so checking visibility alone registered a
-/// thumbnail for it. DWM then composited a blank grey rectangle — above
-/// this window's own content, so it covered the snapshot and the title
-/// chip that would otherwise have shown, and nothing could paint over
-/// it.
-pub(crate) fn previewable(visible: bool, iconic: bool) -> bool {
+fn previewable(visible: bool, iconic: bool) -> bool {
     visible && !iconic
+}
+
+fn usable_source(bounds: RECT) -> bool {
+    bounds.left < bounds.right && bounds.top < bounds.bottom
+        && !groveshell_common::recovery::is_parked(bounds)
+}
+
+// Keep the source crop proportional when a carousel page crosses the
+// client boundary. An empty destination must retire its old registration.
+fn placement(rect: RECT, part: Option<RECT>, client: RECT) -> Option<(RECT, Option<RECT>)> {
+    let visible = RECT {
+        left: rect.left.max(client.left), top: rect.top.max(client.top),
+        right: rect.right.min(client.right), bottom: rect.bottom.min(client.bottom),
+    };
+    if visible.left >= visible.right || visible.top >= visible.bottom { return None; }
+    // Without an explicit source crop DWM owns the full-window mapping.
+    let Some(src) = part else { return Some((rect, None)); };
+    let map = |p: i32, a: i32, b: i32, start: i32, end: i32| {
+        start + ((p - a) as f64 * (end - start) as f64 / (b - a) as f64).round() as i32
+    };
+    let x = |p| map(p, rect.left, rect.right, src.left, src.right);
+    let y = |p| map(p, rect.top, rect.bottom, src.top, src.bottom);
+    let crop = RECT { left: x(visible.left), top: y(visible.top), right: x(visible.right), bottom: y(visible.bottom) };
+    (crop.left < crop.right && crop.top < crop.bottom).then_some((visible, Some(crop)))
 }
 
 #[cfg(test)]
@@ -96,9 +108,39 @@ mod tests {
 
     #[test]
     fn a_hidden_window_cannot() {
-        // Parked on another workspace: `ShowWindow(SW_HIDE)`.
         assert!(!previewable(false, false));
         assert!(!previewable(false, true));
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT { left:x, top:y, right:x+w, bottom:y+h }
+    }
+
+    #[test]
+    fn parked_video_must_not_cover_the_saved_frame() {
+        let home = rect(-1920, -8, 1936, 1080);
+        let parked = rect(-1920, groveshell_common::recovery::WINDOW_PARK_DY - 8, 1936, 1080);
+        assert!(usable_source(home));
+        assert!(!usable_source(parked));
+        assert!(usable_source(crate::imp::workspaces::unparked_rect(parked)));
+        assert!(!usable_source(RECT::default()));
+        assert!(!can_preview(HWND::default()));
+    }
+
+    #[test]
+    fn carousel_edges_clip_the_matching_part_of_the_video_in_both_directions() {
+        let client = rect(0,0,800,600);
+        let source = Some(rect(8,0,1200,900));
+        for (x, expected) in [(-200,408),(600,8),(-200,408),(0,8)] {
+            let (dst, crop) = placement(rect(x,20,600,450),source,client).unwrap();
+            let crop = crop.unwrap();
+            assert_eq!(crop.left, expected);
+            assert_eq!(crop.right-crop.left, 2*(dst.right-dst.left));
+            assert!(dst.left>=0 && dst.right<=client.right);
+        }
+        assert!(placement(rect(-600,10,600,450),source,client).is_none());
+        assert!(placement(rect(800,10,600,450),None,client).is_none());
+        assert!(placement(rect(300,10,0,450),source,client).is_none());
     }
 }
 
@@ -137,8 +179,9 @@ const RESTACK_OVERLAP: Duration = Duration::from_millis(100);
 /// asked for no longer matches. Then only the previews from the first
 /// misplaced one upward are registered again, and each old registration
 /// keeps drawing underneath its new one for [`RESTACK_OVERLAP`].
-pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
-    sync_layer(dest, items, false);
+/// Returns the source handles whose placements succeeded this frame.
+pub(crate) fn sync(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) -> Vec<isize> {
+    sync_layer(dest, items, false)
 }
 
 // A source can be visible in both the picker and its workspace miniature.
@@ -147,7 +190,14 @@ pub(super) fn sync_strip(dest: HWND, items: &[(HWND, RECT, Option<RECT>)]) {
     sync_layer(dest, items, true);
 }
 
-fn sync_layer(dest: HWND, items: &[(HWND, RECT, Option<RECT>)], strip: bool) {
+fn sync_layer(dest: HWND, items: &[(HWND, RECT, Option<RECT>)], strip: bool) -> Vec<isize> {
+    let mut client = RECT::default();
+    // SAFETY: a failed query leaves an empty viewport, retiring old previews.
+    unsafe { let _ = GetClientRect(dest, &mut client); }
+    let items: Vec<_> = items.iter().filter_map(|&(source, rect, part)| {
+        let (rect, part) = placement(rect, part, client)?;
+        can_preview(source).then_some((source, rect, part))
+    }).collect();
     let now = Instant::now();
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
@@ -187,7 +237,7 @@ fn sync_layer(dest: HWND, items: &[(HWND, RECT, Option<RECT>)], strip: bool) {
             keep
         });
 
-        for (source, rect, part) in items {
+        for (source, rect, part) in &items {
             let key = source.0 as isize;
             let handle = match slot.live.iter().find(|(s, _)| *s == key) {
                 Some(&(_, existing)) => existing,
@@ -196,6 +246,7 @@ fn sync_layer(dest: HWND, items: &[(HWND, RECT, Option<RECT>)], strip: bool) {
                     // returned handle is kept in the registry until
                     // `clear` or the sweep above unregisters it.
                     let Ok(handle) = (unsafe { DwmRegisterThumbnail(dest, *source) }) else {
+                        slot.drop_retiring(key);
                         continue;
                     };
                     slot.live.push((key, handle));
@@ -204,22 +255,37 @@ fn sync_layer(dest: HWND, items: &[(HWND, RECT, Option<RECT>)], strip: bool) {
             };
             let mut props = thumbnail_props(*rect, *part);
             props.fVisible = (!slot.hidden).into();
-            // SAFETY: `handle` came from a successful registration above
-            // and has not been unregistered; `props` is a local that
-            // outlives the call.
-            unsafe {
-                let _ = DwmUpdateThumbnailProperties(handle, &props);
+            // On failure DWM may keep showing the previous destination.
+            // Retire that handle now so the next frame can register afresh.
+            if !update_or_release(handle, &props) {
+                slot.live.retain(|&(s, _)| s != key);
+                slot.drop_retiring(key);
+                continue;
             }
-            // The outgoing registration follows the same rect, so it is
-            // hidden exactly under its replacement.
-            for &(_, old, _) in slot.retiring.iter().filter(|(s, _, _)| *s == key) {
-                // SAFETY: as above; retiring handles are still registered.
-                unsafe {
-                    let _ = DwmUpdateThumbnailProperties(old, &props);
-                }
-            }
+            slot.retiring.retain(|&(s, old, _)| s != key || update_or_release(old, &props));
         }
-    });
+        slot.live.iter().map(|&(s, _)| s).collect()
+    })
+}
+
+fn update_or_release(handle: isize, props: &DWM_THUMBNAIL_PROPERTIES) -> bool {
+    // SAFETY: registry-owned handle, removed by the caller on failure.
+    unsafe {
+        if DwmUpdateThumbnailProperties(handle, props).is_ok() { return true; }
+        let _ = DwmUnregisterThumbnail(handle);
+        false
+    }
+}
+
+impl Registrations {
+    fn drop_retiring(&mut self, source: isize) {
+        self.retiring.retain(|&(s, handle, _)| {
+            if s != source { return true; }
+            // SAFETY: the replaced registration leaves the registry here.
+            unsafe { let _ = DwmUnregisterThumbnail(handle); }
+            false
+        });
+    }
 }
 
 pub(super) fn thumbnail_props(rect: RECT, part: Option<RECT>) -> DWM_THUMBNAIL_PROPERTIES {
@@ -256,13 +322,8 @@ pub(crate) fn set_hidden(dest: HWND, hidden: bool) {
             fVisible: (!hidden).into(),
             ..Default::default()
         };
-        let retiring = slot.retiring.iter().map(|&(_, handle, _)| handle);
-        for handle in slot.live.iter().map(|&(_, handle)| handle).chain(retiring) {
-            // SAFETY: both sets of handles stay registered throughout the call.
-            unsafe {
-                let _ = DwmUpdateThumbnailProperties(handle, &props);
-            }
-        }
+        slot.live.retain(|&(_, handle)| update_or_release(handle, &props));
+        slot.retiring.retain(|&(_, handle, _)| update_or_release(handle, &props));
     });
 }
 
