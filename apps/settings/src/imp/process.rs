@@ -271,6 +271,7 @@ fn give_desktop_back() {
     if let Some(on) = groveshell_common::min_animate::restore() {
         tracing::warn!(on, "the UI did not exit in time; minimize animation restored from its record");
     }
+    groveshell_common::notification_banners::restore();
     if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
         tracing::warn!(?settings, "the UI did not exit in time; touchpad gestures restored from their record");
     }

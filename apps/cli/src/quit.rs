@@ -139,6 +139,7 @@ pub fn quit() {
     if let Some(on) = groveshell_common::min_animate::restore() {
         tracing::warn!(on, "quit: minimize animation restored from its record");
     }
+    groveshell_common::notification_banners::restore();
     if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
         tracing::warn!(?settings, "quit: touchpad gestures restored from their record");
     }

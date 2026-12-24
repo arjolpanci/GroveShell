@@ -357,6 +357,7 @@ mod imp {
             Some(on) => println!("Minimize animation restored ({}).", if on { "on" } else { "off, as you had it" }),
             None => println!("Minimize animation: nothing to restore."),
         }
+        groveshell_common::notification_banners::restore();
         match groveshell_common::touchpad_gestures::restore() {
             Some(settings) => println!("Touchpad gestures restored: {settings:?}."),
             None => println!("Touchpad gestures: nothing to restore."),

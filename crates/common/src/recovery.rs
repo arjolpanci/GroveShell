@@ -48,16 +48,18 @@ pub enum Item {
     WorkAreas,
     OffscreenWindows,
     MinimizeAnimation,
+    Banners,
     Touchpad,
 }
 
-pub const ITEMS: [Item; 7] = [
+pub const ITEMS: [Item; 8] = [
     Item::Explorer,
     Item::TaskbarVisible,
     Item::TaskbarAutoHide,
     Item::WorkAreas,
     Item::OffscreenWindows,
     Item::MinimizeAnimation,
+    Item::Banners,
     Item::Touchpad,
 ];
 
@@ -70,6 +72,7 @@ impl Item {
             Item::WorkAreas => "Screen space for windows",
             Item::OffscreenWindows => "Windows on other workspaces",
             Item::MinimizeAnimation => "Minimize animation",
+            Item::Banners => "Notification banners",
             Item::Touchpad => "Touchpad swipes",
         }
     }
@@ -83,6 +86,7 @@ impl Item {
             Item::WorkAreas => "Give maximized windows the whole screen again",
             Item::OffscreenWindows => "Bring the windows back on screen",
             Item::MinimizeAnimation => "Turn Windows' minimize animation back on",
+            Item::Banners => "Restore Windows banners for apps handled by GroveShell",
             Item::Touchpad => "Turn Windows' swipes back on and restart Explorer",
         }
     }
@@ -312,6 +316,11 @@ fn inspect_one(item: Item) -> Finding {
                 }
             }
         }
+        Item::Banners => if crate::notification_banners::is_recorded() {
+            (Verdict::Changed, "Windows banner preferences saved by GroveShell".into())
+        } else {
+            (Verdict::Fine, "Windows controls notification banners".into())
+        },
         Item::MinimizeAnimation => {
             let recorded = min_animate::path().ok().as_deref().and_then(min_animate::read);
             minimize_animation_verdict(recorded, min_animate::current())
@@ -402,6 +411,11 @@ pub fn restore(item: Item) -> Result<String, String> {
             }
             Ok(format!("{} window{} brought back", parked.len(), if parked.len() == 1 { "" } else { "s" }))
         }
+        Item::Banners => if crate::notification_banners::restore() {
+            Ok("Windows notification banners restored".into())
+        } else {
+            Err("Could not restore all Windows banners. The recovery record was kept.".into())
+        },
         Item::MinimizeAnimation => Ok(match min_animate::restore() {
             Some(true) => "Minimize animation turned back on".to_string(),
             Some(false) => "Minimize animation left off, as you had it".to_string(),

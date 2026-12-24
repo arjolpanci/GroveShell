@@ -210,7 +210,8 @@ mod imp {
     fn desktop_is_orphaned() -> bool {
         let taken = groveshell_common::taskbar_state::is_recorded()
             || groveshell_common::touchpad_gestures::is_recorded()
-            || groveshell_common::min_animate::is_recorded();
+            || groveshell_common::min_animate::is_recorded()
+            || groveshell_common::notification_banners::is_recorded();
         taken && groveshell_common::processes::find("groveshell-ui.exe").is_none()
     }
 
@@ -228,6 +229,7 @@ mod imp {
         if let Some(on) = groveshell_common::min_animate::restore() {
             tracing::info!(on, "minimize animation restored");
         }
+        groveshell_common::notification_banners::restore();
         if let Some(settings) = groveshell_common::touchpad_gestures::restore() {
             tracing::info!(?settings, "touchpad gestures restored");
             groveshell_common::explorer::restart_if_touchpad_pending();

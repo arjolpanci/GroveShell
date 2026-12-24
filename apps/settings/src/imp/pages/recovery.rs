@@ -82,7 +82,7 @@ fn item_glyph(item: Item) -> &'static str {
         Item::Explorer => glyph::FOLDER,
         Item::TaskbarVisible | Item::TaskbarAutoHide | Item::WorkAreas => glyph::DOCK,
         Item::OffscreenWindows => glyph::WORKSPACES,
-        Item::MinimizeAnimation => glyph::BACKDROP,
+        Item::MinimizeAnimation | Item::Banners => glyph::BACKDROP,
         Item::Touchpad => glyph::INPUT,
     }
 }
