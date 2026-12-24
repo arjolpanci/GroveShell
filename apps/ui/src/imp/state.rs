@@ -195,7 +195,7 @@ pub(crate) fn set_compat_a11y_config(high_contrast: bool, ignore: &[groveshell_c
 
 /// Drops every window matching a compatibility ignore rule, so ignored
 /// windows are never assigned to a workspace, hidden, or shown in the
-/// overview (PROJECT_PLAN §16 ignore list). Applied to the raw snapshot at
+/// overview. Applied to the raw snapshot at
 /// both `snapshot()` call sites before the records reach any workspace
 /// bookkeeping.
 pub(crate) fn filter_ignored(

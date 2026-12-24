@@ -3,8 +3,7 @@ use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// The IPC message envelope shared by every GroveShell process, matching
-/// `docs/PROJECT_PLAN.md` §11.1 exactly.
+/// The IPC message envelope shared by every GroveShell process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Envelope {
     pub protocol_version: u32,
@@ -38,7 +37,7 @@ pub mod message_type {
     /// Requests a graceful exit. Sent to either the host or the watchdog
     /// pipe; the receiver answers with the matching `*_ack` and then calls
     /// `std::process::exit`, so this is a normal stop, not the crash-loop
-    /// recovery path in `docs/PROJECT_PLAN.md` §13.2.
+    /// recovery path.
     pub const SHUTDOWN: &str = "host.shutdown";
     pub const SHUTDOWN_ACK: &str = "host.shutdown_ack";
     pub const WATCHDOG_SHUTDOWN: &str = "watchdog.shutdown";

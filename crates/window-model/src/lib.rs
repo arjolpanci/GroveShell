@@ -1,13 +1,7 @@
 #![cfg(windows)]
 
-//! A minimal, read-only snapshot of top-level windows, per
-//! `docs/PROJECT_PLAN.md` §6.2 (eligible top-level window policy) and
-//! Phase 1's "reliable, inspectable model of top-level windows" goal. This
-//! is a synchronous `EnumWindows` pass with no caching, hooks, or lifecycle
-//! tracking yet — just enough for the Phase 4/5 Activities overview to show
-//! something real. `WindowId` generation-counter identity, WinEvent-driven
-//! updates, and the full eligibility/diagnostic model described in §6 are
-//! deliberately out of scope here and remain a follow-up.
+//! Snapshot and eligibility policy for top-level windows. Each snapshot
+//! uses a synchronous `EnumWindows` pass.
 
 pub mod registry;
 pub mod workspace;
@@ -47,9 +41,8 @@ pub struct WindowRecord {
     pub pid: u32,
     /// Best-effort executable file name (no directory), e.g. `"notepad.exe"`.
     /// `None` when the process couldn't be opened or queried — most often
-    /// because it runs elevated and this process does not (per
-    /// `docs/PROJECT_PLAN.md` §12, UIPI limits control over elevated
-    /// windows; the same restriction applies to inspecting them).
+    /// because it runs elevated. Windows restricts how an unelevated
+    /// process can inspect and control elevated windows.
     pub exe_name: Option<String>,
     /// Win32 window class name (e.g. `"Chrome_WidgetWin_1"`). Always
     /// present — an empty string if `GetClassNameW` failed. Used by the

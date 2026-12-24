@@ -1,9 +1,8 @@
 //! `groveshell-host`: the always-on shell process. Acquires a single-instance
-//! lock, joins the shared shell job object (`docs/PROJECT_PLAN.md` §13.3),
+//! lock, joins the shared shell job object,
 //! loads configuration, then serves `host.ping` and `host.shutdown` on the
 //! `groveshell-host` pipe and pushes `watchdog.heartbeat` to the
-//! `groveshell-watchdog` pipe every [`imp::HEARTBEAT_INTERVAL`], per
-//! `docs/PROJECT_PLAN.md` §13.2.
+//! `groveshell-watchdog` pipe every [`imp::HEARTBEAT_INTERVAL`].
 
 // Release builds have no console: launched from Explorer or a shortcut,
 // a console-subsystem exe drags a cmd window along for its whole life.

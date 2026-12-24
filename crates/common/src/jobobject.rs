@@ -2,8 +2,8 @@
 
 //! A single named Windows job object that the host process joins at
 //! startup and the watchdog can terminate by name from a different
-//! process, without needing a shared handle. See `docs/PROJECT_PLAN.md`
-//! §13.3 — this intentionally does not set `KILL_ON_JOB_CLOSE` yet.
+//! process, without needing a shared handle. This intentionally leaves
+//! `KILL_ON_JOB_CLOSE` unset.
 
 use crate::{Error, Result};
 use windows::core::PCWSTR;

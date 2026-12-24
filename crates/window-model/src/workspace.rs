@@ -1,6 +1,5 @@
-//! Workspace domain model: window→workspace assignment plus the "dynamic
-//! workspace" policy from `docs/PROJECT_PLAN.md` §8.3 and ADR-005's
-//! `ManagedWorkspaceBackend`. Deliberately platform-independent — actually
+//! Window assignments and dynamic workspace policy. This model is
+//! platform-independent. Actually
 //! parking windows on or off the real desktop (`ShowWindow`) and driving
 //! the Activities overview carousel are `groveshell-ui`'s job; this module
 //! only tracks *which* window belongs to *which* workspace, so it can be
@@ -35,12 +34,7 @@ use std::collections::BTreeMap;
 /// GNOME-style "you always start with (at least) two."
 pub const MIN_WORKSPACES: usize = 2;
 
-/// Session-local workspace identity. Not a UUID (unlike the persisted
-/// `WorkspaceId` sketched in `docs/PROJECT_PLAN.md` §6) because nothing
-/// here is persisted across restarts yet — dynamic workspaces are
-/// reconstructed fresh each session, matching Phase 3's recommended MVP
-/// policy of only persisting meaningful named/pinned workspaces (none
-/// exist yet).
+/// Session-local workspace identity. Dynamic workspaces are rebuilt at startup.
 pub type WorkspaceId = u32;
 
 /// Ordered workspace list plus window→workspace assignments, with the

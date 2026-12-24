@@ -4,8 +4,7 @@
 //! available, so the window can leave its background transparent and let
 //! DWM's Mica show through; plain GDI into a back buffer otherwise. The
 //! window is written once against `Canvas` and does not know which one it
-//! got — ADR-010's "one painter, two canvas backends", now that both
-//! backends live in the shared kit.
+//! got. Both backends live in the shared kit.
 
 use groveshell_ui_kit::canvas::{Canvas, D2DCanvas, GdiCanvas};
 use groveshell_ui_kit::gpu::{self, GpuSurface};

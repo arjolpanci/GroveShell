@@ -83,6 +83,13 @@ On a precision touchpad, swipe up or down with three or four fingers for
 Activities, or sideways to switch workspaces. To keep Windows gestures,
 turn off swipes in **Settings → Input**.
 
+## Compatibility
+
+GroveShell runs without administrator privileges. Apps running as
+administrator may appear in Activities even when GroveShell cannot move
+or resize them. If a launcher or overlay should stay on every workspace,
+add it to the ignore list in the `[compatibility]` section of your configuration.
+
 ## Recovery
 
 If GroveShell stops responding, the watchdog should restore your desktop
@@ -101,7 +108,11 @@ cargo test --workspace
 .\scripts\dev-start.ps1
 ```
 
-[Contributing](CONTRIBUTING.md) · [Compatibility and limitations](docs/compatibility.md) · [Project plan](docs/PROJECT_PLAN.md) · [Architecture decisions](docs/adr/)
+## Contributing
+
+Start with the [contributor guide](CONTRIBUTING.md) for the development
+dashboard, desktop recovery checks and commit sign-off. For bug reports,
+include your Windows build, GroveShell version and steps to reproduce.
 
 GroveShell is inspired by GNOME Shell and uses [Lucide icons](crates/ui-kit/resources/icons/NOTICE.md).
 The code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

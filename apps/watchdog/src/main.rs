@@ -2,8 +2,8 @@
 //! host on the `groveshell-watchdog` pipe, and if the host goes quiet, marks
 //! it unhealthy and eventually recovers by terminating the shared shell job
 //! object, ensuring `explorer.exe` is running, and recording a crash
-//! marker. See `docs/PROJECT_PLAN.md` §13.2 for the timing protocol this
-//! implements (6s unhealthy threshold, 2s grace period, then recovery).
+//! marker. Allow six seconds without a heartbeat and a two-second grace
+//! period before recovery.
 
 // Release builds have no console: launched from Explorer or a shortcut,
 // a console-subsystem exe drags a cmd window along for its whole life.
@@ -28,9 +28,7 @@ mod imp {
 
     /// Crash-loop guard: if recovery fires this many times within
     /// [`CRASH_LOOP_WINDOW`], automatic recovery is disabled and the human
-    /// fallback (`recover.ps1`, per `docs/PROJECT_PLAN.md` §13.1: "Crash
-    /// loops disable shell mode automatically after a threshold") takes
-    /// over. The heartbeat listener keeps running either way.
+    /// fallback (`recover.ps1`) takes over. The heartbeat listener stays active.
     const CRASH_LOOP_THRESHOLD: usize = 3;
     const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(60);
 
@@ -113,7 +111,7 @@ mod imp {
     /// Polls heartbeat age once per second. Logs unhealthy at
     /// [`UNHEALTHY_AFTER`] and runs recovery at [`RECOVER_AFTER`], matching
     /// the "unhealthy after 6s, recover if no response after 2 more seconds"
-    /// protocol from `docs/PROJECT_PLAN.md` §13.2. Does nothing until the
+    /// protocol. Does nothing until the
     /// first heartbeat has ever been observed.
     fn monitor_loop(last_heartbeat: Arc<Mutex<Option<Instant>>>) {
         let mut already_warned_unhealthy = false;

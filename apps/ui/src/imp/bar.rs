@@ -366,7 +366,7 @@ pub(crate) unsafe fn unregister_appbar(bar_hwnd: HWND) {
 /// Paints a bar. Activities + workspace dots now paint on every
 /// monitor's bar, each reading its own monitor's `WorkspaceTracker` via
 /// `st.workspaces.get(monitor)`; the clock and Quick Settings status
-/// pill remain primary-bar-only (per `docs/PROJECT_PLAN.md` §10.1).
+/// pill remain primary-bar-only.
 /// There are no native `BUTTON` controls for any of these — at this bar
 /// height a real push button's chrome leaves no room for legible text,
 /// so this is flat painted text hit-tested in `WM_LBUTTONUP` instead

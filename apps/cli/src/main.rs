@@ -265,7 +265,7 @@ mod imp {
     /// Collects config (+ backup), all rotating log files, and a state dump
     /// into a fresh timestamped folder, then prints its path. Titles in the
     /// state dump follow the privacy setting; the raw log files are copied
-    /// verbatim (they already avoid recording titles, per PROJECT_PLAN §12).
+    /// verbatim. Logs already avoid recording window titles.
     fn diagnostics(out: Option<std::path::PathBuf>) -> Result<()> {
         use std::fs;
 

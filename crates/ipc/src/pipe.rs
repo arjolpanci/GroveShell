@@ -31,9 +31,7 @@ const ERROR_PIPE_CONNECTED: i32 = 535;
 /// session; it is computed here once so `groveshell-host`, `groveshell-watchdog`,
 /// and `groveshell-cli` automatically agree on the scoping without each
 /// needing to duplicate the logic. A full security-descriptor DACL
-/// restricting the pipe to the creating user's SID (per
-/// `docs/PROJECT_PLAN.md` §12, "restrictive pipe security descriptors") is
-/// a more complete fix and is left as a documented follow-up.
+/// restricting the pipe to the creating user's SID would be a more complete fix.
 fn session_scope() -> String {
     std::env::var("USERNAME").unwrap_or_else(|_| "default".to_string())
 }

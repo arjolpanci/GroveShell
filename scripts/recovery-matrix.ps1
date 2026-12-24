@@ -1,5 +1,4 @@
-# GroveShell recovery matrix (PROJECT_PLAN Phase 6 exit criterion:
-# "no known recovery failure in test matrix").
+# Check recovery after each shell process fails.
 #
 # For each shell process, this force-kills it while the stack is running and
 # then asserts the recovery contract still holds: Explorer is alive, the real

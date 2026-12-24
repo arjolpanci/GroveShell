@@ -394,8 +394,7 @@ fn month_name(month: i32) -> &'static str {
 /// backends render from one source.
 ///
 /// Before this, the calendar had two painters that had to be kept
-/// identical by hand — the duplication `Canvas` exists to remove (see
-/// ADR-010). Every measurement is logical and scaled at the point of
+/// identical by hand. Every measurement is logical and scaled at the point of
 /// use; the flyout used to draw at raw constants, which meant half size
 /// on a 200% display.
 fn render_calendar(c: &mut dyn Canvas, dpi: u32) {

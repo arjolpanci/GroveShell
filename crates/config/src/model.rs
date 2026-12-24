@@ -191,7 +191,7 @@ impl Default for DockConfig {
     }
 }
 
-/// Privacy controls (PROJECT_PLAN §12). Everything here defaults to the
+/// Privacy controls. Everything here defaults to the
 /// most private setting so a fresh install never emits data the user
 /// didn't opt into.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,8 +218,7 @@ impl Default for PrivacyConfig {
     }
 }
 
-/// Compatibility policy (PROJECT_PLAN §16 "compatibility rules and ignore
-/// list"). Windows matching any ignore rule are never managed, hidden,
+/// Windows matching any ignore rule are never managed, hidden,
 /// moved, or shown in the overview — the escape hatch for apps that resist
 /// being repositioned or that must stay on every workspace (launchers,
 /// on-screen keyboards, some games' overlays).

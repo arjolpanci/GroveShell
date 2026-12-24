@@ -1,9 +1,5 @@
-//! `groveshell-ui`: first-iteration shell UI. Per `docs/PROJECT_PLAN.md`
-//! §10.1/§10.2, creates **one top bar per monitor** (Phase 4: "Create
-//! per-monitor top bar windows and reserve working area") — only the
-//! primary monitor's bar carries the three interactive regions (Activities,
-//! clock, Quick Settings); other monitors just get an empty reserved strip
-//! for now. Three flyouts:
+//! `groveshell-ui` creates one top bar per monitor. The primary bar hosts
+//! the clock and Quick Settings. The main flyouts are listed below.
 //!
 //! - **Activities overview**: spans the full virtual screen (every
 //!   monitor), so a window on a non-primary monitor is fully inside its
@@ -19,10 +15,7 @@
 //!   process doesn't have. Not faked beyond that empty-state text.
 //! - **Quick Settings**: clicking the right side opens a flyout below it
 //!   with real, working volume control (`IAudioEndpointVolume` — up/down/
-//!   mute) and a read-only battery/AC status line. There's no icon tray:
-//!   hosting other apps' notification-area icons would mean impersonating
-//!   Explorer's own tray window, which is out of scope until Phase 7
-//!   (Explorer replacement) per `docs/PROJECT_PLAN.md` §7 and ADR-002.
+//!   mute) and battery status.
 //!
 //! Only one flyout is ever open at a time; opening any of the three closes
 //! the other two. Each bar reserves its strip of its own monitor's work

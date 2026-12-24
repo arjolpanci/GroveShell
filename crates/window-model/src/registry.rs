@@ -1,5 +1,5 @@
-//! Stable window identity across HWND reuse, per `docs/PROJECT_PLAN.md`
-//! §6: an HWND is just a recycled handle value, so a window that closes
+//! Stable window identity across HWND reuse. Windows recycles handle
+//! values, so a window that closes
 //! can be followed by an unrelated window with the same handle. Keying
 //! long-lived state (workspace assignments, snapshots) on the raw handle
 //! alone would let the newcomer silently inherit the dead window's state.

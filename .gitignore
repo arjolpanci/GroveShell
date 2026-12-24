@@ -9,7 +9,8 @@ CLAUDE.local.md
 AGENTS.md
 .mcp.json
 .superpowers/
-/docs/superpowers/
+# Internal planning, architecture decisions and test records
+/docs/
 
 # Editor / IDE
 .vscode/

@@ -1,5 +1,4 @@
-# GroveShell crash-injection test (PROJECT_PLAN Phase 6: "run ... crash
-# injection ... tests"; §13 reliability: watchdog + crash-loop handling).
+# Exercise the watchdog and crash-loop guard.
 #
 # In a loop, force-kills a randomly chosen shell process, then checks that
 # the desktop is still recoverable. This shakes out crashes at arbitrary

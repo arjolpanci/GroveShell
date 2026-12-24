@@ -1,5 +1,4 @@
-# GroveShell soak test (PROJECT_PLAN Phase 6: "run soak ... tests"; quality
-# targets in §4: idle CPU, working set, no crashes over long runs).
+# Monitor idle CPU and memory use over an extended run.
 #
 # Starts the shell (assumes a build already exists), then for a configured
 # duration repeatedly opens and closes throwaway windows while sampling each
