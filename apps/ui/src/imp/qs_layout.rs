@@ -63,6 +63,10 @@ pub(crate) enum Target {
     WifiRefresh,
     WifiAll,
     WifiSaved,
+    WifiLogin,
+    WifiPassword,
+    WifiJoin,
+    WifiCancel,
 }
 
 /// What the current page has to make room for. Anything absent takes no
@@ -76,6 +80,8 @@ pub(crate) struct Presence {
     pub summary: bool,
     pub link_count: usize,
     pub network_count: usize,
+    pub wifi_password: bool,
+    pub wifi_connected: bool,
 }
 
 pub(crate) struct PanelLayout {
@@ -179,7 +185,18 @@ pub(crate) fn layout(dpi: u32, page: Page, presence: Presence) -> PanelLayout {
         // the `Back` rect, so it needs no rect of its own).
         targets.push((Target::Back, rect(s(4), s(4), s(44), s(40))));
         y = s(44);
-        if page == Page::Wifi {
+        if page == Page::Wifi && presence.wifi_password {
+            out.summary = Some(rect(left, y, right, y + s(32)));
+            y += s(36);
+            targets.push((Target::WifiPassword, rect(left, y, right, y + s(36))));
+            y += s(40);
+            out.message = Some(rect(left, y, right, y + s(28)));
+            y += s(36);
+            let mid = (left + right) / 2;
+            targets.push((Target::WifiCancel, rect(left, y, mid - s(4), y + s(36))));
+            targets.push((Target::WifiJoin, rect(mid + s(4), y, right, y + s(36))));
+            y += s(36);
+        } else if page == Page::Wifi {
             if presence.summary {
                 out.summary = Some(rect(left, y, right, y + s(32)));
                 y += s(32);
@@ -193,6 +210,10 @@ pub(crate) fn layout(dpi: u32, page: Page, presence: Presence) -> PanelLayout {
                 y += (rows - 1) * s(40) + s(36);
             }
             y += s(8);
+            if presence.wifi_connected {
+                targets.push((Target::WifiLogin, rect(left, y, right, y + s(36))));
+                y += s(44);
+            }
             let gap = s(8);
             let w = (right - left - gap * 2) / 3;
             let buttons = [Target::WifiRefresh, Target::WifiAll, Target::WifiSaved];
@@ -270,7 +291,7 @@ mod tests {
     const TOGGLES: [Toggle; 4] = [Toggle::Wifi, Toggle::Bluetooth, Toggle::Theme, Toggle::Airplane];
 
     fn full() -> Presence {
-        Presence { brightness: true, media: true, message: true, summary: true, link_count: 8, network_count: 12 }
+        Presence { brightness: true, media: true, message: true, summary: true, link_count: 8, network_count: 12, wifi_connected: true, wifi_password: false }
     }
 
     fn every_layout() -> Vec<(u32, Page, PanelLayout)> {
@@ -287,6 +308,21 @@ mod tests {
 
     fn disjoint(a: RECT, b: RECT) -> bool {
         a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top
+    }
+
+    #[test]
+    fn wifi_login_and_password_controls_do_not_cover_network_rows() {
+        for dpi in DPIS {
+            let list = layout(dpi, Page::Wifi, full());
+            assert!(rect_of(&list, Target::WifiLogin).is_some());
+            let form = layout(dpi, Page::Wifi, Presence { wifi_password: true, ..Default::default() });
+            assert!(form.height <= scaled(QS_MAX_HEIGHT, dpi));
+            assert!(rect_of(&form, Target::Network(0)).is_none());
+            let field = rect_of(&form, Target::WifiPassword).unwrap();
+            assert!(disjoint(field, form.summary.unwrap()));
+            assert!(disjoint(field, form.message.unwrap()));
+            assert!(disjoint(rect_of(&form, Target::WifiJoin).unwrap(), rect_of(&form, Target::WifiCancel).unwrap()));
+        }
     }
 
     #[test]

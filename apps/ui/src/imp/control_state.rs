@@ -3,7 +3,6 @@ use super::{brightness, radios, theme, wifi};
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-#[derive(Clone)]
 pub(crate) enum Action {
     Refresh,
     Wifi(bool),
@@ -11,7 +10,8 @@ pub(crate) enum Action {
     Theme,
     Airplane(bool),
     Scan,
-    Connect(String),
+    Connect(wifi::NetworkId, String),
+    Join(wifi::NetworkId, wifi::Secret),
     Disconnect,
     Brightness(u8),
 }
@@ -47,19 +47,30 @@ impl Worker {
             // SAFETY: initialize only this new worker thread, and balance
             // successful initialization below on that same thread.
             let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            let mut connecting: Option<(String, std::time::Instant)> = None;
-            while let Ok(action) = requests.recv() {
+            let mut connecting: Option<(wifi::NetworkId, std::time::Instant)> = None;
+            while let Ok(mut action) = requests.recv() {
                 let mut network_result = None;
-                match &action {
+                match &mut action {
                     Action::Refresh => {}
                     Action::Wifi(on) => wifi::set_wifi_radio_on(*on),
                     Action::Bluetooth(on) => radios::set_bluetooth_on(*on),
                     Action::Airplane(on) => radios::set_airplane_mode_on(*on),
                     Action::Theme => theme::toggle_theme(),
                     Action::Scan => wifi::scan(),
-                    Action::Connect(profile) => network_result = Some(wifi::connect_saved(profile)),
+                    Action::Connect(_, profile) => network_result = Some(wifi::connect_saved(profile)),
+                    Action::Join(id, secret) => {
+                        network_result = Some(wifi::join(id, &std::mem::take(secret)));
+                    }
                     Action::Disconnect => network_result = Some(wifi::disconnect()),
                     Action::Brightness(percent) => brightness::set(*percent),
+                }
+                if network_result.is_some() || matches!(action, Action::Wifi(false) | Action::Airplane(true)) {
+                    connecting = None;
+                    if network_result == Some(0) {
+                        if let Action::Join(id, _) | Action::Connect(id, _) = &action {
+                            connecting = Some((id.clone(), std::time::Instant::now()));
+                        }
+                    }
                 }
                 let networks = wifi::available_networks();
                 let mut snapshot = Snapshot {
@@ -84,31 +95,21 @@ impl Worker {
                             .into();
                 }
                 if let Some(code) = network_result {
-                    snapshot.message = if code == 0 {
-                        "Connection request sent. Waiting for Windows…".into()
-                    } else {
-                        format!("Couldn't update the connection (Windows error {code}).")
-                    };
-                    if code == 0 {
-                        if let Action::Connect(profile) = &action {
-                            connecting = Some((profile.clone(), std::time::Instant::now()));
-                        } else {
-                            connecting = None;
-                            snapshot.message.clear();
-                        }
+                    if code != 0 {
+                        snapshot.message = format!("Couldn't connect (Windows error {code}).");
                     }
                 }
-                if let Some((profile, started)) = &connecting {
+                if let Some((id, started)) = &connecting {
                     if snapshot
                         .networks
                         .iter()
-                        .any(|n| n.connected && n.profile == *profile)
+                        .any(|n| n.connected && n.id == *id)
                     {
                         snapshot.message = "Connected".into();
                         connecting = None;
                     } else if started.elapsed().as_secs() >= 20 {
                         snapshot.message =
-                            "Couldn't connect. Open Windows networks to check the connection."
+                            "Couldn't connect. Retry or use All networks."
                                 .into();
                         connecting = None;
                     } else {
@@ -156,6 +157,9 @@ pub(crate) fn request(action: Action) -> bool {
         // flash a message row in and out under the pointer.
         let quiet = refresh || matches!(action, Action::Brightness(_));
         if (refresh && w.pending > 0) || w.pending >= 3 {
+            if matches!(action, Action::Join(..) | Action::Connect(..) | Action::Disconnect) {
+                w.snapshot.message = "Couldn't change Wi-Fi. Try again shortly.".into();
+            }
             return false;
         }
         if w.tx.send(action).is_ok() {

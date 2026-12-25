@@ -36,6 +36,7 @@ use super::canvas::Canvas;
 use groveshell_ui_kit::hover;
 use super::control_state::{self, Action};
 use super::devices;
+use super::wifi::{Network, NetworkId, Secret, Setup};
 use super::icons::{volume_icon, Icon};
 use super::overview::close_overview;
 pub(crate) use super::qs_layout::{QS_MAX_HEIGHT, QS_WIDTH};
@@ -56,7 +57,7 @@ struct Press {
     page: Page,
     target: Target,
     device: Option<devices::Row>,
-    network: Option<(String, String, bool, bool)>,
+    network: Option<(NetworkId, String, bool, bool)>,
 }
 
 fn button_at(dpi: u32, x: i32, y: i32) -> Option<Press> {
@@ -65,7 +66,10 @@ fn button_at(dpi: u32, x: i32, y: i32) -> Option<Press> {
     let network = if let Target::Network(index) = target {
         let networks = visible_networks();
         let n = networks.get(index)?;
-        Some((n.name.clone(), n.profile.clone(), n.connected, n.connectable))
+        Some((n.id.clone(), n.profile.clone(), n.connected, n.connectable))
+    } else if target == Target::WifiLogin {
+        let n = control_state::snapshot().networks.into_iter().find(|n| n.connected)?;
+        Some((n.id, n.profile, true, n.connectable))
     } else {
         None
     };
@@ -97,7 +101,14 @@ struct Interaction {
     /// A Power page action waiting for the second click that confirms it.
     armed: Option<SessionAction>,
 }
+struct PasswordEntry {
+    network: Network,
+    password: Secret,
+    hint: &'static str,
+}
+
 thread_local! {
+    static PASSWORD: RefCell<Option<PasswordEntry>> = const { RefCell::new(None) };
     static INTERACTION: RefCell<Interaction> = RefCell::new(Interaction {
         page: Page::Home, hover: None, focus: None, motion: super::flyout::Flyout::new(), reveal_from: 0, network_offset: 0, tween: None,
         drag: None, press: None, glows: Vec::new(), transition: None, armed: None,
@@ -374,6 +385,8 @@ fn presence(page: Page, s: &control_state::Snapshot) -> Presence {
         summary: page == Page::Wifi && !wifi_summary(s).is_empty(),
         link_count: if page == Page::Power { POWER_ROWS.len() } else { detail_links(page).len() + devices::rows(page).len() },
         network_count: s.networks.len(),
+        wifi_password: page == Page::Wifi && PASSWORD.with(|p| p.borrow().is_some()),
+        wifi_connected: s.networks.iter().any(|n| n.connected),
     }
 }
 
@@ -495,7 +508,7 @@ fn paint_page(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, page: Page, snapsho
     } else {
         paint_details(c, dpi, l, page, snapshot);
     }
-    if let Some(r) = l.message {
+    if let Some(r) = l.message.filter(|_| page != Page::Wifi) {
         c.set_text_color(COLORREF(super::design::color::text_muted()));
         c.text(r, &snapshot.message, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
@@ -1009,7 +1022,7 @@ fn draw_focus(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout) {
 fn open_windows(hwnd: HWND, uri: &str) {
     use windows::core::{w, HSTRING};
     use windows::Win32::UI::Shell::ShellExecuteW;
-    // Windows owns credential entry; GroveShell never reads or stores passwords.
+    // Only fixed settings, app and portal destinations reach the shell.
     hide_quick_settings(false);
     let result = unsafe { ShellExecuteW(hwnd, w!("open"), &HSTRING::from(uri), None, None, SW_SHOW) };
     if result.0 as isize <= 32 {
@@ -1022,8 +1035,80 @@ fn open_windows(hwnd: HWND, uri: &str) {
     }
 }
 
+fn password_page(hwnd: HWND, network: Option<Network>) {
+    let focus = network.as_ref().map(|_| Target::WifiPassword);
+    PASSWORD.with(|p| p.replace(network.map(|network| PasswordEntry {
+        network,
+        password: Secret::default(),
+        hint: "Enter 8–63 characters to connect once.",
+    })));
+    INTERACTION.with(|i| {
+        let mut i = i.borrow_mut();
+        i.focus = focus;
+        i.hover = None;
+        i.press = None;
+        i.network_offset = 0;
+        i.glows.clear();
+    });
+    retarget_height(hwnd);
+    // SAFETY: the panel owns this input event.
+    unsafe { let _ = InvalidateRect(hwnd, None, false); }
+}
+
+pub(crate) fn on_char(hwnd: HWND, unit: u16) {
+    // TranslateMessage also posts a space for keyboard activation of
+    // the network row. Only accept spaces pressed inside the field.
+    if unit > 32 {
+        edit_password(hwnd, unit);
+    }
+}
+
+fn edit_password(hwnd: HWND, unit: u16) {
+    if !INTERACTION.with(|i| i.borrow().focus == Some(Target::WifiPassword)) {
+        return;
+    }
+    PASSWORD.with(|p| {
+        if let Some(entry) = p.borrow_mut().as_mut() {
+            if unit > 126 || (entry.password.len() == 63 && unit != 8) {
+                entry.hint = "Use All networks for this password.";
+                entry.password = Secret::default();
+            } else {
+                entry.password.edit(unit);
+                entry.hint = "Enter 8–63 characters to connect once.";
+            }
+        }
+    });
+    // SAFETY: no editor borrow spans invalidation.
+    unsafe { let _ = InvalidateRect(hwnd, None, false); }
+}
+
+fn submit_password(hwnd: HWND) {
+    let request = PASSWORD.with(|p| {
+        let mut slot = p.borrow_mut();
+        let entry = slot.as_mut()?;
+        if entry.password.len() < 8 {
+            entry.hint = "Password needs at least 8 characters.";
+            return None;
+        }
+        Some(Action::Join(entry.network.id.clone(), std::mem::take(&mut entry.password)))
+    });
+    if let Some(action) = request {
+        if control_state::request(action) {
+            password_page(hwnd, None);
+            return;
+        }
+        PASSWORD.with(|p| {
+            if let Some(entry) = p.borrow_mut().as_mut() {
+                entry.hint = "Wi-Fi is busy. Enter your password again.";
+            }
+        });
+    }
+    INTERACTION.with(|i| i.borrow_mut().focus = Some(Target::WifiPassword));
+}
+
 fn activate(hwnd: HWND, page: Page, target: Target) {
     match target {
+        Target::Back if PASSWORD.with(|p| p.borrow().is_some()) => password_page(hwnd, None),
         Target::Back => change_page(hwnd, Page::Home),
         Target::Toggle(toggle) => {
             let s = control_state::snapshot();
@@ -1076,10 +1161,24 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
                 if network.connected {
                     control_state::request(Action::Disconnect);
                 } else if !network.profile.is_empty() && network.connectable {
-                    control_state::request(Action::Connect(network.profile.clone()));
+                    control_state::request(Action::Connect(network.id.clone(), network.profile.clone()));
                 } else {
-                    open_windows(hwnd, "ms-availablenetworks:");
+                    match network.setup() {
+                        Setup::Personal => password_page(hwnd, Some(network.clone())),
+                        Setup::Open => {
+                            control_state::request(Action::Join(network.id.clone(), Secret::default()));
+                        }
+                        Setup::Windows => open_windows(hwnd, "ms-availablenetworks:"),
+                    }
                 }
+            }
+        }
+        Target::WifiPassword => {}
+        Target::WifiCancel => password_page(hwnd, None),
+        Target::WifiJoin => submit_password(hwnd),
+        Target::WifiLogin => {
+            if control_state::snapshot().networks.iter().any(|n| n.connected) {
+                open_windows(hwnd, "http://www.msftconnecttest.com/redirect");
             }
         }
         Target::WifiRefresh => {
@@ -1108,6 +1207,7 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
 }
 
 fn change_page(hwnd: HWND, page: Page) {
+    PASSWORD.with(|p| p.replace(None));
     devices::enter(page);
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
@@ -1151,6 +1251,10 @@ pub(crate) fn on_key(hwnd: HWND, key: u32, flags: isize) -> bool {
     });
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     match key {
+        27 if PASSWORD.with(|p| p.borrow().is_some()) => password_page(hwnd, None),
+        13 if focus == Some(Target::WifiPassword) => submit_password(hwnd),
+        8 | 32 if focus == Some(Target::WifiPassword) => edit_password(hwnd, key as u16),
+        8 if PASSWORD.with(|p| p.borrow().is_some()) => password_page(hwnd, None),
         33 | 34 if page == Page::Wifi => scroll_networks(hwnd, if key == 33 { -5 } else { 5 }),
         9 => {
             let order: Vec<Target> = current_layout(dpi).targets.into_iter().map(|(t, _)| t).collect();
@@ -1260,6 +1364,36 @@ fn row_background(c: &mut dyn Canvas, dpi: u32, target: Target, rect: RECT) {
 
 fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
     let s = |v: i32| scaled(v, dpi);
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+    let button = |c: &mut dyn Canvas, target, label: &str| {
+        if let Some(r) = rect_of(l, target) {
+            row_background(c, dpi, target, r);
+            c.set_text_color(COLORREF(super::design::color::action_text()));
+            c.text(r, label, flags | windows::Win32::Graphics::Gdi::DT_CENTER);
+        }
+    };
+    if let Some(field) = rect_of(l, Target::WifiPassword) {
+        let view = PASSWORD.with(|p| p.borrow().as_ref().map(|entry| {
+            (entry.network.name.clone(), entry.password.len(), entry.hint)
+        }));
+        if let Some((name, len, hint)) = view {
+            c.set_text_color(COLORREF(super::design::color::text()));
+            if let Some(r) = l.summary {
+                c.text(r, &format!("Join {name}"), flags);
+            }
+            row_background(c, dpi, Target::WifiPassword, field);
+            let masked = if len == 0 { "Wi-Fi password".into() } else { "•".repeat(len) };
+            c.text(RECT { left: field.left + s(10), right: field.right - s(10), ..field }, &masked, flags);
+            c.set_text_color(COLORREF(super::design::color::text_muted()));
+            if let Some(r) = l.message {
+                c.text(r, hint, flags);
+            }
+            button(c, Target::WifiCancel, "Cancel");
+            button(c, Target::WifiJoin, "Connect");
+        }
+        return;
+    }
+    button(c, Target::WifiLogin, "Open login in browser");
     let networks = visible_networks();
     if let Some(r) = l.summary {
         c.set_text_color(COLORREF(super::design::color::text_muted()));
@@ -1293,10 +1427,10 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
         );
         let detail = if network.connected {
             "Disconnect"
-        } else if !network.profile.is_empty() && network.connectable {
+        } else if (!network.profile.is_empty() && network.connectable) || network.setup() != Setup::Windows {
             "Connect"
         } else {
-            "Set up"
+            "Windows"
         };
         c.set_text_color(COLORREF(super::design::color::action_text()));
         c.text(
@@ -1306,11 +1440,7 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
         );
     }
     for (target, label) in [(Target::WifiRefresh, "Refresh"), (Target::WifiAll, "All networks"), (Target::WifiSaved, "Saved networks")] {
-        if let Some(r) = rect_of(l, target) {
-            row_background(c, dpi, target, r);
-            c.set_text_color(COLORREF(super::design::color::action_text()));
-            c.text(r, label, DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
-        }
+        button(c, target, label);
     }
 }
 
@@ -1618,6 +1748,7 @@ pub(crate) fn wants_hand(hwnd: HWND) -> bool {
 
 /// Mirrors [`hide_calendar`] for the Quick Settings flyout.
 pub(crate) fn hide_quick_settings(restore_focus: bool) {
+    PASSWORD.with(|p| p.replace(None));
     devices::enter(Page::Home);
     let result = STATE.with(|s| {
         let mut state_ref = s.borrow_mut();
@@ -1744,6 +1875,7 @@ mod tests {
             brightness: Some(80),
             networks: (0..7)
                 .map(|index| super::super::wifi::Network {
+                    id: NetworkId::example(index as u8, index != 2),
                     name: ["Home network", "Cafe & bakery", "Guest Wi-Fi", "Office", "Studio", "Workshop", "Other network"][index]
                         .into(),
                     profile: if index == 0 { "Home network".into() } else { String::new() },
@@ -1979,6 +2111,21 @@ mod tests {
     }
 
     #[test]
+    fn wifi_login_release_requires_the_same_connected_network() {
+        let mut snap = example_snapshot();
+        control_state::set_test_snapshot(snap.clone());
+        INTERACTION.with(|i| i.borrow_mut().page = Page::Wifi);
+        let r = rect_of(&current_layout(96), Target::WifiLogin).unwrap();
+        let at = || button_at(96, r.left + 5, r.top + 5);
+        let original = at().unwrap();
+        INTERACTION.with(|i| i.borrow_mut().press = Some(original));
+        snap.networks[0].connected = false;
+        snap.networks[1].connected = true;
+        control_state::set_test_snapshot(snap);
+        assert!(finish_press(at()).is_none());
+    }
+
+    #[test]
     fn wifi_scan_cannot_switch_the_network_under_a_press() {
         let mut snap = example_snapshot();
         control_state::set_test_snapshot(snap.clone());
@@ -2063,6 +2210,7 @@ mod tests {
             for (name, page) in [
                 ("home", Page::Home),
                 ("wifi", Page::Wifi),
+                ("wifi-password", Page::Wifi),
                 ("bluetooth", Page::Bluetooth),
                 ("appearance", Page::Theme),
                 ("radios", Page::Airplane),
@@ -2078,7 +2226,16 @@ mod tests {
                     };
                     devices::set_test_devices(page, &names);
                 }
-                INTERACTION.with(|i| i.borrow_mut().page = page);
+                PASSWORD.with(|p| p.replace((name == "wifi-password").then(|| PasswordEntry {
+                    network: example_snapshot().networks.remove(1),
+                    password: Secret::default(),
+                    hint: "Enter 8–63 characters to connect once.",
+                })));
+                INTERACTION.with(|i| {
+                    let mut i = i.borrow_mut();
+                    i.page = page;
+                    i.focus = (name == "wifi-password").then_some(Target::WifiPassword);
+                });
                 for dpi in [96, 144, 192] {
                     let width = scaled(QS_WIDTH, dpi);
                     let height = current_layout(dpi).height;

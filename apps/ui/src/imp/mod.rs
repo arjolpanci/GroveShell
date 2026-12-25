@@ -1447,6 +1447,10 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_CHAR if role == Role::QuickSettings => {
+            quick_settings::on_char(hwnd, wparam.0 as u16);
+            LRESULT(0)
+        }
         WM_CHAR if matches!(role, Role::Overview { .. }) => {
             if let Role::Overview { monitor } = role {
                 on_overview_char(&monitor, wparam.0 as u32);

@@ -16,12 +16,59 @@ const DOT11_RADIO_STATE_OFF: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Network {
+    pub id: NetworkId,
     pub name: String,
     pub profile: String,
     pub signal: u32,
     pub secured: bool,
     pub connected: bool,
     pub connectable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct NetworkId {
+    adapter: GUID,
+    ssid: Vec<u8>,
+    auth: i32,
+    cipher: i32,
+    infrastructure: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Setup {
+    Open,
+    Personal,
+    Windows,
+}
+
+impl Network {
+    pub fn setup(&self) -> Setup {
+        use windows::Win32::NetworkManagement::WiFi::*;
+        if !self.connectable || !self.id.infrastructure || self.id.ssid.is_empty()
+            || !self.profile.is_empty() || self.connected
+        {
+            return Setup::Windows;
+        }
+        match (DOT11_AUTH_ALGORITHM(self.id.auth), DOT11_CIPHER_ALGORITHM(self.id.cipher), self.secured) {
+            (DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE, false) => Setup::Open,
+            (DOT11_AUTH_ALGO_RSNA_PSK | DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_CCMP, true) => Setup::Personal,
+            _ => Setup::Windows,
+        }
+    }
+}
+
+#[cfg(test)]
+impl NetworkId {
+    pub fn example(index: u8, secured: bool) -> Self {
+        use windows::Win32::NetworkManagement::WiFi::*;
+        Self {
+            ssid: vec![index],
+            auth: if secured { DOT11_AUTH_ALGO_RSNA_PSK } else { DOT11_AUTH_ALGO_80211_OPEN }.0,
+            cipher: if secured { DOT11_CIPHER_ALGO_CCMP } else { DOT11_CIPHER_ALGO_NONE }.0,
+            infrastructure: true,
+            ..Default::default()
+        }
+    }
 }
 
 /// Copy the variable-length WLAN allocation while its handle is live.
@@ -40,6 +87,13 @@ pub(crate) fn available_networks() -> Result<Vec<Network>, u32> {
         let mut networks: Vec<Network> = entries
             .iter()
             .map(|n| Network {
+                id: NetworkId {
+                    adapter: *guid,
+                    ssid: n.dot11Ssid.ucSSID[..(n.dot11Ssid.uSSIDLength as usize).min(32)].to_vec(),
+                    auth: n.dot11DefaultAuthAlgorithm.0,
+                    cipher: n.dot11DefaultCipherAlgorithm.0,
+                    infrastructure: n.dot11BssType == dot11_BSS_type_infrastructure,
+                },
                 name: String::from_utf8_lossy(
                     &n.dot11Ssid.ucSSID[..(n.dot11Ssid.uSSIDLength as usize).min(32)],
                 )
@@ -61,7 +115,7 @@ pub(crate) fn available_networks() -> Result<Vec<Network>, u32> {
                 .then(a.name.cmp(&b.name))
                 .then(b.profile.cmp(&a.profile))
         });
-        networks.dedup_by(|a, b| a.name == b.name && a.secured == b.secured);
+        networks.dedup_by(|a, b| a.id == b.id);
         Some(Ok(networks))
     })
     .unwrap_or(Err(1062))
@@ -93,12 +147,156 @@ pub(crate) fn connect_saved(profile: &str) -> u32 {
     .unwrap_or(1062)
 }
 
+// Never clone, format or persist either the passphrase or profile buffer.
+#[derive(Default)]
+pub(crate) struct Secret(Vec<u16>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for unit in &mut self.0 {
+            // SAFETY: unique access to a live element, including on cancellation.
+            unsafe { std::ptr::write_volatile(unit, 0) };
+        }
+    }
+}
+
+impl Secret {
+    pub fn edit(&mut self, unit: u16) {
+        if unit == 8 {
+            if let Some(last) = self.0.last_mut() {
+                // SAFETY: erase the character before shortening the buffer.
+                unsafe { std::ptr::write_volatile(last, 0) };
+                self.0.pop();
+            }
+        } else if (32..=126).contains(&unit) && self.0.len() < 63 {
+            if self.0.is_empty() {
+                self.0.reserve(63);
+            }
+            self.0.push(unit);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+fn temporary_profile(network: &Network, password: &Secret) -> Option<Secret> {
+    use windows::Win32::NetworkManagement::WiFi::DOT11_AUTH_ALGO_WPA3_SAE;
+    let (auth, cipher) = match network.setup() {
+        Setup::Open if password.len() == 0 => ("open", "none"),
+        Setup::Personal if (8..=63).contains(&password.len()) => {
+            let sae = network.id.auth == DOT11_AUTH_ALGO_WPA3_SAE.0;
+            (if sae { "WPA3SAE" } else { "WPA2PSK" }, "AES")
+        }
+        _ => return None,
+    };
+    // SSIDs are bytes. Hex preserves their identity without accepting XML.
+    let hex: String = network.id.ssid.iter().map(|b| format!("{b:02X}")).collect();
+    let head = format!(r#"<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>GroveShell-{hex}</name><SSIDConfig><SSID><hex>{hex}</hex></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode><MSM><security><authEncryption><authentication>{auth}</authentication><encryption>{cipher}</encryption><useOneX>false</useOneX></authEncryption>"#);
+    // Reserve before adding secrets, including worst-case XML expansion.
+    let mut xml = Secret(Vec::with_capacity(head.len() + 1024));
+    xml.0.extend(head.encode_utf16());
+    if password.len() > 0 {
+        xml.0.extend("<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>".encode_utf16());
+        for &unit in &password.0 {
+            match unit as u8 {
+                b'&' => xml.0.extend("&amp;".encode_utf16()),
+                b'<' => xml.0.extend("&lt;".encode_utf16()),
+                b'>' => xml.0.extend("&gt;".encode_utf16()),
+                _ => xml.0.push(unit),
+            }
+        }
+        xml.0.extend("</keyMaterial></sharedKey>".encode_utf16());
+    }
+    xml.0.extend("</security></MSM></WLANProfile>".encode_utf16());
+    xml.0.push(0);
+    Some(xml)
+}
+
+pub(crate) fn join(id: &NetworkId, password: &Secret) -> u32 {
+    use windows::Win32::NetworkManagement::WiFi::*;
+    let networks = match available_networks() {
+        Ok(list) => list,
+        Err(code) => return code,
+    };
+    let Some(network) = networks.iter().find(|n| n.id == *id) else { return 1168 };
+    let Some(xml) = temporary_profile(network, password) else { return 87 };
+    with_first_interface(|handle, guid| {
+        if *guid != id.adapter {
+            return Some(1168);
+        }
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_temporary_profile,
+            strProfile: windows::core::PCWSTR(xml.0.as_ptr()),
+            dot11BssType: dot11_BSS_type_infrastructure,
+            ..Default::default()
+        };
+        // SAFETY: the terminated XML and adapter are live until WlanConnect returns.
+        Some(unsafe { WlanConnect(handle, guid, &params, None) })
+    }).unwrap_or(1062)
+}
+
 pub(crate) fn disconnect() -> u32 {
     with_first_interface(|handle, guid| {
         // SAFETY: the helper owns the live WLAN handle and interface GUID.
         Some(unsafe { windows::Win32::NetworkManagement::WiFi::WlanDisconnect(handle, guid, None) })
     })
     .unwrap_or(1062)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::NetworkManagement::WiFi::*;
+
+    fn airport(secured: bool) -> Network {
+        Network {
+            id: NetworkId { ssid: b"A&B".to_vec(), ..NetworkId::example(0, secured) },
+            name: "A&B".into(),
+            profile: String::new(),
+            signal: 50,
+            secured,
+            connected: false,
+            connectable: true,
+        }
+    }
+
+    #[test]
+    fn open_network_uses_exact_ssid_without_a_shared_key() {
+        let mut secret = Secret::default();
+        let open = airport(false);
+        let xml = temporary_profile(&open, &secret).unwrap();
+        let text = String::from_utf16(&xml.0).unwrap();
+        assert!(text.contains("<hex>412642</hex>"));
+        assert!(text.contains("<authentication>open</authentication>"));
+        assert!(!text.contains("sharedKey"));
+        secret.edit(65);
+        assert!(temporary_profile(&open, &secret).is_none());
+    }
+
+    #[test]
+    fn personal_profiles_escape_input_and_never_downgrade_security() {
+        let mut secret = Secret::default();
+        for unit in "a<&>1234".encode_utf16() {
+            secret.edit(unit);
+        }
+        let mut n = airport(true);
+        for (auth, label) in [(DOT11_AUTH_ALGO_RSNA_PSK, "WPA2PSK"), (DOT11_AUTH_ALGO_WPA3_SAE, "WPA3SAE")] {
+            n.id.auth = auth.0;
+            let xml = temporary_profile(&n, &secret).unwrap();
+            let text = String::from_utf16(&xml.0).unwrap();
+            assert!(text.contains(label));
+            assert!(text.contains("<keyMaterial>a&lt;&amp;&gt;1234</keyMaterial>"));
+            assert!(text.ends_with('\0'));
+        }
+        n.id.auth = DOT11_AUTH_ALGO_RSNA.0;
+        assert_eq!(n.setup(), Setup::Windows);
+        assert!(temporary_profile(&n, &secret).is_none());
+        assert_ne!(airport(true).id, airport(false).id);
+        secret.edit(8);
+        assert!(temporary_profile(&airport(true), &secret).is_none());
+    }
 }
 
 /// Opens a fresh WLAN handle and hands the first available interface's

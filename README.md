@@ -76,6 +76,14 @@ the status icons to choose a layout for the focused app.
 Click the status icons to open Control Center for Wi-Fi, Bluetooth,
 brightness and volume. The chevron opens the rest of the system tray.
 
+Select a network under **Wi-Fi** to connect. New open networks and
+WPA2/WPA3 Personal networks with AES use a temporary connection.
+Enter the Wi-Fi password in Control Center when prompted. Use **All
+networks** for Windows setup, including enterprise sign-in or saving a
+new network. Once connected, choose **Open login in browser** if the
+venue requires a second sign-in. The button is available on every
+connected Wi-Fi network.
+
 <p align="center">
   <img src="media/calendar.png" width="42%" alt="Calendar with recent Windows notifications">
   <img src="media/control-center.png" width="48%" alt="Control Center with network toggles, brightness, volume and battery status">
