@@ -317,6 +317,7 @@ impl OverviewInstance {
     /// for windows DWM cannot preview.
     pub(crate) fn ghost(&self) -> Option<(isize, groveshell_motion::RectF)> {
         let (cx, cy, base_w, base_h, hwnd, pop) = match self.window_drag.as_ref() {
+            Some(drag) if !drag.picked_up() => return None,
             Some(drag) => {
                 let pop = match &self.window_pop_anim {
                     Some(p) if p.growing && p.hwnd == drag.hwnd => {
@@ -403,6 +404,36 @@ pub(crate) struct WindowDrag {
     /// changes.
     pub(crate) hover_page: Option<usize>,
     pub(crate) hover_started: Instant,
+}
+
+impl WindowDrag {
+    fn pressed(hwnd: isize, from_page: usize, x: i32, y: i32, base_w: i32, base_h: i32) -> Self {
+        Self {
+            hwnd, from_page, start_x: x, start_y: y, cur_x: x, cur_y: y,
+            max_delta: 0, base_w, base_h, hover_page: None, hover_started: Instant::now(),
+        }
+    }
+
+    fn picked_up(&self) -> bool {
+        self.max_delta > CAROUSEL_DRAG_CLICK_THRESHOLD_PX
+    }
+
+    // Peak travel keeps a drag active even if the pointer doubles back.
+    fn move_to(&mut self, x: i32, y: i32) -> Option<WindowPopAnim> {
+        let was_dragging = self.picked_up();
+        self.cur_x = x;
+        self.cur_y = y;
+        let travel = (x - self.start_x).abs().max((y - self.start_y).abs());
+        self.max_delta = self.max_delta.max(travel);
+        (!was_dragging && self.picked_up()).then(|| WindowPopAnim {
+            started: Instant::now(),
+            hwnd: self.hwnd,
+            base_w: self.base_w,
+            base_h: self.base_h,
+            at: None,
+            growing: true,
+        })
+    }
 }
 
 /// A short pop in/out of the drag ghost: grows from nothing when a
@@ -1820,8 +1851,8 @@ pub(crate) fn on_overview_click(monitor: &str, x: i32, y: i32) {
 
 /// Starts tracking a drag; only takes effect while the overview is
 /// idle-`Open` (matching the existing hit-testing gate — no dragging
-/// mid zoom-animation). A press that lands on a window preview begins
-/// a *window* drag (move it to another workspace card); anywhere else
+/// mid zoom-animation). A press on a preview arms a window drag.
+/// Movement beyond click tolerance picks it up. Empty space
 /// begins a carousel drag.
 pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
     // The click that starts this drag just re-activated (and re-raised)
@@ -1865,7 +1896,7 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
                     from_index: index,
                     icon: ov.dock_apps.get(index).and_then(|a| a.icon.clone()),
                 });
-                return Some((ov.hwnd, false));
+                return Some(ov.hwnd);
             }
             return None;
         }
@@ -1891,31 +1922,9 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
         ov.clear_thumb_hover();
         match thumb {
             Some((hwnd, from_page, base_w, base_h)) => {
-                ov.window_drag = Some(WindowDrag {
-                    hwnd,
-                    from_page,
-                    start_x: x,
-                    start_y: y,
-                    cur_x: x,
-                    cur_y: y,
-                    max_delta: 0,
-                    base_w,
-                    base_h,
-                    hover_page: Some(from_page),
-                    hover_started: Instant::now(),
-                });
-                // Pop the ghost into being rather than having it appear
-                // at full size instantly — the "snaps out of the
-                // workspace" feel the drag was missing.
-                ov.window_pop_anim = Some(WindowPopAnim {
-                    started: Instant::now(),
-                    hwnd,
-                    base_w,
-                    base_h,
-                    at: None,
-                    growing: true,
-                });
-                Some((ov.hwnd, true))
+                ov.window_drag = Some(WindowDrag::pressed(hwnd, from_page, x, y, base_w, base_h));
+                ov.window_pop_anim = None;
+                Some(ov.hwnd)
             }
             None => {
                 ov.carousel_drag = Some(CarouselDrag {
@@ -1940,12 +1949,12 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
                     },
                     max_delta: 0,
                 });
-                Some((ov.hwnd, false))
+                Some(ov.hwnd)
             }
         }
     });
 
-    if let Some((overview_hwnd, needs_timer)) = overview_hwnd {
+    if let Some(overview_hwnd) = overview_hwnd {
         // SAFETY: `overview_hwnd` is a valid, process-lifetime window.
         // Capturing the mouse here means the drag keeps receiving
         // `WM_MOUSEMOVE`/`WM_LBUTTONUP` even if the pointer strays
@@ -1959,13 +1968,6 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
         // something else (closing/reopening the overview) resets it.
         unsafe {
             SetCapture(overview_hwnd);
-        }
-        if needs_timer {
-            // Keeps the pickup pop animating even if the pointer doesn't
-            // move again immediately.
-            unsafe {
-                SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None);
-            }
         }
     }
 }
@@ -1994,7 +1996,7 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
         drop_destination(monitor, x, y)
     });
     enum MoveKind {
-        Window { old_page: Option<usize> },
+        Window { pickup: bool },
         Dock,
         Carousel,
     }
@@ -2016,21 +2018,20 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
             return Some((ov.hwnd, MoveKind::Dock));
         }
 
-        if ov.window_drag.is_some() {
-            let hovered = destination;
-            let Some(drag) = ov.window_drag.as_mut() else {
-                unreachable!("just checked window_drag.is_some() above");
-            };
-            let old_page = drag.hover_page;
-            drag.cur_x = x;
-            drag.cur_y = y;
-            let travel = (x - drag.start_x).abs().max((y - drag.start_y).abs());
-            drag.max_delta = drag.max_delta.max(travel);
-            if drag.hover_page != hovered {
-                drag.hover_page = hovered;
+        if let Some(drag) = ov.window_drag.as_mut() {
+            let pop = drag.move_to(x, y);
+            if !drag.picked_up() {
+                return None;
+            }
+            let pickup = pop.is_some();
+            if pickup {
+                ov.window_pop_anim = pop;
+            }
+            if drag.hover_page != destination {
+                drag.hover_page = destination;
                 drag.hover_started = Instant::now();
             }
-            return Some((ov.hwnd, MoveKind::Window { old_page }));
+            return Some((ov.hwnd, MoveKind::Window { pickup }));
         }
 
         let drag = ov.carousel_drag.as_mut()?;
@@ -2050,6 +2051,13 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
     let Some((overview_hwnd, kind)) = result else {
         return;
     };
+    if matches!(kind, MoveKind::Window { pickup: true }) {
+        // SAFETY: the live overview owns this timer. State is released
+        // before starting it on the first move past click tolerance.
+        unsafe {
+            SetTimer(overview_hwnd, ANIM_TIMER_ID, ANIM_TIMER_INTERVAL_MS, None);
+        }
+    }
     let gpu_updated = STATE.with(|s| {
         let state = s.borrow();
         let ov = state.as_ref()?.overviews.get(monitor)?;
@@ -2068,7 +2076,7 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
             ov.ghost(),
         );
         match kind {
-            MoveKind::Window { old_page } => {
+            MoveKind::Window { .. } => {
                 // A real window drag: the ghost follows the cursor (root
                 // content) and the card currently under it gets the
                 // whole-card hover glow (card content — see
@@ -2082,13 +2090,8 @@ pub(crate) fn on_overview_drag_move(monitor: &str, x: i32, y: i32) {
                     super::overview_gpu::paint_strip_if_changed(gpu, monitor, pages, current);
                 }
                 if let Some(drag) = ov.window_drag.as_ref() {
-                    if drag.max_delta > CAROUSEL_DRAG_CLICK_THRESHOLD_PX {
-                        if let OverviewMode::Live { .. } = &ov.mode {
-                            let _ = old_page;
-                            let intensity = ease_out(progress_dur(drag.hover_started, WINDOW_HOVER_GLOW_DURATION));
-                            repaint_card_hover_diff(gpu, monitor, drag.hover_page, intensity);
-                        }
-                    }
+                    let intensity = ease_out(progress_dur(drag.hover_started, WINDOW_HOVER_GLOW_DURATION));
+                    repaint_card_hover_diff(gpu, monitor, drag.hover_page, intensity);
                 }
             }
             MoveKind::Dock => {
@@ -2316,16 +2319,7 @@ pub(crate) fn on_overview_drag_end(monitor: &str, x: i32, y: i32) {
     }
 
     if let Some(drag) = window_drag {
-        if drag.max_delta <= CAROUSEL_DRAG_CLICK_THRESHOLD_PX {
-            // Never actually became a visible drag — clear the pickup
-            // pop before it has a chance to flash on screen.
-            STATE.with(|s| {
-                if let Some(state) = s.borrow_mut().as_mut() {
-                    if let Some(ov) = state.overviews.get_mut(monitor) {
-                        ov.window_pop_anim = None;
-                    }
-                }
-            });
+        if !drag.picked_up() {
             on_overview_click(monitor, x, y);
         } else {
             on_window_drop(monitor, drag, x, y);
@@ -2786,7 +2780,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         // computed before `cards` below is shadowed by its transformed
         // (page-less) form.
         let hover_glow = ov.window_drag.as_ref().and_then(|d| {
-            if d.max_delta <= CAROUSEL_DRAG_CLICK_THRESHOLD_PX {
+            if !d.picked_up() {
                 return None;
             }
             let page = d.hover_page?;
@@ -2808,7 +2802,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
             .or_else(|| {
                 ov.window_drag
                     .as_ref()
-                    .filter(|d| d.max_delta > CAROUSEL_DRAG_CLICK_THRESHOLD_PX)
+                    .filter(|d| d.picked_up())
                     .map(|d| d.hwnd)
             });
 
@@ -2865,7 +2859,7 @@ pub(crate) fn paint_overview(hwnd: HWND, monitor: &str) {
         let ghost = if let Some(drag) = ov
             .window_drag
             .as_ref()
-            .filter(|d| d.max_delta > CAROUSEL_DRAG_CLICK_THRESHOLD_PX)
+            .filter(|d| d.picked_up())
         {
             let scale = match &ov.window_pop_anim {
                 Some(p) if p.growing && p.hwnd == drag.hwnd => {
@@ -4244,6 +4238,30 @@ mod tests {
         super::retarget_search(&mut dim, true, 0, mid);
         assert_eq!(dim.value(), 1.);
         assert!(!dim.is_transitioning());
+    }
+
+    #[test]
+    fn preview_click_and_pointer_jitter_leave_the_window_in_its_slot() {
+        let mut drag = WindowDrag::pressed(123, 0, 100, 100, 320, 180);
+        assert!(!drag.picked_up());
+        let limit = CAROUSEL_DRAG_CLICK_THRESHOLD_PX;
+        for (x, y) in [(100, 100), (101, 99), (100 - limit, 100 + limit), (100, 100)] {
+            assert!(drag.move_to(x, y).is_none());
+            assert!(!drag.picked_up());
+        }
+    }
+
+    #[test]
+    fn preview_drag_picks_up_once_even_when_the_pointer_doubles_back() {
+        let past = CAROUSEL_DRAG_CLICK_THRESHOLD_PX + 1;
+        for (x, y) in [(past, 0), (0, -past)] {
+            let mut drag = WindowDrag::pressed(123, 0, 0, 0, 320, 180);
+            let pop = drag.move_to(x, y).unwrap();
+            assert!(pop.growing && pop.hwnd == 123);
+            assert!(drag.move_to(0, 0).is_none());
+            assert!(drag.picked_up());
+            assert!(drag.move_to(x, y).is_none());
+        }
     }
 
     #[test]
