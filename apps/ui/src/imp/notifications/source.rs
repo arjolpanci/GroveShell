@@ -46,9 +46,7 @@ pub(super) fn start(hwnd: HWND, tx: SyncSender<Update>) -> Option<Worker> {
         .name("clock-banners".into())
         .spawn(move || {
             // Repair a previous hard exit even when access has since been denied.
-            if !groveshell_common::notification_banners::restore() {
-                return;
-            }
+            groveshell_common::notification_banners::restore();
             // SAFETY: this new thread owns the apartment. All WinRT values
             // and borrowed settings drop before the matching uninitialize.
             if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok() {
@@ -122,12 +120,41 @@ struct History {
     seen: HashSet<u32>,
     // A sender is eligible only for events created AFTER confirmed takeover.
     since: HashMap<String, i64>,
-    tried: HashSet<String>,
+    // Only IDs of senders with readable history, never message contents.
+    // None means the next successful snapshot may try immediately.
+    senders: HashMap<String, Option<Instant>>,
     // IDs and sender names suffice for pruning visible and queued banners.
     displayed: HashMap<u32, String>,
 }
 
 impl History {
+    fn release(&mut self) {
+        self.since.clear();
+        self.displayed.clear();
+        self.seen.clear();
+        for retry in self.senders.values_mut() {
+            *retry = None;
+        }
+    }
+
+    fn claim_senders(&mut self, items: &[Item], now: Instant, mut claim: impl FnMut(&str) -> bool) {
+        for row in items {
+            self.senders.entry(row.app_id.clone()).or_default();
+        }
+        for (id, retry) in &mut self.senders {
+            // Never override a later Windows Settings change during a lease.
+            if self.since.contains_key(id) || retry.is_some_and(|at| at > now) {
+                continue;
+            }
+            if claim(id) {
+                self.since.insert(id.clone(), windows_time());
+            } else {
+                // Windows can publish a toast before creating its sender key.
+                *retry = Some(now + Duration::from_secs(5));
+            }
+        }
+    }
+
     fn collect(&mut self, items: Vec<Item>, allowed: bool, owns: impl Fn(&str) -> bool) -> Update {
         let mut update = Update::default();
         let mut verified = HashMap::new();
@@ -159,7 +186,6 @@ fn run(hwnd: HWND, tx: SyncSender<Update>, rx: Receiver<()>) {
     let mut history = History::default();
     let mut live = HashSet::new();
     while !FAILED.load(Ordering::Acquire) {
-        let mut wait = Duration::from_secs(1);
         let mode = ToastNotificationManager::GetDefault()
             .and_then(|m| m.NotificationMode())
             .ok();
@@ -174,25 +200,26 @@ fn run(hwnd: HWND, tx: SyncSender<Update>, rx: Receiver<()>) {
             if FAILED.load(Ordering::Acquire) || stopped(&rx, Duration::ZERO) {
                 break;
             }
+            history.seen.retain(|id| present.contains(id));
             history.displayed.retain(|id, _| present.contains(id));
             if session.is_none() {
                 session = Session::begin();
             }
-            let Some(lease) = session.as_mut() else { break };
+            let Some(lease) = session.as_mut() else {
+                if stopped(&rx, Duration::from_secs(4)) {
+                    break;
+                }
+                continue;
+            };
             // Only take over senders with a readable entry. This batch
             // was already delivered by Windows, including any new sender.
-            for row in &items {
-                if history.tried.insert(row.app_id.clone()) && lease.claim(&row.app_id) {
-                    history.since.insert(row.app_id.clone(), windows_time());
-                }
-            }
+            history.claim_senders(&items, Instant::now(), |id| lease.claim(id));
             history.collect(items, available, |id| lease.owns(id))
         } else {
             // Access revoked, listener failed or Windows mode unavailable.
             // Dropping the lease restores banners before another attempt.
             session = None;
-            history = History::default();
-            wait = Duration::from_secs(4);
+            history.release();
             Update::default()
         };
         if !update.fresh.is_empty() || update.live != live {
@@ -206,7 +233,7 @@ fn run(hwnd: HWND, tx: SyncSender<Update>, rx: Receiver<()>) {
                 break;
             }
         }
-        if stopped(&rx, wait) {
+        if stopped(&rx, Duration::from_secs(1)) {
             break;
         }
     }
@@ -238,6 +265,31 @@ mod tests {
         let available = unsafe { SHQueryUserNotificationState() };
         unsafe { CoUninitialize() };
         eprintln!("access={access:?}, mode={mode:?}, state={available:?}");
+    }
+
+    #[test]
+    fn delayed_sender_registration_retries_without_needing_another_notification() {
+        let mut h = History::default();
+        let now = Instant::now();
+        h.claim_senders(&[row(1, 1)], now, |_| false);
+        h.claim_senders(&[], now, |_| panic!("retry too early"));
+        h.claim_senders(&[], now + Duration::from_secs(5), |_| true);
+        let since = h.since["sender"];
+        assert_eq!(h.collect(vec![row(2, since + 1)], true, |_| true).fresh.len(), 1);
+        h.claim_senders(&[], now + Duration::from_secs(20), |_| panic!("already claimed"));
+    }
+
+    #[test]
+    fn resume_reclaims_a_sender_even_if_the_app_cleared_its_history() {
+        let mut h = History::default();
+        h.claim_senders(&[row(1, 1)], Instant::now(), |_| true);
+        h.release();
+        assert!(h.since.is_empty());
+        h.claim_senders(&[], Instant::now(), |_| true);
+        let since = h.since["sender"];
+        let update = h.collect(vec![row(1, since), row(2, since + 1)], true, |_| true);
+        assert_eq!(update.fresh.len(), 1);
+        assert_eq!(update.fresh[0].id, 2);
     }
 
     #[test]
