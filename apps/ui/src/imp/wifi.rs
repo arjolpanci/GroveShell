@@ -237,6 +237,61 @@ pub(crate) fn join(id: &NetworkId, password: &Secret) -> u32 {
     }).unwrap_or(1062)
 }
 
+fn matches_temporary(id: &NetworkId, current: &windows::Win32::NetworkManagement::WiFi::WLAN_CONNECTION_ATTRIBUTES) -> bool {
+    use windows::Win32::NetworkManagement::WiFi::*;
+    let association = &current.wlanAssociationAttributes;
+    let security = &current.wlanSecurityAttributes;
+    let ssid = &association.dot11Ssid;
+    current.isState == wlan_interface_state_connected
+        && current.wlanConnectionMode == wlan_connection_mode_temporary_profile
+        && association.dot11BssType == dot11_BSS_type_infrastructure
+        && ssid.ucSSID.get(..ssid.uSSIDLength as usize) == Some(id.ssid.as_slice())
+        && security.bSecurityEnabled.as_bool()
+        && security.dot11AuthAlgorithm.0 == id.auth
+        && security.dot11CipherAlgorithm.0 == id.cipher
+}
+
+/// Promote only the confirmed temporary connection. Windows already has
+/// the key, so pending requests never need to retain a password.
+pub(crate) fn save_connected(id: &NetworkId) -> bool {
+    use windows::Win32::NetworkManagement::WiFi::*;
+    let name = match std::str::from_utf8(&id.ssid) {
+        Ok(s) if !s.is_empty() && !s.contains('\0') => windows::core::HSTRING::from(s),
+        _ => windows::core::HSTRING::from(format!("GroveShell-{:02X?}", id.ssid)),
+    };
+    with_first_interface(|handle, guid| {
+        if *guid != id.adapter {
+            return Some(false);
+        }
+        let mut data = std::ptr::null_mut();
+        let mut size = 0;
+        // SAFETY: the live adapter and output pointers last through the
+        // query. This opcode returns a WLAN_CONNECTION_ATTRIBUTES allocation.
+        let status = unsafe {
+            WlanQueryInterface(handle, guid, wlan_intf_opcode_current_connection,
+                None, &mut size, &mut data, None)
+        };
+        if status != 0 || data.is_null() {
+            return Some(false);
+        }
+        // SAFETY: validate the returned size before borrowing, then free
+        // the allocation exactly once before handing the profile to Windows.
+        let matches = unsafe {
+            let valid = size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                && matches_temporary(id, &*data.cast::<WLAN_CONNECTION_ATTRIBUTES>());
+            WlanFreeMemory(data);
+            valid
+        };
+        let flags = WLAN_PROFILE_USER | WLAN_PROFILE_CONNECTION_MODE_SET_BY_CLIENT
+            | WLAN_PROFILE_CONNECTION_MODE_AUTO;
+        // SAFETY: the name is terminated and the WLAN handle and GUID are
+        // still live. No all-user permissions or profile overwrite.
+        Some(matches && unsafe {
+            WlanSaveTemporaryProfile(handle, guid, &name, None, flags, false, None) == 0
+        })
+    }).unwrap_or(false)
+}
+
 pub(crate) fn disconnect() -> u32 {
     with_first_interface(|handle, guid| {
         // SAFETY: the helper owns the live WLAN handle and interface GUID.
@@ -260,6 +315,35 @@ mod tests {
             connected: false,
             connectable: true,
         }
+    }
+
+    #[test]
+    fn saving_requires_the_same_active_temporary_network() {
+        let id = airport(true).id;
+        let mut current = WLAN_CONNECTION_ATTRIBUTES {
+            isState: wlan_interface_state_connected,
+            wlanConnectionMode: wlan_connection_mode_temporary_profile,
+            ..Default::default()
+        };
+        current.wlanAssociationAttributes.dot11BssType = dot11_BSS_type_infrastructure;
+        let ssid = &mut current.wlanAssociationAttributes.dot11Ssid;
+        ssid.uSSIDLength = 3;
+        ssid.ucSSID[..3].copy_from_slice(&id.ssid);
+        current.wlanSecurityAttributes.bSecurityEnabled = true.into();
+        current.wlanSecurityAttributes.dot11AuthAlgorithm = DOT11_AUTH_ALGO_RSNA_PSK;
+        current.wlanSecurityAttributes.dot11CipherAlgorithm = DOT11_CIPHER_ALGO_CCMP;
+        assert!(matches_temporary(&id, &current));
+        let mut changed = current;
+        changed.wlanAssociationAttributes.dot11Ssid.ucSSID[1] = b'!';
+        assert!(!matches_temporary(&id, &changed));
+        changed = current;
+        changed.wlanSecurityAttributes.dot11AuthAlgorithm = DOT11_AUTH_ALGO_WPA3_SAE;
+        assert!(!matches_temporary(&id, &changed));
+        changed = current;
+        changed.wlanConnectionMode = wlan_connection_mode_profile;
+        assert!(!matches_temporary(&id, &changed));
+        current.isState = wlan_interface_state_disconnected;
+        assert!(!matches_temporary(&id, &current));
     }
 
     #[test]

@@ -65,6 +65,7 @@ pub(crate) enum Target {
     WifiSaved,
     WifiLogin,
     WifiPassword,
+    WifiAutomatic,
     WifiJoin,
     WifiCancel,
 }
@@ -191,6 +192,8 @@ pub(crate) fn layout(dpi: u32, page: Page, presence: Presence) -> PanelLayout {
             targets.push((Target::WifiPassword, rect(left, y, right, y + s(36))));
             y += s(40);
             out.message = Some(rect(left, y, right, y + s(28)));
+            y += s(28);
+            targets.push((Target::WifiAutomatic, rect(left, y, right, y + s(32))));
             y += s(36);
             let mid = (left + right) / 2;
             targets.push((Target::WifiCancel, rect(left, y, mid - s(4), y + s(36))));
@@ -319,6 +322,10 @@ mod tests {
             assert!(form.height <= scaled(QS_MAX_HEIGHT, dpi));
             assert!(rect_of(&form, Target::Network(0)).is_none());
             let field = rect_of(&form, Target::WifiPassword).unwrap();
+            let automatic = rect_of(&form, Target::WifiAutomatic).unwrap();
+            assert!(disjoint(automatic, form.message.unwrap()));
+            assert!(disjoint(automatic, rect_of(&form, Target::WifiJoin).unwrap()));
+            assert_eq!(hit(&form, automatic.left + 1, automatic.top + 1), Some(Target::WifiAutomatic));
             assert!(disjoint(field, form.summary.unwrap()));
             assert!(disjoint(field, form.message.unwrap()));
             assert!(disjoint(rect_of(&form, Target::WifiJoin).unwrap(), rect_of(&form, Target::WifiCancel).unwrap()));

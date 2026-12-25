@@ -76,11 +76,12 @@ the status icons to choose a layout for the focused app.
 Click the status icons to open Control Center for Wi-Fi, Bluetooth,
 brightness and volume. The chevron opens the rest of the system tray.
 
-Select a network under **Wi-Fi** to connect. New open networks and
-WPA2/WPA3 Personal networks with AES use a temporary connection.
-Enter the Wi-Fi password in Control Center when prompted. Use **All
-networks** for Windows setup, including enterprise sign-in or saving a
-new network. Once connected, choose **Open login in browser** if the
+Select a network under **Wi-Fi** to connect. For a new WPA2/WPA3 Personal
+network with AES, enter the password and check **Connect automatically**
+to let Windows save the network for your account after a successful
+connection. Leave it unchecked for a one-time connection. New open
+networks connect once. Use **All networks** for Windows setup, including
+enterprise sign-in. Once connected, choose **Open login in browser** if the
 venue requires a second sign-in. The button is available on every
 connected Wi-Fi network.
 

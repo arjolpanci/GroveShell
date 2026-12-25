@@ -11,7 +11,7 @@ pub(crate) enum Action {
     Airplane(bool),
     Scan,
     Connect(wifi::NetworkId, String),
-    Join(wifi::NetworkId, wifi::Secret),
+    Join(wifi::NetworkId, wifi::Secret, bool),
     Disconnect,
     Brightness(u8),
 }
@@ -47,7 +47,7 @@ impl Worker {
             // SAFETY: initialize only this new worker thread, and balance
             // successful initialization below on that same thread.
             let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            let mut connecting: Option<(wifi::NetworkId, std::time::Instant)> = None;
+            let mut connecting: Option<(wifi::NetworkId, std::time::Instant, bool)> = None;
             while let Ok(mut action) = requests.recv() {
                 let mut network_result = None;
                 match &mut action {
@@ -58,7 +58,7 @@ impl Worker {
                     Action::Theme => theme::toggle_theme(),
                     Action::Scan => wifi::scan(),
                     Action::Connect(_, profile) => network_result = Some(wifi::connect_saved(profile)),
-                    Action::Join(id, secret) => {
+                    Action::Join(id, secret, _) => {
                         network_result = Some(wifi::join(id, &std::mem::take(secret)));
                     }
                     Action::Disconnect => network_result = Some(wifi::disconnect()),
@@ -67,8 +67,9 @@ impl Worker {
                 if network_result.is_some() || matches!(action, Action::Wifi(false) | Action::Airplane(true)) {
                     connecting = None;
                     if network_result == Some(0) {
-                        if let Action::Join(id, _) | Action::Connect(id, _) = &action {
-                            connecting = Some((id.clone(), std::time::Instant::now()));
+                        if let Action::Join(id, _, _) | Action::Connect(id, _) = &action {
+                            let automatic = matches!(action, Action::Join(_, _, true));
+                            connecting = Some((id.clone(), std::time::Instant::now(), automatic));
                         }
                     }
                 }
@@ -99,13 +100,19 @@ impl Worker {
                         snapshot.message = format!("Couldn't connect (Windows error {code}).");
                     }
                 }
-                if let Some((id, started)) = &connecting {
+                if let Some((id, started, automatic)) = &connecting {
                     if snapshot
                         .networks
                         .iter()
                         .any(|n| n.connected && n.id == *id)
                     {
-                        snapshot.message = "Connected".into();
+                        snapshot.message = if !automatic {
+                            "Connected".into()
+                        } else if wifi::save_connected(id) {
+                            "Connected and saved".into()
+                        } else {
+                            "Couldn't save Wi-Fi. Connected for now.".into()
+                        };
                         connecting = None;
                     } else if started.elapsed().as_secs() >= 20 {
                         snapshot.message =

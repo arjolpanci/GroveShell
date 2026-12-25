@@ -104,7 +104,19 @@ struct Interaction {
 struct PasswordEntry {
     network: Network,
     password: Secret,
+    automatic: bool,
     hint: &'static str,
+}
+
+impl PasswordEntry {
+    fn new(network: Network) -> Self {
+        Self {
+            network,
+            password: Secret::default(),
+            automatic: false,
+            hint: "Enter 8–63 characters.",
+        }
+    }
 }
 
 thread_local! {
@@ -1037,11 +1049,7 @@ fn open_windows(hwnd: HWND, uri: &str) {
 
 fn password_page(hwnd: HWND, network: Option<Network>) {
     let focus = network.as_ref().map(|_| Target::WifiPassword);
-    PASSWORD.with(|p| p.replace(network.map(|network| PasswordEntry {
-        network,
-        password: Secret::default(),
-        hint: "Enter 8–63 characters to connect once.",
-    })));
+    PASSWORD.with(|p| p.replace(network.map(PasswordEntry::new)));
     INTERACTION.with(|i| {
         let mut i = i.borrow_mut();
         i.focus = focus;
@@ -1074,7 +1082,7 @@ fn edit_password(hwnd: HWND, unit: u16) {
                 entry.password = Secret::default();
             } else {
                 entry.password.edit(unit);
-                entry.hint = "Enter 8–63 characters to connect once.";
+                entry.hint = "Enter 8–63 characters.";
             }
         }
     });
@@ -1090,7 +1098,7 @@ fn submit_password(hwnd: HWND) {
             entry.hint = "Password needs at least 8 characters.";
             return None;
         }
-        Some(Action::Join(entry.network.id.clone(), std::mem::take(&mut entry.password)))
+        Some(Action::Join(entry.network.id.clone(), std::mem::take(&mut entry.password), entry.automatic))
     });
     if let Some(action) = request {
         if control_state::request(action) {
@@ -1166,7 +1174,7 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
                     match network.setup() {
                         Setup::Personal => password_page(hwnd, Some(network.clone())),
                         Setup::Open => {
-                            control_state::request(Action::Join(network.id.clone(), Secret::default()));
+                            control_state::request(Action::Join(network.id.clone(), Secret::default(), false));
                         }
                         Setup::Windows => open_windows(hwnd, "ms-availablenetworks:"),
                     }
@@ -1174,6 +1182,11 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
             }
         }
         Target::WifiPassword => {}
+        Target::WifiAutomatic => PASSWORD.with(|p| {
+            if let Some(entry) = p.borrow_mut().as_mut() {
+                entry.automatic = !entry.automatic;
+            }
+        }),
         Target::WifiCancel => password_page(hwnd, None),
         Target::WifiJoin => submit_password(hwnd),
         Target::WifiLogin => {
@@ -1374,9 +1387,9 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
     };
     if let Some(field) = rect_of(l, Target::WifiPassword) {
         let view = PASSWORD.with(|p| p.borrow().as_ref().map(|entry| {
-            (entry.network.name.clone(), entry.password.len(), entry.hint)
+            (entry.network.name.clone(), entry.password.len(), entry.hint, entry.automatic)
         }));
-        if let Some((name, len, hint)) = view {
+        if let Some((name, len, hint, automatic)) = view {
             c.set_text_color(COLORREF(super::design::color::text()));
             if let Some(r) = l.summary {
                 c.text(r, &format!("Join {name}"), flags);
@@ -1387,6 +1400,20 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
             c.set_text_color(COLORREF(super::design::color::text_muted()));
             if let Some(r) = l.message {
                 c.text(r, hint, flags);
+            }
+            if let Some(row) = rect_of(l, Target::WifiAutomatic) {
+                use super::design::color;
+                row_background(c, dpi, Target::WifiAutomatic, row);
+                let square = centered(RECT { right: row.left + s(36), ..row }, s(18));
+                if automatic {
+                    c.fill_round_rect(square, s(4), COLORREF(color::accent()));
+                    c.set_text_color(COLORREF(color::accent_text()));
+                    c.glyph(centered(square, s(14)), super::glyph::OK);
+                } else {
+                    c.stroke_round_rect(square, s(4), COLORREF(color::text_muted()), s(1) as f32);
+                }
+                c.set_text_color(COLORREF(color::text()));
+                c.text(RECT { left: row.left + s(36), ..row }, "Connect automatically", flags);
             }
             button(c, Target::WifiCancel, "Cancel");
             button(c, Target::WifiJoin, "Connect");
@@ -2111,6 +2138,22 @@ mod tests {
     }
 
     #[test]
+    fn automatic_wifi_is_an_opt_in_for_one_network() {
+        let mut networks = example_snapshot().networks;
+        PASSWORD.with(|p| p.replace(Some(PasswordEntry::new(networks.remove(1)))));
+        let checked = || PASSWORD.with(|p| p.borrow().as_ref().unwrap().automatic);
+        assert!(!checked());
+        activate(HWND::default(), Page::Wifi, Target::WifiAutomatic);
+        assert!(checked());
+        activate(HWND::default(), Page::Wifi, Target::WifiAutomatic);
+        assert!(!checked());
+        activate(HWND::default(), Page::Wifi, Target::WifiAutomatic);
+        PASSWORD.with(|p| p.replace(Some(PasswordEntry::new(networks.remove(2)))));
+        assert!(!checked());
+        PASSWORD.with(|p| p.replace(None));
+    }
+
+    #[test]
     fn wifi_login_release_requires_the_same_connected_network() {
         let mut snap = example_snapshot();
         control_state::set_test_snapshot(snap.clone());
@@ -2211,6 +2254,7 @@ mod tests {
                 ("home", Page::Home),
                 ("wifi", Page::Wifi),
                 ("wifi-password", Page::Wifi),
+                ("wifi-automatic", Page::Wifi),
                 ("bluetooth", Page::Bluetooth),
                 ("appearance", Page::Theme),
                 ("radios", Page::Airplane),
@@ -2226,15 +2270,16 @@ mod tests {
                     };
                     devices::set_test_devices(page, &names);
                 }
-                PASSWORD.with(|p| p.replace((name == "wifi-password").then(|| PasswordEntry {
-                    network: example_snapshot().networks.remove(1),
-                    password: Secret::default(),
-                    hint: "Enter 8–63 characters to connect once.",
+                let password = matches!(name, "wifi-password" | "wifi-automatic");
+                PASSWORD.with(|p| p.replace(password.then(|| {
+                    let mut entry = PasswordEntry::new(example_snapshot().networks.remove(1));
+                    entry.automatic = name == "wifi-automatic";
+                    entry
                 })));
                 INTERACTION.with(|i| {
                     let mut i = i.borrow_mut();
                     i.page = page;
-                    i.focus = (name == "wifi-password").then_some(Target::WifiPassword);
+                    i.focus = password.then_some(Target::WifiPassword);
                 });
                 for dpi in [96, 144, 192] {
                     let width = scaled(QS_WIDTH, dpi);
