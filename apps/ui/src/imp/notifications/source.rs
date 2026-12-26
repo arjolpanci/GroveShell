@@ -21,6 +21,23 @@ pub(super) static GRANTED: AtomicBool = AtomicBool::new(false);
 pub(super) struct Update {
     pub live: HashSet<u32>,
     pub fresh: Vec<Item>,
+    pub revised: Vec<Item>,
+}
+
+// Only reread the text of banners still in the UI queue. Never hold the
+// lock across a WinRT call or a message to the window thread.
+static WATCHED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn watch(ids: impl Iterator<Item = u32>) {
+    let next = ids.collect();
+    *WATCHED.lock().unwrap() = next;
+}
+
+fn content_id(row: &Item) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (&row.app, &row.summary).hash(&mut hash);
+    hash.finish()
 }
 
 pub(crate) struct Worker {
@@ -88,12 +105,12 @@ fn snapshot(rx: &Receiver<()>, seen: &HashSet<u32>) -> Option<(Vec<Item>, HashSe
     let list = op.GetResults().ok()?;
     let mut items = Vec::new();
     let mut present = HashSet::new();
+    let watched: HashSet<_> = WATCHED.lock().unwrap().iter().copied().collect();
     for index in 0..list.Size().ok()? {
         let n = list.GetAt(index).ok()?;
         let id = n.Id().ok()?;
         present.insert(id);
-        // No repeated text, icon or sender lookups for the existing history.
-        if seen.contains(&id) {
+        if seen.contains(&id) && !watched.contains(&id) {
             continue;
         }
         if let Ok(row) = item(n) {
@@ -123,8 +140,8 @@ struct History {
     // Only IDs of senders with readable history, never message contents.
     // None means the next successful snapshot may try immediately.
     senders: HashMap<String, Option<Instant>>,
-    // IDs and sender names suffice for pruning visible and queued banners.
-    displayed: HashMap<u32, String>,
+    // A content fingerprint detects edits without retaining message text.
+    displayed: HashMap<u32, (String, u64)>,
 }
 
 impl History {
@@ -169,12 +186,18 @@ impl History {
                 continue;
             }
             if first {
-                self.displayed.insert(row.id, row.app_id.clone());
+                self.displayed.insert(row.id, (row.app_id.clone(), content_id(&row)));
                 update.fresh.push(row);
+            } else if let Some((sender, previous)) = self.displayed.get_mut(&row.id) {
+                let next = content_id(&row);
+                if *sender == row.app_id && *previous != next {
+                    *previous = next;
+                    update.revised.push(row);
+                }
             }
         }
         self.displayed
-            .retain(|_, app| allowed && *verified.entry(app.clone()).or_insert_with(|| owns(app)));
+            .retain(|_, (app, _)| allowed && *verified.entry(app.clone()).or_insert_with(|| owns(app)));
         update.live.extend(self.displayed.keys().copied());
         update.fresh.sort_by_key(|row| row.time);
         update
@@ -222,7 +245,7 @@ fn run(hwnd: HWND, tx: SyncSender<Update>, rx: Receiver<()>) {
             history.release();
             Update::default()
         };
-        if !update.fresh.is_empty() || update.live != live {
+        if !update.fresh.is_empty() || !update.revised.is_empty() || update.live != live {
             live.clone_from(&update.live);
             if tx.try_send(update).is_err() {
                 break;
@@ -315,6 +338,20 @@ mod tests {
         assert!(h.collect(vec![row(3, 7)], true, |_| true).fresh.is_empty());
         assert!(h.collect(vec![], true, |_| true).live.contains(&3));
         assert!(h.collect(vec![], true, |_| false).live.is_empty());
+    }
+
+    #[test]
+    fn edited_text_is_sent_once_without_a_new_banner() {
+        let mut h = History::default();
+        h.since.insert("sender".into(), 1);
+        h.collect(vec![row(1, 2)], true, |_| true);
+        let mut changed = row(1, 2);
+        changed.summary = "Done".into();
+        let update = h.collect(vec![changed.clone()], true, |_| true);
+        assert!(update.fresh.is_empty());
+        assert_eq!(update.revised[0].summary, "Done");
+        assert!(h.collect(vec![changed], true, |_| true).revised.is_empty());
+        assert!(h.collect(vec![row(1, 2)], true, |_| false).revised.is_empty());
     }
 
     #[test]

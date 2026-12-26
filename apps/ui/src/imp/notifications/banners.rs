@@ -30,7 +30,7 @@ const LEAVE: u32 = 0x02a3;
 struct Panel {
     hwnd: HWND,
     rx: mpsc::Receiver<source::Update>,
-    queue: VecDeque<Item>,
+    queue: VecDeque<Group>,
     surface: Option<gpu::GpuSurface>,
     motion: Flyout,
     hover: Option<bool>,
@@ -102,6 +102,7 @@ pub(crate) fn start(instance: HINSTANCE) -> Option<source::Worker> {
 }
 
 pub(crate) fn clear() {
+    source::watch(std::iter::empty());
     let Some(hwnd) = with(|p| {
         p.queue.clear();
         p.motion = Flyout::new();
@@ -150,20 +151,95 @@ fn receive(hwnd: HWND) {
         clear();
         return;
     }
-    if with(|p| reconcile(&mut p.queue, update)) == Some(true) {
-        begin(hwnd);
+    let change = with(|p| {
+        let change = reconcile(&mut p.queue, update);
+        watch_queue(&p.queue);
+        match change {
+            Change::Arrival if p.motion.phase == FlyoutPhase::Closing => Change::Replace,
+            // A busy sender must not keep restarting the timeout ahead of others.
+            Change::Arrival if p.queue.len() > 1 => Change::Refresh,
+            _ => change,
+        }
+    });
+    match change {
+        Some(Change::Replace) => begin(hwnd),
+        Some(Change::Arrival) => frame(hwnd),
+        Some(Change::Refresh) => {
+            // SAFETY: repaint the existing popup without restarting its timers.
+            unsafe { let _ = InvalidateRect(hwnd, None, false); }
+        }
+        _ => {}
     }
 }
 
-pub(super) fn reconcile(queue: &mut VecDeque<Item>, update: source::Update) -> bool {
-    let old = queue.front().map(|n| n.id);
-    queue.retain(|n| update.live.contains(&n.id));
-    queue.extend(update.fresh);
-    // Keep the current banner and at most the three newest waiting.
-    while queue.len() > 4 {
-        queue.remove(1);
+pub(super) struct Group {
+    pub rows: Vec<Item>,
+}
+
+impl Group {
+    fn sender(&self) -> &str {
+        &self.rows[0].app_id
     }
-    old != queue.front().map(|n| n.id)
+
+    fn preview(&self) -> Item {
+        let mut latest = self.rows.last().unwrap().clone();
+        if self.rows.len() > 1 {
+            latest.app = format!("{} notifications · {} · View history", self.rows.len(), latest.app);
+        }
+        latest
+    }
+}
+
+fn watch_queue(queue: &VecDeque<Group>) {
+    source::watch(queue.iter().flat_map(|g| g.rows.iter().map(|n| n.id)));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    Unchanged,
+    Replace,
+    Arrival,
+    Refresh,
+}
+
+pub(super) fn reconcile(queue: &mut VecDeque<Group>, update: source::Update) -> Change {
+    let old = queue.front().map(Group::preview);
+    queue.retain_mut(|g| {
+        g.rows.retain(|n| update.live.contains(&n.id));
+        !g.rows.is_empty()
+    });
+    // Edits never resurrect a banner dismissed or expired during the poll.
+    for row in update.revised {
+        if let Some(existing) = queue.iter_mut().flat_map(|g| &mut g.rows)
+            .find(|n| n.id == row.id && n.app_id == row.app_id)
+        {
+            *existing = row;
+        }
+    }
+    let mut arrival = false;
+    for row in update.fresh {
+        arrival |= old.as_ref().is_some_and(|n| n.app_id == row.app_id);
+        if let Some(group) = queue.iter_mut().find(|g| g.sender() == row.app_id) {
+            group.rows.push(row);
+        } else {
+            queue.push_back(Group { rows: vec![row] });
+        }
+    }
+    let new = queue.front().map(Group::preview);
+    if old.as_ref().map(|n| &n.app_id) != new.as_ref().map(|n| &n.app_id) {
+        Change::Replace
+    } else if arrival {
+        Change::Arrival
+    } else if old != new {
+        Change::Refresh
+    } else {
+        Change::Unchanged
+    }
+}
+
+fn advance(p: &mut Panel) {
+    p.queue.pop_front();
+    watch_queue(&p.queue);
 }
 
 fn begin(hwnd: HWND) {
@@ -218,7 +294,7 @@ fn frame(hwnd: HWND) {
         return;
     };
     if phase == FlyoutPhase::Hidden {
-        with(|p| p.queue.pop_front());
+        with(advance);
         begin(hwnd);
         return;
     }
@@ -300,7 +376,7 @@ fn draw(c: &mut impl Canvas, p: &View, height: i32) {
         bottom: top + s(34),
         right: close.left,
     };
-    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
     c.set_font_size(typography::CAPTION_PX);
     c.set_text_color(COLORREF(color::text_muted()));
     c.text(line, &row.app, flags);
@@ -343,7 +419,7 @@ fn paint(hwnd: HWND) {
         let mut r = RECT::default();
         let content = with(|p| {
             let view = View {
-                row: p.queue.front()?.clone(),
+                row: p.queue.front()?.preview(),
                 width: p.width,
                 dpi: p.dpi,
                 hover: p.hover,
@@ -430,13 +506,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONUP => {
             let app = with(|p| {
-                let row = p.queue.front()?;
-                (x < p.width - scaled(CLOSE, p.dpi)).then(|| row.app_id.clone())
+                let group = p.queue.front()?;
+                (x < p.width - scaled(CLOSE, p.dpi)).then(|| (group.sender().to_owned(), group.rows.len()))
             })
             .flatten();
-            expire_click(hwnd);
-            if let Some(app) = app {
-                open_sender(&app);
+            if matches!(app, Some((_, 2..))) {
+                clear();
+                let anchor = STATE.with(|s| {
+                    let state = s.borrow();
+                    let st = state.as_ref()?;
+                    (!st.calendar_open).then(|| (st.primary_bar_hwnd, st.primary_monitor.clone()))
+                });
+                if let Some((bar, monitor)) = anchor {
+                    crate::imp::calendar::toggle_calendar(bar, &monitor);
+                }
+            } else {
+                expire_click(hwnd);
+                if let Some((app, _)) = app {
+                    open_sender(&app);
+                }
             }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -445,7 +533,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 fn expire_click(hwnd: HWND) {
-    with(|p| p.queue.pop_front());
+    with(advance);
     begin(hwnd);
 }
 

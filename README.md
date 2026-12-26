@@ -61,7 +61,10 @@ when Windows has no icon for the app.
 
 With notification access, new banners slide down below the main clock.
 Hover to keep a banner open. Click **×** to hide just the banner, or click
-the message to open its app. The notification stays in Windows history.
+the message to open its app. Alerts from the same app share a banner
+while queued. Click a grouped banner to see the individual messages in
+the clock's notification history. Edits refresh the banner in place.
+Closing a banner leaves its notifications in Windows history.
 
 GroveShell learns senders from Windows notification history. Windows may
 show an app's first banner. GroveShell skips that alert and only takes over
@@ -79,11 +82,12 @@ brightness and volume. The chevron opens the rest of the system tray.
 Select a network under **Wi-Fi** to connect. For a new WPA2/WPA3 Personal
 network with AES, enter the password and check **Connect automatically**
 to let Windows save the network for your account after a successful
-connection. Leave it unchecked for a one-time connection. New open
+connection confirmed within 20 seconds. A later connection stays
+temporary. Leave it unchecked for a one-time connection. New open
 networks connect once. Use **All networks** for Windows setup, including
 enterprise sign-in. Once connected, choose **Open login in browser** if the
-venue requires a second sign-in. The button is available on every
-connected Wi-Fi network.
+venue requires a second sign-in. The button shows the connected
+network's name and stays hidden during a switch.
 
 <p align="center">
   <img src="media/calendar.png" width="42%" alt="Calendar with recent Windows notifications">

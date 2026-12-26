@@ -954,19 +954,42 @@ mod tests {
     }
 
     #[test]
-    fn banner_queue_keeps_the_visible_item_and_skips_removed_notifications() {
+    fn banner_queue_groups_by_sender_and_prunes_individual_alerts() {
+        use banners::Change;
         use std::collections::VecDeque;
         let mut queue = VecDeque::new();
-        let initial = source::Update { live: (1..=6).collect(), fresh: (1..=6).map(sample).collect() };
-        assert!(banners::reconcile(&mut queue, initial));
-        assert_eq!(queue.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 4, 5, 6]);
-        let changed = source::Update { live: [1, 5].into_iter().collect(), fresh: Vec::new() };
-        assert!(!banners::reconcile(&mut queue, changed));
+        let mut other = sample(10);
+        other.app_id = "other".into();
+        let initial = source::Update { live: [1, 10].into_iter().collect(), fresh: vec![sample(1), other], ..Default::default() };
+        assert_eq!(banners::reconcile(&mut queue, initial), Change::Replace);
+        let burst = source::Update { live: (1..=10).collect(), fresh: (2..=9).map(sample).collect(), ..Default::default() };
+        assert_eq!(banners::reconcile(&mut queue, burst), Change::Arrival);
         assert_eq!(queue.len(), 2);
-        let removed = source::Update { live: [5].into_iter().collect(), fresh: Vec::new() };
-        assert!(banners::reconcile(&mut queue, removed));
-        assert_eq!(queue.front().unwrap().id, 5);
-        assert!(banners::reconcile(&mut queue, source::Update::default()));
+        assert_eq!(queue[0].rows.len(), 9);
+        assert_eq!(queue[0].rows.last().unwrap().id, 9);
+        let changed = source::Update { live: [1, 10].into_iter().collect(), ..Default::default() };
+        assert_eq!(banners::reconcile(&mut queue, changed), Change::Refresh);
+        assert_eq!(queue[0].rows.len(), 1);
+        let removed = source::Update { live: [10].into_iter().collect(), ..Default::default() };
+        assert_eq!(banners::reconcile(&mut queue, removed), Change::Replace);
+        assert_eq!(queue[0].rows[0].id, 10);
+        assert_eq!(banners::reconcile(&mut queue, source::Update::default()), Change::Replace);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn revision_refreshes_in_place_and_cannot_reopen_a_closed_banner() {
+        use banners::Change;
+        let mut queue = std::collections::VecDeque::new();
+        let live = || [1].into_iter().collect();
+        banners::reconcile(&mut queue, source::Update { live: live(), fresh: vec![sample(1)], ..Default::default() });
+        let revision = || source::Update {
+            live: live(), revised: vec![Item { summary: "Finished".into(), ..sample(1) }], ..Default::default()
+        };
+        assert_eq!(banners::reconcile(&mut queue, revision()), Change::Refresh);
+        assert_eq!(queue[0].rows[0].summary, "Finished");
+        queue.clear();
+        assert_eq!(banners::reconcile(&mut queue, revision()), Change::Unchanged);
         assert!(queue.is_empty());
     }
 
