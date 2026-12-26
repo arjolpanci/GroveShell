@@ -385,6 +385,8 @@ impl OverviewMode {
 
 /// One window preview being dragged between cards in the overview.
 pub(crate) struct WindowDrag {
+    // Keep the press monitor's tolerance even when capture crosses displays.
+    click_limit: i32,
     pub(crate) hwnd: isize,
     pub(crate) from_page: usize,
     pub(crate) start_x: i32,
@@ -407,15 +409,16 @@ pub(crate) struct WindowDrag {
 }
 
 impl WindowDrag {
-    fn pressed(hwnd: isize, from_page: usize, x: i32, y: i32, base_w: i32, base_h: i32) -> Self {
+    fn pressed(hwnd: isize, from_page: usize, x: i32, y: i32, base_w: i32, base_h: i32, dpi: u32) -> Self {
         Self {
+            click_limit: scaled(6, dpi),
             hwnd, from_page, start_x: x, start_y: y, cur_x: x, cur_y: y,
             max_delta: 0, base_w, base_h, hover_page: None, hover_started: Instant::now(),
         }
     }
 
     fn picked_up(&self) -> bool {
-        self.max_delta > CAROUSEL_DRAG_CLICK_THRESHOLD_PX
+        self.max_delta > self.click_limit
     }
 
     // Peak travel keeps a drag active even if the pointer doubles back.
@@ -1922,7 +1925,8 @@ pub(crate) fn on_overview_drag_start(monitor: &str, x: i32, y: i32) {
         ov.clear_thumb_hover();
         match thumb {
             Some((hwnd, from_page, base_w, base_h)) => {
-                ov.window_drag = Some(WindowDrag::pressed(hwnd, from_page, x, y, base_w, base_h));
+                let dpi = super::monitors::layout_metrics(monitor).map_or(96, |(_, dpi)| dpi);
+                ov.window_drag = Some(WindowDrag::pressed(hwnd, from_page, x, y, base_w, base_h, dpi));
                 ov.window_pop_anim = None;
                 Some(ov.hwnd)
             }
@@ -4242,7 +4246,7 @@ mod tests {
 
     #[test]
     fn preview_click_and_pointer_jitter_leave_the_window_in_its_slot() {
-        let mut drag = WindowDrag::pressed(123, 0, 100, 100, 320, 180);
+        let mut drag = WindowDrag::pressed(123, 0, 100, 100, 320, 180, 96);
         assert!(!drag.picked_up());
         let limit = CAROUSEL_DRAG_CLICK_THRESHOLD_PX;
         for (x, y) in [(100, 100), (101, 99), (100 - limit, 100 + limit), (100, 100)] {
@@ -4255,12 +4259,25 @@ mod tests {
     fn preview_drag_picks_up_once_even_when_the_pointer_doubles_back() {
         let past = CAROUSEL_DRAG_CLICK_THRESHOLD_PX + 1;
         for (x, y) in [(past, 0), (0, -past)] {
-            let mut drag = WindowDrag::pressed(123, 0, 0, 0, 320, 180);
+            let mut drag = WindowDrag::pressed(123, 0, 0, 0, 320, 180, 96);
             let pop = drag.move_to(x, y).unwrap();
             assert!(pop.growing && pop.hwnd == 123);
             assert!(drag.move_to(0, 0).is_none());
             assert!(drag.picked_up());
             assert!(drag.move_to(x, y).is_none());
+        }
+    }
+
+    #[test]
+    fn preview_pickup_uses_the_press_monitors_scale() {
+        for dpi in [96, 120, 144, 192, 240] {
+            let mut drag = WindowDrag::pressed(1, 0, 0, 0, 320, 180, dpi);
+            for dp in [4, 6] {
+                assert!(drag.move_to(scaled(dp, dpi), -scaled(dp, dpi)).is_none());
+                assert!(!drag.picked_up());
+            }
+            assert!(drag.move_to(0, scaled(6, dpi) + 1).is_some());
+            assert!(drag.picked_up());
         }
     }
 
