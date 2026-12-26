@@ -68,8 +68,9 @@ fn button_at(dpi: u32, x: i32, y: i32) -> Option<Press> {
         let n = networks.get(index)?;
         Some((n.id.clone(), n.profile.clone(), n.connected, n.connectable))
     } else if target == Target::WifiLogin {
-        let n = control_state::snapshot().networks.into_iter().find(|n| n.connected)?;
-        Some((n.id, n.profile, true, n.connectable))
+        let snap = control_state::snapshot();
+        let n = snap.login_network()?;
+        Some((n.id.clone(), n.profile.clone(), true, n.connectable))
     } else {
         None
     };
@@ -102,6 +103,7 @@ struct Interaction {
     armed: Option<SessionAction>,
 }
 struct PasswordEntry {
+    rejected: bool,
     network: Network,
     password: Secret,
     automatic: bool,
@@ -109,8 +111,26 @@ struct PasswordEntry {
 }
 
 impl PasswordEntry {
+    fn edit(&mut self, unit: u16) {
+        if self.rejected {
+            if unit == 8 {
+                self.rejected = false;
+                self.hint = "Enter 8–63 characters.";
+            }
+            return;
+        }
+        if unit > 126 || (self.password.len() == 63 && unit != 8) {
+            self.rejected = true;
+            self.hint = "Use Backspace to undo or try All networks.";
+            return;
+        }
+        self.password.edit(unit);
+        self.hint = "Enter 8–63 characters.";
+    }
+
     fn new(network: Network) -> Self {
         Self {
+            rejected: false,
             network,
             password: Secret::default(),
             automatic: false,
@@ -398,7 +418,7 @@ fn presence(page: Page, s: &control_state::Snapshot) -> Presence {
         link_count: if page == Page::Power { POWER_ROWS.len() } else { detail_links(page).len() + devices::rows(page).len() },
         network_count: s.networks.len(),
         wifi_password: page == Page::Wifi && PASSWORD.with(|p| p.borrow().is_some()),
-        wifi_connected: s.networks.iter().any(|n| n.connected),
+        wifi_connected: s.login_network().is_some(),
     }
 }
 
@@ -1077,13 +1097,7 @@ fn edit_password(hwnd: HWND, unit: u16) {
     }
     PASSWORD.with(|p| {
         if let Some(entry) = p.borrow_mut().as_mut() {
-            if unit > 126 || (entry.password.len() == 63 && unit != 8) {
-                entry.hint = "Use All networks for this password.";
-                entry.password = Secret::default();
-            } else {
-                entry.password.edit(unit);
-                entry.hint = "Enter 8–63 characters.";
-            }
+            entry.edit(unit);
         }
     });
     // SAFETY: no editor borrow spans invalidation.
@@ -1094,6 +1108,9 @@ fn submit_password(hwnd: HWND) {
     let request = PASSWORD.with(|p| {
         let mut slot = p.borrow_mut();
         let entry = slot.as_mut()?;
+        if entry.rejected {
+            return None;
+        }
         if entry.password.len() < 8 {
             entry.hint = "Password needs at least 8 characters.";
             return None;
@@ -1190,7 +1207,7 @@ fn activate(hwnd: HWND, page: Page, target: Target) {
         Target::WifiCancel => password_page(hwnd, None),
         Target::WifiJoin => submit_password(hwnd),
         Target::WifiLogin => {
-            if control_state::snapshot().networks.iter().any(|n| n.connected) {
+            if control_state::snapshot().login_network().is_some() {
                 open_windows(hwnd, "http://www.msftconnecttest.com/redirect");
             }
         }
@@ -1375,6 +1392,14 @@ fn row_background(c: &mut dyn Canvas, dpi: u32, target: Target, rect: RECT) {
     hover::wash(c, rect, scaled(4, dpi), super::design::color::surface_raised(), level);
 }
 
+fn masked_tail(len: usize) -> String {
+    match len {
+        0 => "Wi-Fi password".into(),
+        1..=24 => "•".repeat(len),
+        _ => format!("…{}", "•".repeat(24)),
+    }
+}
+
 fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &control_state::Snapshot) {
     let s = |v: i32| scaled(v, dpi);
     let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
@@ -1395,9 +1420,10 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
                 c.text(r, &format!("Join {name}"), flags);
             }
             row_background(c, dpi, Target::WifiPassword, field);
-            let masked = if len == 0 { "Wi-Fi password".into() } else { "•".repeat(len) };
-            c.text(RECT { left: field.left + s(10), right: field.right - s(10), ..field }, &masked, flags);
+            let count = RECT { left: field.right - s(78), right: field.right - s(10), ..field };
+            c.text(RECT { left: field.left + s(10), right: count.left - s(4), ..field }, &masked_tail(len), flags);
             c.set_text_color(COLORREF(super::design::color::text_muted()));
+            c.text(count, &format!("{len} / 63"), flags | windows::Win32::Graphics::Gdi::DT_RIGHT);
             if let Some(r) = l.message {
                 c.text(r, hint, flags);
             }
@@ -1420,7 +1446,9 @@ fn paint_networks(c: &mut dyn Canvas, dpi: u32, l: &PanelLayout, snapshot: &cont
         }
         return;
     }
-    button(c, Target::WifiLogin, "Open login in browser");
+    if let Some(n) = snapshot.login_network() {
+        button(c, Target::WifiLogin, &format!("Open login in browser · {}", n.name));
+    }
     let networks = visible_networks();
     if let Some(r) = l.summary {
         c.set_text_color(COLORREF(super::design::color::text_muted()));
@@ -2151,6 +2179,35 @@ mod tests {
         PASSWORD.with(|p| p.replace(Some(PasswordEntry::new(networks.remove(2)))));
         assert!(!checked());
         PASSWORD.with(|p| p.replace(None));
+    }
+
+    #[test]
+    fn password_overflow_keeps_the_valid_input_and_blocks_truncated_submission() {
+        let mut entry = PasswordEntry::new(example_snapshot().networks.remove(1));
+        for _ in 0..64 { entry.edit(65); }
+        assert_eq!(entry.password.len(), 63);
+        assert!(entry.rejected);
+        assert_eq!(masked_tail(63), format!("…{}", "•".repeat(24)));
+        entry.edit(8);
+        assert!(!entry.rejected);
+        assert_eq!(entry.password.len(), 63);
+        entry.edit(8);
+        assert_eq!(entry.password.len(), 62);
+        entry.edit(233);
+        assert!(entry.rejected);
+        assert_eq!(entry.password.len(), 62);
+    }
+
+    #[test]
+    fn wifi_login_waits_for_a_switch_to_finish() {
+        let mut snap = example_snapshot();
+        snap.connecting = true;
+        assert!(snap.login_network().is_none());
+        assert!(!presence(Page::Wifi, &snap).wifi_connected);
+        snap.networks[0].connected = false;
+        snap.networks[1].connected = true;
+        snap.connecting = false;
+        assert_eq!(snap.login_network().unwrap().name, "Cafe & bakery");
     }
 
     #[test]

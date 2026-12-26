@@ -25,8 +25,40 @@ pub(crate) struct Snapshot {
     pub message: String,
     pub networks: Vec<wifi::Network>,
     pub network_error: Option<u32>,
+    pub connecting: bool,
     /// The panel's brightness; `None` when no display can be dimmed.
     pub brightness: Option<u8>,
+}
+
+impl Snapshot {
+    pub fn login_network(&self) -> Option<&wifi::Network> {
+        if self.connecting || self.network_error.is_some() || self.wifi == Some(false) {
+            return None;
+        }
+        self.networks.iter().find(|n| n.connected)
+    }
+}
+
+const CONNECT_TIMEOUT_SECS: u64 = 20;
+
+fn connection_status(elapsed: u64, connected: bool, automatic: bool, save: impl FnOnce() -> bool) -> Option<&'static str> {
+    if elapsed >= CONNECT_TIMEOUT_SECS {
+        return Some(match (connected, automatic) {
+            (true, true) => "Connected late. Network not saved.",
+            (true, false) => "Connected",
+            _ => "Couldn't connect. Retry or use All networks.",
+        });
+    }
+    if !connected {
+        return None;
+    }
+    Some(if !automatic {
+        "Connected"
+    } else if save() {
+        "Connected and saved"
+    } else {
+        "Couldn't save Wi-Fi. Connected for now."
+    })
 }
 
 struct Worker {
@@ -34,6 +66,8 @@ struct Worker {
     rx: Receiver<Snapshot>,
     snapshot: Snapshot,
     pending: usize,
+    // FIFO responses before and including the latest connection request.
+    pending_link: usize,
 }
 
 impl Worker {
@@ -49,6 +83,7 @@ impl Worker {
             let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             let mut connecting: Option<(wifi::NetworkId, std::time::Instant, bool)> = None;
             while let Ok(mut action) = requests.recv() {
+                let requested = std::time::Instant::now();
                 let mut network_result = None;
                 match &mut action {
                     Action::Refresh => {}
@@ -69,7 +104,7 @@ impl Worker {
                     if network_result == Some(0) {
                         if let Action::Join(id, _, _) | Action::Connect(id, _) = &action {
                             let automatic = matches!(action, Action::Join(_, _, true));
-                            connecting = Some((id.clone(), std::time::Instant::now(), automatic));
+                            connecting = Some((id.clone(), requested, automatic));
                         }
                     }
                 }
@@ -81,6 +116,7 @@ impl Worker {
                     light: theme::apps_use_light_theme(),
                     message: String::new(),
                     network_error: networks.as_ref().err().copied(),
+                    connecting: false,
                     networks: networks.unwrap_or_default(),
                     brightness: brightness::current(),
                 };
@@ -101,25 +137,12 @@ impl Worker {
                     }
                 }
                 if let Some((id, started, automatic)) = &connecting {
-                    if snapshot
-                        .networks
-                        .iter()
-                        .any(|n| n.connected && n.id == *id)
-                    {
-                        snapshot.message = if !automatic {
-                            "Connected".into()
-                        } else if wifi::save_connected(id) {
-                            "Connected and saved".into()
-                        } else {
-                            "Couldn't save Wi-Fi. Connected for now.".into()
-                        };
-                        connecting = None;
-                    } else if started.elapsed().as_secs() >= 20 {
-                        snapshot.message =
-                            "Couldn't connect. Retry or use All networks."
-                                .into();
+                    let connected = snapshot.networks.iter().any(|n| n.connected && n.id == *id);
+                    if let Some(message) = connection_status(started.elapsed().as_secs(), connected, *automatic, || wifi::save_connected(id)) {
+                        snapshot.message = message.into();
                         connecting = None;
                     } else {
+                        snapshot.connecting = true;
                         snapshot.message = "Connecting…".into();
                     }
                 }
@@ -139,6 +162,7 @@ impl Worker {
             rx,
             snapshot: Snapshot::default(),
             pending: 0,
+            pending_link: 0,
         }
     }
 }
@@ -169,8 +193,13 @@ pub(crate) fn request(action: Action) -> bool {
             }
             return false;
         }
+        let link = matches!(action, Action::Join(..) | Action::Connect(..) | Action::Disconnect);
         if w.tx.send(action).is_ok() {
             w.pending += 1;
+            if link {
+                w.pending_link = w.pending;
+                w.snapshot.connecting = true;
+            }
             if !quiet {
                 w.snapshot.message = "Applying change…".into();
             }
@@ -186,6 +215,8 @@ pub(crate) fn poll() -> bool {
         if let Ok(snapshot) = w.rx.try_recv() {
             let previous_message = w.snapshot.message.clone();
             w.snapshot = snapshot;
+            w.pending_link = w.pending_link.saturating_sub(1);
+            w.snapshot.connecting |= w.pending_link > 0;
             if w.snapshot.message.is_empty() && previous_message.starts_with("Couldn't") {
                 w.snapshot.message = previous_message;
             }
@@ -195,4 +226,13 @@ pub(crate) fn poll() -> bool {
             false
         }
     })
+}
+
+#[test]
+fn automatic_save_expires_even_if_the_first_poll_is_late() {
+    for age in [20, 35] {
+        assert_eq!(connection_status(age, true, true, || panic!("late save")), Some("Connected late. Network not saved."));
+    }
+    assert_eq!(connection_status(19, true, true, || true), Some("Connected and saved"));
+    assert_eq!(connection_status(2, false, true, || panic!("wrong network")), None);
 }
